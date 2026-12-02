@@ -144,6 +144,30 @@ impl PresentedValue {
             ),
         }
     }
+
+    /// [`Self::to_value`], moving the projected values out instead of cloning them.
+    fn into_value(self) -> Value {
+        match self {
+            Self::Scalar(value) => value,
+            Self::Record(view) => Value::Map(view.fields),
+            Self::Array(items) => Value::Array(items.into_iter().map(Self::into_value).collect()),
+            Self::Map(fields) => Value::Map(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_value()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// What a presentation keeps. Both shapes project and mask fields the same way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// A full [`View`]: nested values with their masks, relationship keys, metadata.
+    View,
+    /// Only the projected fields, for callers that keep nothing else, such as typed reads.
+    Fields,
 }
 
 impl View {
@@ -267,7 +291,30 @@ impl<D> Context<D> {
         record: RawRecord,
         select: Option<&[String]>,
     ) -> Result<View> {
-        present(resource, self.authorization_actor(), record, select)
+        present(
+            resource,
+            self.authorization_actor(),
+            record,
+            select,
+            Shape::View,
+        )
+    }
+
+    /// The fields of [`Self::present`]'s View, masked and projected the same way,
+    /// without building the rest of the View.
+    pub(crate) fn present_fields(
+        &self,
+        resource: &ResourceDef,
+        record: RawRecord,
+    ) -> Result<FieldMap> {
+        present(
+            resource,
+            self.authorization_actor(),
+            record,
+            None,
+            Shape::Fields,
+        )
+        .map(View::into_fields)
     }
 
     /// Present an action's typed result, including resources nested in composites.
@@ -281,35 +328,38 @@ fn present(
     actor: Option<&crate::Actor>,
     record: RawRecord,
     select: Option<&[String]>,
+    shape: Shape,
 ) -> Result<View> {
     let forbidden: HashSet<String> = crate::hidden_fields(resource, actor, record.fields())?
         .into_iter()
         .map(str::to_string)
         .collect();
-    let relationship_keys = resource
-        .relationships
-        .iter()
-        .flat_map(RelationshipDef::source_columns)
-        .filter_map(|key| {
-            record
-                .fields
-                .get(key)
-                .map(|value| (key.to_string(), value.clone()))
-        })
-        .collect();
-    let metadata = record
-        .fields
-        .iter()
-        .filter(|(key, _)| key.starts_with("__metadata__:"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
     let mut view = View {
         forbidden,
-        relationship_keys,
-        metadata,
-        reader: actor.cloned().map(std::sync::Arc::new),
+        fields: FieldMap::with_capacity(record.fields.len()),
         ..View::default()
     };
+    if shape == Shape::View {
+        view.relationship_keys = resource
+            .relationships
+            .iter()
+            .flat_map(RelationshipDef::source_columns)
+            .filter_map(|key| {
+                record
+                    .fields
+                    .get(key)
+                    .map(|value| (key.to_string(), value.clone()))
+            })
+            .collect();
+        view.metadata = record
+            .fields
+            .iter()
+            .filter(|(key, _)| key.starts_with("__metadata__:"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        view.reader = actor.cloned().map(std::sync::Arc::new);
+        view.nested = HashMap::with_capacity(record.fields.len());
+    }
     let fields = crate::derived::into_projected_fields(record.fields);
     for (name, value) in fields {
         if select.is_some_and(|fields| !fields.contains(&name)) {
@@ -323,15 +373,22 @@ fn present(
         let projected = if view.is_forbidden(&name) {
             PresentedValue::Scalar(Value::Null)
         } else if let Some(ty) = ty {
-            project_value(ty, actor, value)?
+            project(ty, actor, value, shape)?
         } else if let Some(rel) = resource.relationship(&name) {
-            project_relationship((rel.destination)(), actor, value)?
+            project_relationship((rel.destination)(), actor, value, shape)?
         } else {
             // Hook metadata is available to explicit metadata renderers only.
             continue;
         };
-        view.fields.insert(name.clone(), projected.to_value());
-        view.nested.insert(name, projected);
+        match shape {
+            Shape::View => {
+                view.fields.insert(name.clone(), projected.to_value());
+                view.nested.insert(name, projected);
+            }
+            Shape::Fields => {
+                view.fields.insert(name, projected.into_value());
+            }
+        }
     }
     Ok(view)
 }
@@ -340,6 +397,7 @@ fn project_relationship(
     resource: &ResourceDef,
     actor: Option<&crate::Actor>,
     value: Value,
+    shape: Shape,
 ) -> Result<PresentedValue> {
     match value {
         Value::Map(fields) => Ok(PresentedValue::Record(present(
@@ -347,11 +405,12 @@ fn project_relationship(
             actor,
             fields.into(),
             None,
+            shape,
         )?)),
         Value::Array(values) => Ok(PresentedValue::Array(
             values
                 .into_iter()
-                .map(|value| project_relationship(resource, actor, value))
+                .map(|value| project_relationship(resource, actor, value, shape))
                 .collect::<Result<_>>()?,
         )),
         value => Ok(PresentedValue::Scalar(value)),
@@ -363,17 +422,27 @@ pub(crate) fn project_value(
     actor: Option<&crate::Actor>,
     value: Value,
 ) -> Result<PresentedValue> {
+    project(ty, actor, value, Shape::View)
+}
+
+fn project(
+    ty: AttrType,
+    actor: Option<&crate::Actor>,
+    value: Value,
+    shape: Shape,
+) -> Result<PresentedValue> {
     match (ty, value) {
         (AttrType::Embedded(embedded), Value::Map(fields)) => Ok(PresentedValue::Record(present(
             embedded.resource(),
             actor,
             fields.into(),
             None,
+            shape,
         )?)),
         (AttrType::Array { of }, Value::Array(items)) => Ok(PresentedValue::Array(
             items
                 .into_iter()
-                .map(|item| project_value(*of, actor, item))
+                .map(|item| project(*of, actor, item, shape))
                 .collect::<Result<_>>()?,
         )),
         (AttrType::TypedMap { fields, .. }, Value::Map(mut values)) => {
@@ -382,7 +451,7 @@ pub(crate) fn project_value(
                 if let Some(value) = values.remove(field.name) {
                     projected.insert(
                         field.name.to_string(),
-                        project_value(field.ty, actor, value)?,
+                        project(field.ty, actor, value, shape)?,
                     );
                 }
             }
@@ -402,7 +471,7 @@ pub(crate) fn project_value(
                 "type".into(),
                 PresentedValue::Scalar(Value::String(member.to_string())),
             );
-            fields.insert("value".into(), project_value(ty, actor, held.clone())?);
+            fields.insert("value".into(), project(ty, actor, held.clone(), shape)?);
             Ok(PresentedValue::Map(fields))
         }
         (_, value) => Ok(PresentedValue::Scalar(value)),
