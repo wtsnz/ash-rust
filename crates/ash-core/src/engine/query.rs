@@ -297,8 +297,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                     &row,
                 )?);
             }
-            let view = this.ctx.present(&R::DEF, row.into(), None)?;
-            let mut fields = view.into_fields();
+            let mut fields = this.ctx.present_fields(&R::DEF, row.into())?;
             for operand in &operands {
                 fields.remove(*operand);
             }
