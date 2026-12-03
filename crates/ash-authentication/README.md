@@ -308,6 +308,14 @@ the subject resource's primary key is a UUID, keeping existing UUID sessions val
 for every key type. `AuthStrategy::to_actor` returns `Result<Actor>` whose id is the
 record's `pk()` and whose principal resource is the subject resource.
 
+In the Axum router (`POST /auth/sign-in`, `POST /auth/refresh`, `GET /auth/me`,
+`POST /auth/change-password`, and `POST /auth/reset-password`), `user_id` is encoded
+uniformly as a JSON string for UUID and string keys and as a JSON number for integer
+keys (`AuthTokenResponse::user_id` is `serde_json::Value`). Note that integer IDs
+outside JavaScript's safe integer range (`> 2^53 - 1`, i.e. above `9007199254740991`,
+or `< -(2^53 - 1)`) are not exact when parsed as standard IEEE-754 numbers in
+JavaScript clients.
+
 ## Migrate existing installations
 
 This is a breaking schema, claim and API change. Deploy the schema and all auth
@@ -369,6 +377,9 @@ Subjects of any key type add these breaking changes:
   resource. Ownership policies on a `belongs_to` foreign key or a primary key compare
   it. Only UUID, integer and string primary keys can be subjects; any other key type
   is refused before signing.
+- `AuthTokenResponse::user_id` is now `serde_json::Value` (UUID and string keys as
+  JSON strings, integer keys as JSON numbers) so all Axum auth endpoints support any
+  actor key type.
 - `AshToken.subject` changes from `UUID` to `TEXT` in Postgres. Apply
   `20261202000000_text_token_subjects` from [migrations](migrations), or generate the
   change with cargo-ash. UUID subjects keep their sessions: their text is the `sub`
