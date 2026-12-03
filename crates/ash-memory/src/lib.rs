@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ash_core::{
-    AggregateFilter, AggregateKind, AttrType, CompiledQuery, DataLayer, Error, FieldMap, Filter,
-    ResourceDef, Result, SchemaSupport, TransactionSupport, Value, all_of, any_of,
-    apply_named_with_args, compare_typed, in_list, text_matches,
+    AggregateKind, AttrType, CompiledQuery, DataLayer, Error, EvalContext, EvalHost, Expr,
+    FieldMap, Filter, RecordHost, ResourceDef, Result, SchemaSupport, TemplateEnv,
+    TransactionSupport, Traversal, Value, apply_named_with_args, check_literal_null_eq,
+    compare_typed, eval_expr,
 };
 
 /// The store, shared by clones. Reads run side by side and writes one at a time, as an
@@ -217,7 +218,7 @@ impl DataLayer for Memory {
             current_row = ash_core::CredentialVersionRule::update(resource, &fields).apply(
                 resource,
                 &current_row,
-                &|_, _| false,
+                &RecordHost,
             )?;
             let before = table.get(&id).ok_or(Error::NotFound)?;
             check_identities(resource, table, &id, &current_row, Some(before))?;
@@ -270,7 +271,7 @@ impl DataLayer for Memory {
                 row = ash_core::CredentialVersionRule::update(resource, plan.updates()).apply(
                     resource,
                     &row,
-                    &|_, _| false,
+                    &RecordHost,
                 )?;
                 let table = tables.get_mut(&key).expect("conflict table exists");
                 check_identities(resource, table, &existing_id, &row, Some(&before))?;
@@ -415,12 +416,14 @@ impl DataLayer for Memory {
                 if let Some(limit) = query.limit {
                     rows.truncate(limit);
                 }
-                let matches = |filter: &Filter, row: &FieldMap| {
-                    row_matches_filter(tables, tenant, resource, filter, row)
+                let host = MemoryHost {
+                    tables,
+                    tenant,
+                    actor: query.actor.as_ref(),
                 };
                 let mut updated = Vec::with_capacity(rows.len());
                 for row in &rows {
-                    let mut row = update.apply(resource, row, &matches)?;
+                    let mut row = update.apply(resource, row, &host)?;
                     row.retain(|name, _| resource.attribute(name).is_some());
                     updated.push(row);
                 }
@@ -494,12 +497,15 @@ impl DataLayer for Memory {
                 if let Some(limit) = query.limit {
                     rows.truncate(limit);
                 }
-                let matches = |filter: &Filter, row: &FieldMap| {
-                    row_matches_filter(tables, tenant, resource, filter, row)
+                let host = MemoryHost {
+                    tables,
+                    tenant,
+                    actor: query.actor.as_ref(),
                 };
                 for row in &rows {
                     for condition in conditions {
-                        if condition.fails_when.eval(resource, row, &matches) == Value::Bool(true) {
+                        let ctx = EvalContext::new(resource, row, &host);
+                        if eval_expr(&condition.fails_when, &ctx)? == Value::Bool(true) {
                             return Err((condition.error)(row));
                         }
                     }
@@ -659,11 +665,145 @@ impl DataLayer for Memory {
     }
 }
 
-fn is_ci_string(resource: &ResourceDef, field: &str) -> bool {
-    field_type(resource, field) == Some(AttrType::CiString)
+type Tables = HashMap<String, HashMap<Value, FieldMap>>;
+
+struct MemoryHost<'a> {
+    tables: &'a Tables,
+    tenant: Option<&'a str>,
+    actor: Option<&'a ash_core::Actor>,
 }
 
-type Tables = HashMap<String, HashMap<Value, FieldMap>>;
+impl EvalHost for MemoryHost<'_> {
+    fn eval_traversal(
+        &self,
+        resource: &ResourceDef,
+        node: &Traversal,
+        row: &FieldMap,
+    ) -> Result<Option<bool>> {
+        let relationship = node.relationship();
+        let rel_filter = node.filter();
+        let Some(rel) = resource.relationship(relationship) else {
+            return Ok(Some(false));
+        };
+        let dest_res = (rel.destination)();
+        let Some(dest_table) = self.tables.get(&table_key(dest_res, self.tenant)) else {
+            return Ok(Some(false));
+        };
+        let dest_host = MemoryHost {
+            tables: self.tables,
+            tenant: self.tenant,
+            actor: node.actor(),
+        };
+        let matches = |dest_row: &FieldMap| {
+            let dest_row = with_calculations(
+                self.tables,
+                self.tenant,
+                node.actor(),
+                dest_res,
+                rel_filter,
+                dest_row,
+            );
+            matches!(
+                eval_expr(
+                    rel_filter,
+                    &EvalContext::new(dest_res, &dest_row, &dest_host)
+                ),
+                Ok(Value::Bool(true))
+            )
+        };
+
+        let found = match rel.kind {
+            ash_core::RelKind::BelongsTo
+            | ash_core::RelKind::HasMany
+            | ash_core::RelKind::HasOne => {
+                let Some(key) = rel.source_key(row) else {
+                    return Ok(Some(false));
+                };
+                dest_table.values().any(|dest_row| {
+                    rel.destination_key(dest_row).as_ref() == Some(&key) && matches(dest_row)
+                })
+            }
+            ash_core::RelKind::ManyToMany => {
+                let Some(through_fn) = rel.through else {
+                    return Ok(Some(false));
+                };
+                let through_res = through_fn();
+                let Some(through_table) = self.tables.get(&table_key(through_res, self.tenant))
+                else {
+                    return Ok(Some(false));
+                };
+                let Some(source_val) = row.get(rel.source_attribute) else {
+                    return Ok(Some(false));
+                };
+                let source_on_join = rel
+                    .source_attribute_on_join_resource
+                    .unwrap_or(rel.source_attribute);
+                let dest_on_join = rel
+                    .destination_attribute_on_join_resource
+                    .unwrap_or(rel.destination_attribute);
+
+                // An archived join row unlinks the records, as it does for loads.
+                let matching_dest_ids: Vec<&Value> = through_table
+                    .values()
+                    .filter(|jr| jr.get(source_on_join) == Some(source_val))
+                    .filter(|jr| {
+                        node.join_filter().is_none_or(|filter| {
+                            let jr = with_calculations(
+                                self.tables,
+                                self.tenant,
+                                node.actor(),
+                                through_res,
+                                filter,
+                                jr,
+                            );
+                            matches!(
+                                eval_expr(filter, &EvalContext::new(through_res, &jr, &dest_host),),
+                                Ok(Value::Bool(true))
+                            )
+                        })
+                    })
+                    .filter_map(|jr| jr.get(dest_on_join))
+                    .collect();
+
+                dest_table.values().any(|dest_row| {
+                    let dest_id = dest_row
+                        .get(rel.destination_attribute)
+                        .unwrap_or(&Value::Null);
+                    matching_dest_ids.contains(&dest_id) && matches(dest_row)
+                })
+            }
+        };
+        Ok(Some(found))
+    }
+
+    fn eval_exists(
+        &self,
+        resource: &ResourceDef,
+        path: &[String],
+        predicate: &Expr,
+        row: &FieldMap,
+    ) -> Result<Option<bool>> {
+        if path.len() != 1 {
+            return Err(Error::UnsupportedPlanNode {
+                node: "multi_hop_exists",
+                data_layer: ash_core::DataLayerKind::Memory,
+            });
+        }
+        let filter = Filter::related(&path[0], Filter::from_expr(predicate.clone()));
+        let Ok(planned) = ash_core::plan_filter(
+            resource,
+            self.actor,
+            self.tenant,
+            ash_core::TrustedExpr::Filter(filter),
+        ) else {
+            return Ok(Some(false));
+        };
+        Ok(Some(matches!(
+            eval_expr(planned.as_expr(), &EvalContext::new(resource, row, self)),
+            Ok(Value::Bool(true))
+        )))
+    }
+}
 
 /// `tenant` is the query's: rows reached through a relationship are limited to it, as
 /// the rows of the query itself are.
@@ -674,21 +814,40 @@ fn row_matches_filter(
     filter: &Filter,
     row: &FieldMap,
 ) -> bool {
-    eval_filter(tables, tenant, resource, filter, row) == Some(true)
+    row_matches_expr(tables, tenant, None, resource, filter.as_expr(), row)
 }
 
-/// `row` with the calculations `filter` reads. Stored rows hold none, and the SQL
+fn row_matches_expr(
+    tables: &Tables,
+    tenant: Option<&str>,
+    actor: Option<&ash_core::Actor>,
+    resource: &ResourceDef,
+    expr: &Expr,
+    row: &FieldMap,
+) -> bool {
+    let host = MemoryHost {
+        tables,
+        tenant,
+        actor,
+    };
+    matches!(
+        eval_expr(expr, &EvalContext::new(resource, row, &host)),
+        Ok(Value::Bool(true))
+    )
+}
+
+/// `row` with the calculations `expr` reads. Stored rows hold none, and the SQL
 /// data layers compute them inline wherever a filter uses them.
 fn with_calculations<'r>(
     tables: &Tables,
     tenant: Option<&str>,
     actor: Option<&ash_core::Actor>,
     resource: &ResourceDef,
-    filter: &Filter,
+    expr: &Expr,
     row: &'r FieldMap,
 ) -> std::borrow::Cow<'r, FieldMap> {
     let mut names = Vec::new();
-    filter.collect_fields(&mut names);
+    expr.collect_fields(&mut names);
     names.retain(|name| {
         (resource.calculation(name).is_some() || resource.aggregate(name).is_some())
             && !row.contains_key(*name)
@@ -699,7 +858,7 @@ fn with_calculations<'r>(
     let mut row = row.clone();
     let query = CompiledQuery {
         actor: actor.cloned(),
-        filter: Some(filter.clone()),
+        filter: Some(Filter::from_expr(expr.clone())),
         ..Default::default()
     };
     // A failed derived expression remains unavailable to this predicate.
@@ -719,199 +878,6 @@ fn with_calculations<'r>(
     std::borrow::Cow::Owned(row)
 }
 
-/// Evaluates `filter` with SQL's three-valued logic: a comparison with a null field
-/// is unknown (`None`), and `NOT` of unknown stays unknown, so the row is left out.
-fn eval_filter(
-    tables: &Tables,
-    tenant: Option<&str>,
-    resource: &ResourceDef,
-    filter: &Filter,
-    row: &FieldMap,
-) -> Option<bool> {
-    let present = |field: &str| row.get(field).filter(|got| !got.is_null());
-    let text = |field: &str, needle: &str, test: fn(&str, &str) -> bool| {
-        present(field)
-            .map(|got| text_matches(Some(got), needle, is_ci_string(resource, field), test))
-    };
-    match filter {
-        Filter::True => Some(true),
-        Filter::False => Some(false),
-        Filter::Eq(field, value) if value.is_null() => Some(present(field).is_none()),
-        Filter::Ne(field, value) if value.is_null() => Some(present(field).is_some()),
-        Filter::Eq(field, value) => {
-            let ty = field_type(resource, field);
-            present(field).map(|got| same_value(ty, got, value))
-        }
-        Filter::Ne(field, value) => {
-            let ty = field_type(resource, field);
-            present(field).map(|got| !same_value(ty, got, value))
-        }
-        Filter::Gt(field, value) => compare(
-            field_type(resource, field),
-            row.get(field),
-            value,
-            Ordering::Greater,
-            false,
-        ),
-        Filter::Gte(field, value) => compare(
-            field_type(resource, field),
-            row.get(field),
-            value,
-            Ordering::Greater,
-            true,
-        ),
-        Filter::Lt(field, value) => compare(
-            field_type(resource, field),
-            row.get(field),
-            value,
-            Ordering::Less,
-            false,
-        ),
-        Filter::Lte(field, value) => compare(
-            field_type(resource, field),
-            row.get(field),
-            value,
-            Ordering::Less,
-            true,
-        ),
-        Filter::In(_, values) if values.is_empty() => Some(false),
-        Filter::In(field, values) => {
-            let ty = field_type(resource, field);
-            in_list(present(field), values, |got, value| {
-                same_value(ty, got, value)
-            })
-        }
-        Filter::IsNil(field) => Some(present(field).is_none()),
-        Filter::Has(field, value) => present(field).map(|got| match got {
-            Value::Array(items) => items.contains(value),
-            _ => false,
-        }),
-        Filter::Contains(field, needle) => {
-            text(field, needle, |text, needle| text.contains(needle))
-        }
-        Filter::StartsWith(field, needle) => {
-            text(field, needle, |text, needle| text.starts_with(needle))
-        }
-        Filter::EndsWith(field, needle) => {
-            text(field, needle, |text, needle| text.ends_with(needle))
-        }
-        Filter::Like(field, pattern) => text(field, pattern, ash_core::like_matches),
-        Filter::ILike(field, pattern) => {
-            present(field).map(|got| text_matches(Some(got), pattern, true, ash_core::like_matches))
-        }
-        Filter::And(parts) => all_of(
-            parts
-                .iter()
-                .map(|part| eval_filter(tables, tenant, resource, part, row)),
-        ),
-        Filter::Or(parts) => any_of(
-            parts
-                .iter()
-                .map(|part| eval_filter(tables, tenant, resource, part, row)),
-        ),
-        Filter::Not(inner) => {
-            eval_filter(tables, tenant, resource, inner, row).map(|matched| !matched)
-        }
-        // `EXISTS (...)` in SQL: true or false, never unknown.
-        Filter::DataLayer(_) => None,
-        Filter::Keyset(inner) => eval_filter(tables, tenant, resource, inner, row),
-        Filter::Client(_) => None,
-        Filter::Projected(inner) => eval_filter(
-            tables,
-            tenant,
-            resource,
-            inner,
-            &ash_core::derived::projected_fields(row),
-        ),
-        Filter::Related { .. } => {
-            let planned = ash_core::plan_filter(
-                resource,
-                None,
-                tenant,
-                ash_core::TrustedExpr::Filter(filter.clone()),
-            )
-            .ok()?;
-            eval_filter(tables, tenant, resource, &planned, row)
-        }
-        Filter::Traversal(node) => Some((|| {
-            let relationship = node.relationship();
-            let rel_filter = node.filter();
-            let Some(rel) = resource.relationship(relationship) else {
-                return false;
-            };
-            let dest_res = (rel.destination)();
-            let dest_table = tables.get(&table_key(dest_res, tenant));
-            let Some(dest_table) = dest_table else {
-                return false;
-            };
-            let matches = |dest_row: &FieldMap| {
-                let dest_row =
-                    with_calculations(tables, tenant, node.actor(), dest_res, rel_filter, dest_row);
-                eval_filter(tables, tenant, dest_res, rel_filter, &dest_row) == Some(true)
-            };
-
-            match rel.kind {
-                ash_core::RelKind::BelongsTo
-                | ash_core::RelKind::HasMany
-                | ash_core::RelKind::HasOne => {
-                    let Some(key) = rel.source_key(row) else {
-                        return false;
-                    };
-                    dest_table.values().any(|dest_row| {
-                        rel.destination_key(dest_row).as_ref() == Some(&key) && matches(dest_row)
-                    })
-                }
-                ash_core::RelKind::ManyToMany => {
-                    let Some(through_fn) = rel.through else {
-                        return false;
-                    };
-                    let through_res = through_fn();
-                    let through_table = tables.get(&table_key(through_res, tenant));
-                    let Some(through_table) = through_table else {
-                        return false;
-                    };
-                    let Some(source_val) = row.get(rel.source_attribute) else {
-                        return false;
-                    };
-                    let source_on_join = rel
-                        .source_attribute_on_join_resource
-                        .unwrap_or(rel.source_attribute);
-                    let dest_on_join = rel
-                        .destination_attribute_on_join_resource
-                        .unwrap_or(rel.destination_attribute);
-
-                    // An archived join row unlinks the records, as it does for loads.
-                    let matching_dest_ids: Vec<&Value> = through_table
-                        .values()
-                        .filter(|jr| jr.get(source_on_join) == Some(source_val))
-                        .filter(|jr| {
-                            node.join_filter().is_none_or(|filter| {
-                                let jr = with_calculations(
-                                    tables,
-                                    tenant,
-                                    node.actor(),
-                                    through_res,
-                                    filter,
-                                    jr,
-                                );
-                                eval_filter(tables, tenant, through_res, filter, &jr) == Some(true)
-                            })
-                        })
-                        .filter_map(|jr| jr.get(dest_on_join))
-                        .collect();
-
-                    dest_table.values().any(|dest_row| {
-                        let dest_id = dest_row
-                            .get(rel.destination_attribute)
-                            .unwrap_or(&Value::Null);
-                        matching_dest_ids.contains(&dest_id) && matches(dest_row)
-                    })
-                }
-            }
-        })()),
-    }
-}
-
 /// The attribute or calculation type of `field`, which decides how values compare.
 fn field_type(resource: &ResourceDef, field: &str) -> Option<AttrType> {
     resource
@@ -922,23 +888,6 @@ fn field_type(resource: &ResourceDef, field: &str) -> Option<AttrType> {
 
 fn same_value(ty: Option<AttrType>, a: &Value, b: &Value) -> bool {
     compare_typed(ty, a, b) == Ordering::Equal
-}
-
-fn compare(
-    ty: Option<AttrType>,
-    got: Option<&Value>,
-    rhs: &Value,
-    direction: Ordering,
-    equal_ok: bool,
-) -> Option<bool> {
-    let got = got.filter(|got| !got.is_null())?;
-    if rhs.is_null() {
-        return None;
-    }
-    Some(match compare_typed(ty, got, rhs) {
-        Ordering::Equal => equal_ok,
-        order => order == direction,
-    })
 }
 
 /// Computes, on every row, the calculations and then the aggregates among `names` that
@@ -1050,7 +999,7 @@ fn actor_reads(
                     return false;
                 }
             }
-            eval_filter(tables, tenant, resource, filter, &row) == Some(true)
+            row_matches_filter(tables, tenant, resource, filter, &row)
         }
         Err(()) => false,
     }
@@ -1063,7 +1012,7 @@ fn read_policy(
     actor: Option<&ash_core::Actor>,
 ) -> Result<std::result::Result<Option<Filter>, ()>> {
     match ash_core::related_read_filter(resource, actor, tenant) {
-        Ok(Filter::True) => Ok(Ok(None)),
+        Ok(filter) if filter.is_true() => Ok(Ok(None)),
         Ok(filter) => Ok(Ok(Some(filter))),
         Err(Error::Forbidden) => Ok(Err(())),
         Err(err) => Err(err),
@@ -1128,6 +1077,16 @@ fn apply_aggregates(
                     .unwrap_or(Value::Null)
             }
         };
+        let agg_filter_expr = agg
+            .filter
+            .map(|src| {
+                let raw = src.get();
+                check_literal_null_eq(&raw.expr)?;
+                let env = TemplateEnv::empty().with_actor(actor).with_tenant(tenant);
+                src.resolve(&env)
+            })
+            .transpose()?;
+
         let dest_rows: Vec<&FieldMap> = tables
             .get(&table_key(dest, tenant))
             .map(|t| {
@@ -1211,17 +1170,10 @@ fn apply_aggregates(
             let matching: Vec<&&FieldMap> = related_rows
                 .into_iter()
                 .filter(|dest_row| {
-                    if let Some(filter) = &agg.filter {
-                        match filter {
-                            AggregateFilter::Eq(f, v) => {
-                                let val = dest_row.get(*f).unwrap_or(&Value::Null);
-                                !val.is_null() && val == &Value::from(*v)
-                            }
-                            AggregateFilter::Ne(f, v) => {
-                                let val = dest_row.get(*f).unwrap_or(&Value::Null);
-                                !val.is_null() && val != &Value::from(*v)
-                            }
-                        }
+                    if let Some(ref expr) = agg_filter_expr {
+                        let dest_row =
+                            with_calculations(tables, tenant, actor, dest, expr, dest_row);
+                        row_matches_expr(tables, tenant, actor, dest, expr, &dest_row)
                     } else {
                         true
                     }

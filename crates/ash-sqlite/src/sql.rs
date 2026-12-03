@@ -112,7 +112,7 @@ pub fn read_row(
                 resource.name
             ))
         })?;
-        if calc.expr.is_custom() {
+        if calc.is_custom() {
             continue;
         }
         let val = extract_column_value(row, calc.name, &calc.ty)?;
@@ -360,10 +360,10 @@ mod tests {
         actions: &[ActionDef::read("read").primary()],
         policies: &[],
         field_policies: &[],
-        calculations: &[CalculationDef::new(
+        calculations: &[CalculationDef::from_expr(
             "subject_length",
             AttrType::Integer,
-            Expr::StringLength("subject"),
+            || Expr::field("subject").string_length(),
         )],
         aggregates: &[],
         extensions: &[],

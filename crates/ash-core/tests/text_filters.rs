@@ -91,10 +91,7 @@ async fn text_filters_match_in_memory_and_sqlite() {
             vec!["Grace 100%", "Linus_T"],
         ),
         (
-            !Filter::or([
-                Contact::email.ends_with(".org"),
-                Filter::IsNil("email".into()),
-            ]),
+            !Filter::or([Contact::email.ends_with(".org"), Filter::is_nil("email")]),
             vec!["Ada Lovelace", "Grace 100%"],
         ),
         (
@@ -105,9 +102,12 @@ async fn text_filters_match_in_memory_and_sqlite() {
             vec!["No Email"],
         ),
         (
-            !Filter::In(
-                "email".into(),
-                vec!["linus@example.org".into(), ash_core::Value::Null],
+            !Filter::in_list(
+                "email",
+                vec![
+                    ash_core::Value::from("linus@example.org"),
+                    ash_core::Value::Null,
+                ],
             ),
             vec![],
         ),

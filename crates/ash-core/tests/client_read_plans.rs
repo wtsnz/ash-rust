@@ -16,7 +16,7 @@ async fn relationship_conditions<D: DataLayer>(runtime: Runtime<D>) {
         static TRUSTED_READS: &[ash_core::ActionDef] = &[ash_core::ActionDef::read("linked")
             .primary()
             .preparations(&[ash_core::PreparationDef::Filter(|| {
-                ash_core::TrustedExpr::Filter(Filter::related("tags", Filter::True))
+                ash_core::TrustedExpr::Filter(Filter::related("tags", Filter::true_()))
             })])];
         let trusted_resource = ash_core::ResourceDef {
             actions: TRUSTED_READS,
@@ -43,7 +43,7 @@ async fn relationship_conditions<D: DataLayer>(runtime: Runtime<D>) {
             "trusted preparations may depend on private related rows"
         );
         let found = Post::query(&ctx)
-            .filter(ClientExpr::new(Filter::related("tags", Filter::True)).into_filter())
+            .filter(ClientExpr::new(Filter::related("tags", Filter::true_())).into_filter())
             .sort(Post::title)
             .all()
             .await
@@ -129,11 +129,9 @@ async fn hidden_order<D: DataLayer>(runtime: Runtime<D>) {
         .unwrap();
     assert!(negated.is_empty());
     for (filter, expected) in [
-        (Filter::eq("salary", Value::Null), 3),
-        (!Filter::eq("salary", Value::Null), 0),
-        (Filter::ne("salary", Value::Null), 0),
-        (!Filter::ne("salary", Value::Null), 3),
-        (!Filter::In("salary".into(), vec![]), 3),
+        (Filter::is_nil("salary"), 3),
+        (!Filter::is_nil("salary"), 0),
+        (!Filter::in_list("salary", Vec::<Value>::new()), 3),
     ] {
         let rows = ctx
             .access()
@@ -149,6 +147,28 @@ async fn hidden_order<D: DataLayer>(runtime: Runtime<D>) {
             .await
             .unwrap();
         assert_eq!(rows.len(), expected);
+    }
+    for literal_null_filter in [
+        Filter::eq("salary", Value::Null),
+        Filter::ne("salary", Value::Null),
+    ] {
+        let err = ctx
+            .access()
+            .read(
+                &Payroll::DEF,
+                "read",
+                &FieldMap::new(),
+                ReadRequest {
+                    filter: Some(ClientExpr::new(literal_null_filter).into_filter()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is_nil"),
+            "literal-null eq/ne must error pointing to is_nil, got: {err}"
+        );
     }
     let arguments = [("salary".into(), Value::Int(200))].into_iter().collect();
     assert!(
@@ -210,11 +230,11 @@ fn unloaded_relationship_snapshots_need_data_and_never_match() {
             .is_err()
     );
     assert_eq!(
-        Filter::True.snapshot_match(&Post::DEF, &fields),
+        Filter::true_().snapshot_match(&Post::DEF, &fields),
         FilterMatch::Match
     );
     assert_eq!(
-        Filter::False.snapshot_match(&Post::DEF, &fields),
+        Filter::false_().snapshot_match(&Post::DEF, &fields),
         FilterMatch::NoMatch
     );
 }
@@ -372,7 +392,7 @@ fn repeated_sort_fields_keep_their_distinct_guarded_cursor_values() {
         },
         ash_core::Sort {
             field: "salary".into(),
-            guard: Some(Filter::False),
+            guard: Some(Filter::false_()),
             ..Default::default()
         },
     ];

@@ -156,13 +156,13 @@ async fn scoped_reads_and_credential_exception_keep_the_tenant() {
     let permit = root_runtime.credential_reads::<Account>();
     let rows = anonymous
         .access()
-        .credentials(&permit, Filter::True, 2)
+        .credentials(&permit, Filter::true_(), 2)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("hash").cloned().unwrap(), "a-hash".into());
     assert!(matches!(
-        root.access().credentials(&permit, Filter::True, 2).await,
+        root.access().credentials(&permit, Filter::true_(), 2).await,
         Err(Error::TenantRequired { .. })
     ));
 }
@@ -189,7 +189,7 @@ async fn credential_grants_are_bound_to_the_issuing_runtime() {
     assert!(matches!(
         guest
             .access()
-            .credentials(&unrelated.credential_reads::<Account>(), Filter::True, 1)
+            .credentials(&unrelated.credential_reads::<Account>(), Filter::true_(), 1)
             .await,
         Err(Error::Forbidden)
     ));
@@ -214,7 +214,7 @@ async fn credential_grants_are_bound_to_the_issuing_runtime() {
     runtime
         .transaction(|tx| async move {
             let ctx = tx.bind(None, Some("a".into()));
-            let rows = ctx.access().credentials(&read, Filter::True, 1).await?;
+            let rows = ctx.access().credentials(&read, Filter::true_(), 1).await?;
             assert_eq!(rows[0].get("hash"), Some(&"unchanged".into()));
             ctx.access()
                 .update_credentials(
@@ -327,7 +327,7 @@ async fn prepared_reads_keep_their_scope_and_candidate_predicate() {
         .prepare_read(&resource, "once", &FieldMap::new(), ReadRequest::default())
         .unwrap();
     let shape = || ReadRequest {
-        filter: Some(Filter::True),
+        filter: Some(Filter::true_()),
         ..Default::default()
     };
     let (rows, count) = a

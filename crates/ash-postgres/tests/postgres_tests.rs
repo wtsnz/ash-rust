@@ -694,10 +694,12 @@ async fn test_postgres_stores_null_in_typed_columns() {
 static BONUS_CALCS: &[ash_core::CalculationDef] = &[ash_core::CalculationDef::with_arguments(
     "bonus",
     AttrType::Integer,
-    ash_core::Expr::Add(
-        &ash_core::Expr::Field("score"),
-        &ash_core::Expr::Coalesce(&[&ash_core::Expr::Arg("extra"), &ash_core::Expr::LitInt(0)]),
-    ),
+    ash_core::ExprSource::Dynamic(|| {
+        ash_core::Expr::field("score").add(ash_core::Expr::coalesce(vec![
+            ash_core::Expr::arg("extra"),
+            ash_core::Expr::lit(0_i64),
+        ]))
+    }),
     &[ash_core::ArgumentDef::new("extra", AttrType::Integer)],
 )];
 
@@ -1062,12 +1064,9 @@ static SHOUTING_DEF: ResourceDef = ResourceDef {
         AttributeDef::uuid_pk("id"),
         AttributeDef::required("label", AttrType::String),
     ],
-    calculations: &[ash_core::CalculationDef::new(
-        "shout",
-        AttrType::String,
-        ash_core::Expr::Custom(shout),
-    )
-    .dependencies(&["label"])],
+    calculations: &[
+        ash_core::CalculationDef::custom("shout", AttrType::String, shout).dependencies(&["label"]),
+    ],
     ..NULLABLE_DEF
 };
 
@@ -1936,7 +1935,7 @@ async fn test_postgres_like_and_ilike() {
         let run = run.clone();
         async move {
             let mut signs: Vec<String> = PgVehicle::query(&ctx)
-                .filter(Filter::And(vec![
+                .filter(Filter::and(vec![
                     Filter::starts_with("call_sign", run.clone()),
                     filter,
                 ]))
@@ -1997,7 +1996,7 @@ async fn test_postgres_counts_in_the_database() {
     let count = |filter: Filter| PgVehicle::query(&ctx).filter(filter).count();
     assert_eq!(count(ours.clone()).await.unwrap(), 3);
     assert_eq!(
-        count(Filter::And(vec![
+        count(Filter::and(vec![
             ours.clone(),
             Filter::eq("status", "available")
         ]))

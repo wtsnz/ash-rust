@@ -1,6 +1,6 @@
 use ash_core::{
-    ActionDef, AggregateDef, AggregateFilter, AttrType, AttributeDef, CompiledQuery, ConstValue,
-    FieldMap, Filter, RelationshipDef, ResourceDef, Sort, Value,
+    ActionDef, AggregateDef, AttrType, AttributeDef, CompiledQuery, Expr, ExprSource, FieldMap,
+    Filter, RelationshipDef, ResourceDef, Sort, Value,
 };
 use ash_postgres::Postgres;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ static USER_AGGS: &[AggregateDef] = &[
     AggregateDef::count_where(
         "open_ticket_count",
         "tickets",
-        AggregateFilter::Eq("status", ConstValue::Str("open")),
+        ExprSource::Dynamic(|| Expr::field("status").eq(Expr::lit("open"))),
     ),
 ];
 

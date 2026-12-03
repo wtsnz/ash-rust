@@ -61,13 +61,14 @@ fn fragment_fields_use_the_current_alias_and_values_remain_bound() {
 
 #[test]
 fn fragment_calculations_keep_correlated_field_aliases() {
-    static CALCULATIONS: &[CalculationDef] = &[CalculationDef::new(
+    static MATCH_TITLE_FRAG: SqlFragment = SqlFragment::new(
+        &[DataLayerKind::Postgres],
+        &[P::Sql("length("), P::Field("title"), P::Sql(") > 0")],
+    );
+    static CALCULATIONS: &[CalculationDef] = &[CalculationDef::from_expr(
         "match_title",
         AttrType::Boolean,
-        Expr::Fragment(SqlFragment::new(
-            &[DataLayerKind::Postgres],
-            &[P::Sql("length("), P::Field("title"), P::Sql(") > 0")],
-        )),
+        || Expr::fragment(ash_core::BoundFragment::unbound(MATCH_TITLE_FRAG)),
     )];
     let resource = ash_core::ResourceDef {
         calculations: CALCULATIONS,
