@@ -50,7 +50,8 @@ impl<D> Context<D> {
                 )
             })
             .collect();
-        // A token cannot change the meaning of a different read, reader or tenant.
+        // A token cannot change the meaning of a different read, reader (including key,
+        // principal resource and attributes) or tenant.
         let mut binding = serde_json::to_value((
             "ash-keyset-v1",
             resource.name,

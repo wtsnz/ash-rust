@@ -470,6 +470,31 @@ async fn integer_actors<D: TransactionSupport + Clone + 'static>(runtime: &Runti
                 .is_err()
         );
     }
+
+    // And to the actor's principal resource: a cursor issued to Customer 7 is rejected
+    // for Staff 7 and for an actor without a principal resource.
+    let as_customer_7 = runtime.bind(Some(Actor::new(7_i64).of_resource("Customer")), None);
+    let as_staff_7 = runtime.bind(Some(Actor::new(7_i64).of_resource("Staff")), None);
+    let as_bare_7 = runtime.bind(Some(Actor::new(7_i64)), None);
+    let member_page = Member::query(&as_customer_7)
+        .page_keyset(1, None, None)
+        .await
+        .unwrap();
+    let member_after = member_page.after.expect("a second page of members");
+    assert!(
+        Member::query(&as_customer_7)
+            .page_keyset(1, Some(&member_after), None)
+            .await
+            .is_ok()
+    );
+    for other in [&as_staff_7, &as_bare_7] {
+        assert!(
+            Member::query(other)
+                .page_keyset(1, Some(&member_after), None)
+                .await
+                .is_err()
+        );
+    }
 }
 
 async fn text_actors<D: TransactionSupport + Clone + 'static>(runtime: &Runtime<D>) {
