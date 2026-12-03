@@ -445,18 +445,14 @@ async fn load_aggs<D: DataLayer>(runtime: &Runtime<D>, batch: Uuid) -> Vec<AggSn
         .collect()
 }
 
+/// A read's labels, sorted, or `Err("forbidden")` for a read the policies settle
+/// against the actor before any record is looked at (Ash's static forbidden read).
+type Labels = std::result::Result<Vec<String>, &'static str>;
+
 async fn run_policy_checks<D: DataLayer>(
     runtime: &Runtime<D>,
     ids: &SeedIds,
-) -> (
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-) {
+) -> (Labels, Labels, Labels, Labels, Labels, Labels, Labels) {
     let admin = Actor::new(Uuid::new_v4())
         .with_attr("role", "admin")
         .with_attr("tier", "vip");
@@ -466,17 +462,20 @@ async fn run_policy_checks<D: DataLayer>(
 
     let batch_f = Filter::eq("batch_id", ids.batch);
     let read_labels = |ctx: ash_core::Context<D>, action: &'static str, filter: Filter| async move {
-        let mut labels: Vec<String> = ParityItem::query(&ctx)
+        match ParityItem::query(&ctx)
             .action(action)
             .filter(filter)
             .all()
             .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.label)
-            .collect();
-        labels.sort();
-        labels
+        {
+            Ok(rows) => {
+                let mut labels: Vec<String> = rows.into_iter().map(|r| r.label).collect();
+                labels.sort();
+                Ok(labels)
+            }
+            Err(Error::Forbidden) => Err("forbidden"),
+            Err(err) => panic!("unexpected read error: {err:?}"),
+        }
     };
 
     let anon_read = read_labels(runtime.bind(None, None), "read", batch_f.clone()).await;
@@ -926,23 +925,28 @@ async fn expr_parity_three_way_differential() {
         let p_pol = run_policy_checks(pg_rt, &ids).await;
         assert_eq!(m_pol, p_pol, "Memory vs Postgres policy expr mismatch");
     }
-    assert_eq!(m_pol.0, vec!["alpha", "nulls", "unicode", "zero_div"]); // anon sees only public
+    let labels = |l: &[&str]| Ok(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(m_pol.0, labels(&["alpha", "nulls", "unicode", "zero_div"])); // anon sees only public
     assert_eq!(
         m_pol.1,
-        vec!["alpha", "nulls", "private", "unicode", "zero_div"]
+        labels(&["alpha", "nulls", "private", "unicode", "zero_div"])
     ); // owner sees own private too
-    assert_eq!(m_pol.2, vec!["alpha", "nulls", "unicode", "zero_div"]); // other does not see private
+    assert_eq!(m_pol.2, labels(&["alpha", "nulls", "unicode", "zero_div"])); // other does not see private
     assert_eq!(
         m_pol.3,
-        vec!["alpha", "nulls", "private", "unicode", "zero_div"]
+        labels(&["alpha", "nulls", "private", "unicode", "zero_div"])
     ); // admin sees all
-    assert!(
-        m_pol.4.is_empty(),
+    // Policies that settle against the actor before any record is looked at forbid the read,
+    // as Ash's static forbidden read does.
+    assert_eq!(
+        m_pol.4,
+        Err("forbidden"),
         "missing actor must short-circuit !(^actor(role) == \"banned\") to false"
     );
-    assert!(m_pol.5.is_empty(), "banned actor must be denied");
-    assert!(
-        m_pol.6.is_empty(),
+    assert_eq!(m_pol.5, Err("forbidden"), "banned actor must be denied");
+    assert_eq!(
+        m_pol.6,
+        Err("forbidden"),
         "missing actor attr ^actor(tier) fills to null -> denied"
     );
 
@@ -2302,11 +2306,10 @@ async fn run_policy_and_calc_context_cases<D: DataLayer>(backend: &str, runtime:
     let bad_tenant = CtxPolicyItem::read_by_tenant(&globex_eu)
         .filter(batch_f.clone())
         .all()
-        .await
-        .unwrap();
+        .await;
     assert!(
-        bad_tenant.is_empty(),
-        "{backend}: S10 ^tenant == globex denied"
+        matches!(bad_tenant, Err(Error::Forbidden)),
+        "{backend}: S10 ^tenant == globex denied, got {bad_tenant:?}"
     );
 
     let ok_ctx = CtxPolicyItem::read_by_context(&acme_us)
@@ -2322,11 +2325,10 @@ async fn run_policy_and_calc_context_cases<D: DataLayer>(backend: &str, runtime:
     let bad_ctx = CtxPolicyItem::read_by_context(&globex_eu)
         .filter(batch_f.clone())
         .all()
-        .await
-        .unwrap();
+        .await;
     assert!(
-        bad_ctx.is_empty(),
-        "{backend}: S10 ^context(zone) == eu denied"
+        matches!(bad_ctx, Err(Error::Forbidden)),
+        "{backend}: S10 ^context(zone) == eu denied, got {bad_ctx:?}"
     );
 
     let ok_arg = CtxPolicyItem::read_by_arg(&acme_us)
@@ -2340,9 +2342,11 @@ async fn run_policy_and_calc_context_cases<D: DataLayer>(backend: &str, runtime:
         .argument("passcode", "nope")
         .filter(batch_f)
         .all()
-        .await
-        .unwrap();
-    assert!(bad_arg.is_empty(), "{backend}: S10 ^arg(passcode) denied");
+        .await;
+    assert!(
+        matches!(bad_arg, Err(Error::Forbidden)),
+        "{backend}: S10 ^arg(passcode) denied, got {bad_arg:?}"
+    );
 
     let ok_upd = CtxPolicyItem::update_ctx_policy(&acme_us, id_alice)
         .code("ok")

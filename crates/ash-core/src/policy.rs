@@ -93,6 +93,15 @@ pub enum Check {
     Or(&'static [Check]),
 }
 
+/// The filter `actor`'s read of `resource` through `action` must hold, or none.
+///
+/// Policies that settle against the actor alone, before any record is looked at, are decided
+/// as Ash decides them: a read that no policy lets this actor make is `Forbidden`, not an
+/// empty list. A check that reads the actor (`actor_present`, `relates_to(field)`,
+/// `actor_eq(..)`) is false when there's no actor, so an anonymous read of a resource whose
+/// policies all ask for one is `Forbidden`; and so is a read by an actor whose attributes
+/// match no `authorize_if`. What depends on the record (`relates_to(field)` for an actor,
+/// `is_nil(field)`) is left to the filter, which keeps the rows it holds for.
 pub fn compile_read_filter(
     resource: &ResourceDef,
     action: &ActionDef,
@@ -123,6 +132,10 @@ pub fn compile_read_filter_with_env(
     let filter = combine_policy_filters(resource, &applicable, env)?;
     if filter.is_true() {
         Ok(None)
+    } else if filter.is_false() {
+        // A filter that holds for no record, whatever the records are, is a read the
+        // policies forbid: Ash's static `forbidden`.
+        Err(Error::Forbidden)
     } else {
         Ok(Some(filter))
     }
@@ -1213,23 +1226,25 @@ mod tests {
     }
 
     #[test]
-    fn actor_with_another_key_type_relates_to_nothing() {
-        let owner = Uuid::new_v4();
-        for actor in [Actor::new(7_i64), Actor::new(owner.to_string())] {
-            let filter = compile_read_filter(&THING, &THING.actions[0], Some(&actor))
-                .unwrap()
-                .unwrap();
-            assert_eq!(filter, Filter::false_());
-            assert!(!filter.matches(&fields! { "owner_id" => owner }));
+    fn actor_with_another_key_type_is_forbidden() {
+        for actor in [Actor::new(7_i64), Actor::new(Uuid::new_v4().to_string())] {
+            let err = compile_read_filter(&THING, &THING.actions[0], Some(&actor)).unwrap_err();
+            assert!(matches!(err, Error::Forbidden));
         }
     }
 
     #[test]
-    fn missing_actor_matches_nothing_on_relates_to_actor() {
-        let filter = compile_read_filter(&THING, &THING.actions[0], None)
-            .unwrap()
-            .unwrap();
-        assert!(!filter.matches(&fields! { "owner_id" => Uuid::new_v4() }));
+    fn missing_actor_is_forbidden_where_a_policy_relates_to_actor() {
+        let err = compile_read_filter(&THING, &THING.actions[0], None).unwrap_err();
+        assert!(matches!(err, Error::Forbidden));
+    }
+
+    #[test]
+    fn an_actor_no_policy_lets_read_is_forbidden() {
+        // QUEUE lets only a representative read; a customer settles to false before any row.
+        let customer = Actor::new(Uuid::new_v4()).with("role", "customer");
+        let err = compile_read_filter(&QUEUE, &QUEUE.actions[0], Some(&customer)).unwrap_err();
+        assert!(matches!(err, Error::Forbidden));
     }
 
     #[test]
@@ -1242,13 +1257,10 @@ mod tests {
         let as_rep = compile_read_filter(&QUEUE, &QUEUE.actions[0], Some(&rep))
             .unwrap()
             .unwrap();
-        let as_customer = compile_read_filter(&QUEUE, &QUEUE.actions[0], Some(&customer))
-            .unwrap()
-            .unwrap();
 
         assert!(as_rep.matches(&unassigned));
         assert!(!as_rep.matches(&assigned));
-        assert!(!as_customer.matches(&unassigned));
+        assert!(compile_read_filter(&QUEUE, &QUEUE.actions[0], Some(&customer)).is_err());
     }
 
     const SEMANTICS_ATTRS: &[AttributeDef] = &[
