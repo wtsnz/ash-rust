@@ -1,3 +1,23 @@
+#[allow(dead_code)]
+pub(crate) mod ast;
+#[allow(dead_code)]
+pub(crate) mod bind;
+#[allow(dead_code)]
+pub(crate) mod builder;
+#[allow(dead_code)]
+pub(crate) mod eval;
+#[allow(dead_code)]
+pub(crate) mod source;
+#[allow(dead_code)]
+pub(crate) mod template;
+#[allow(dead_code)]
+pub(crate) mod typecheck;
+
+#[cfg(test)]
+mod unified_tests {
+    include!("tests.rs");
+}
+
 use crate::error::{Error, Result};
 use crate::resource::{AttrType, ResourceDef};
 use crate::value::{FieldMap, Value};
