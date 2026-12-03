@@ -578,12 +578,16 @@ let orgs = Org::query(&ctx)
     .all()
     .await?;
 
-// Load onto already-fetched records (`Ash.load/3` equivalent), reusing a `Load<R>` plan:
+// Load onto already-fetched records (`Ash.load/3` equivalent), reusing a `Load<R>` plan
+// (works uniformly for `resource!` and `#[derive(Resource)]` without importing `ResourceExt`;
+// root `filter`/`sort`/`limit`/`offset` are rejected on `load_on`):
 let card_plan = Load::<Chirp>::new()
     .aggregate(Chirp::likes_count)
     .load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count));
-let hydrated = Chirp::load_on(&ctx, chirps, card_plan.clone()).await?;
-let single = chirp.load_with(&ctx, card_plan).await?;
+let hydrated = card_plan.load_on(&ctx, chirps).await?;
+let single = card_plan.load_one(&ctx, chirp).await?;
+// With `use ash_core::ResourceExt;` in scope, `chirp.load_with(&ctx, card_plan)` and
+// `Chirp::load_on(&ctx, chirps, card_plan)` are also available.
 
 let reloaded = post.reload(&ctx).await?;
 post.destroy(&ctx).await?;
