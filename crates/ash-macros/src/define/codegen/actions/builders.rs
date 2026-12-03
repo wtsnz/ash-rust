@@ -282,21 +282,6 @@ pub fn expand_action_builders(def: &ResourceDefinition, has_primary_read: bool) 
                 ::ash_core::get(ctx, id).await
             }
         });
-        let has_load_on_conflict = actions.iter().any(|a| {
-            a.name == "load_on"
-                || (matches!(a.kind, ActionKind::Update | ActionKind::Destroy) && a.name == "load")
-        });
-        if !has_load_on_conflict {
-            resource_methods.push(quote! {
-                pub async fn load_on<D: ::ash_core::DataLayer>(
-                    ctx: &::ash_core::Context<D>,
-                    records: ::std::vec::Vec<Self>,
-                    plan: ::ash_core::Load<Self>,
-                ) -> ::ash_core::Result<::std::vec::Vec<Self>> {
-                    ::ash_core::load_on(ctx, records, plan).await
-                }
-            });
-        }
     }
 
     if let Some(create_act) = actions

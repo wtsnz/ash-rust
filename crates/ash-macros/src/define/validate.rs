@@ -612,18 +612,27 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
             ));
         }
     }
-    let readable_fields: Vec<_> = attr_names
+    let field_policy_targets: Vec<_> = attr_names
         .iter()
         .chain(&names.calcs)
         .chain(&names.aggs)
+        .chain(&names.rels)
         .cloned()
         .collect();
     for fp in &def.field_policies {
-        if !readable_fields.iter().any(|n| n == &fp.field.to_string()) {
-            errors.push(slot_error(&fp.field, "field", &readable_fields, &names));
+        if !field_policy_targets
+            .iter()
+            .any(|n| n == &fp.field.to_string())
+        {
+            errors.push(slot_error(
+                &fp.field,
+                "field",
+                &field_policy_targets,
+                &names,
+            ));
         }
         for check in &fp.checks {
-            validate_policy_effect(check, &policy_fields, def.actor.as_ref(), errors);
+            validate_policy_effect(check, &field_policy_targets, def.actor.as_ref(), errors);
         }
     }
 
@@ -1830,6 +1839,36 @@ mod tests {
             }
         }});
         assert!(msg.contains("Did you mean `title`?"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_field_policy_allows_relationship_and_calculation_operand() {
+        let mut def: ResourceDefinition = syn::parse2(quote! {
+            TestResource {
+                attributes {
+                    id: Uuid [pk];
+                    risk_level: i64;
+                    api_token: Option<String>;
+                }
+                relationships {
+                    has_many comments: Comment;
+                }
+                calculations {
+                    risk_score: i64 = risk_level * 10;
+                }
+                field_policies {
+                    field comments {
+                        authorize_if always;
+                    }
+                    field api_token {
+                        authorize_if expr(risk_score < 50);
+                    }
+                }
+            }
+        })
+        .unwrap();
+        let errors = validate(&mut def);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn expand_completion_namespaces(def: &ResourceDefinition) -> TokenStream {
         let ty = &a.ty;
         quote! { pub #id: #ty }
     });
-    let readable_fields = def
+    let readable_fields: Vec<_> = def
         .attributes
         .iter()
         .map(|field| (&field.ident, &field.ty))
@@ -45,12 +45,18 @@ fn expand_completion_namespaces(def: &ResourceDefinition) -> TokenStream {
                 .map(|field| (&field.ident, &field.ty)),
         )
         .chain(def.aggregates.iter().map(|field| (&field.ident, &field.ty)))
-        .map(|(id, ty)| quote! { pub #id: #ty });
-    let rel_fields = def.relationships.iter().map(|r| {
-        let id = &r.ident;
-        let dest = &r.dest;
-        quote! { pub #id: #dest }
-    });
+        .map(|(id, ty)| quote! { pub #id: #ty })
+        .collect();
+    let rel_fields: Vec<_> = def
+        .relationships
+        .iter()
+        .map(|r| {
+            let id = &r.ident;
+            let dest = &r.dest;
+            quote! { pub #id: #dest }
+        })
+        .collect();
+    let field_policy_fields = readable_fields.iter().chain(&rel_fields);
     let action_fields = def.actions.iter().map(|a| {
         let id = &a.name;
         quote! { pub #id: () }
@@ -85,6 +91,10 @@ fn expand_completion_namespaces(def: &ResourceDefinition) -> TokenStream {
         #[allow(dead_code, non_camel_case_types)]
         struct __AshRelFields {
             #(#rel_fields,)*
+        }
+        #[allow(dead_code, non_camel_case_types)]
+        struct __AshFieldPolicyFields {
+            #(#field_policy_fields,)*
         }
         #[allow(dead_code, non_camel_case_types)]
         struct __AshActionNames {
@@ -630,6 +640,7 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                     let __ash_accept: &__AshAcceptFields = loop {};
                     let __ash_rel: &__AshRelFields = loop {};
                     let __ash_readable: &__AshReadableFields = loop {};
+                    let __ash_field_policy: &__AshFieldPolicyFields = loop {};
                     let __ash_actions: &__AshActionNames = loop {};
                     #actor_bind
                     #(#action_probes)*
@@ -742,7 +753,7 @@ fn expand_cross_section_probes(def: &ResourceDefinition) -> Vec<TokenStream> {
     for fp in &def.field_policies {
         let field = &fp.field;
         probes.push(ns_field_probe(
-            &Ident::new("__ash_readable", field.span()),
+            &Ident::new("__ash_field_policy", field.span()),
             field,
         ));
         for check in &fp.checks {
@@ -813,6 +824,10 @@ fn check_ref(effect: &PolicyEffectSpec) -> &PolicyCheckExpr {
 fn policy_slot_probe(def: &ResourceDefinition, field: &Ident) -> TokenStream {
     if def.relationships.iter().any(|r| r.ident == *field) {
         ns_field_probe(&Ident::new("__ash_rel", field.span()), field)
+    } else if def.calculations.iter().any(|c| c.ident == *field)
+        || def.aggregates.iter().any(|a| a.ident == *field)
+    {
+        ns_field_probe(&Ident::new("__ash_readable", field.span()), field)
     } else {
         ns_field_probe(&Ident::new("__ash_accept", field.span()), field)
     }
