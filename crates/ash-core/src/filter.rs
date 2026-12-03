@@ -167,51 +167,6 @@ impl From<Filter> for Expr {
     }
 }
 
-/// SQL `AND` over three-valued results: false wins, then unknown.
-pub fn all_of(results: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
-    let mut unknown = false;
-    for result in results {
-        match result {
-            Some(false) => return Some(false),
-            None => unknown = true,
-            Some(true) => {}
-        }
-    }
-    if unknown { None } else { Some(true) }
-}
-
-/// SQL `OR` over three-valued results: true wins, then unknown.
-pub fn any_of(results: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
-    let mut unknown = false;
-    for result in results {
-        match result {
-            Some(true) => return Some(true),
-            None => unknown = true,
-            Some(false) => {}
-        }
-    }
-    if unknown { None } else { Some(false) }
-}
-
-/// SQL `IN`: unknown for a null value, or when nothing matched but the list holds a null.
-pub fn in_list(
-    got: Option<&Value>,
-    values: &[Value],
-    same: impl Fn(&Value, &Value) -> bool,
-) -> Option<bool> {
-    let got = got.filter(|got| !got.is_null())?;
-    if values
-        .iter()
-        .any(|value| !value.is_null() && same(got, value))
-    {
-        Some(true)
-    } else if values.iter().any(Value::is_null) {
-        None
-    } else {
-        Some(false)
-    }
-}
-
 /// Whether `text` matches the SQL `LIKE` `pattern`: `%` matches any run of characters,
 /// `_` any one character, and `\` makes the next character literal.
 pub fn like_matches(text: &str, pattern: &str) -> bool {

@@ -100,7 +100,7 @@ pub use expr::{
     promote_numeric_types, synth_type, typecheck_expr, unify_branch_types,
 };
 pub use extension::ResourceExtension;
-pub use filter::{Filter, all_of, any_of, in_list, like_matches, text_matches};
+pub use filter::{Filter, like_matches, text_matches};
 pub use guarded::Guarded;
 pub use keys::{
     Aggregate, AggregateName, Attr, Calc, CalcName, FieldName, RelName, Relation, TextValue,

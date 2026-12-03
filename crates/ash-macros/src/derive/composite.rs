@@ -49,10 +49,7 @@ pub fn expand_typed_map(input: DeriveInput) -> Result<TokenStream> {
     let name = &input.ident;
     let type_name = name.to_string();
     let Data::Struct(data) = &input.data else {
-        return Err(Error::new_spanned(
-            &input,
-            "AshTypedMap can only be derived on structs",
-        ));
+        return Err(Error::new_spanned(&input, "AshTypedMap can only be derived on structs"));
     };
     let Fields::Named(fields) = &data.fields else {
         return Err(Error::new_spanned(&input, "AshTypedMap needs named fields"));
@@ -104,10 +101,7 @@ pub fn expand_union(input: DeriveInput) -> Result<TokenStream> {
     let name = &input.ident;
     let type_name = name.to_string();
     let Data::Enum(data) = &input.data else {
-        return Err(Error::new_spanned(
-            &input,
-            "AshUnion can only be derived on enums",
-        ));
+        return Err(Error::new_spanned(&input, "AshUnion can only be derived on enums"));
     };
     let mut members = Vec::new();
     let mut to_value = Vec::new();
@@ -115,16 +109,10 @@ pub fn expand_union(input: DeriveInput) -> Result<TokenStream> {
     for variant in &data.variants {
         let ident = &variant.ident;
         let Fields::Unnamed(fields) = &variant.fields else {
-            return Err(Error::new_spanned(
-                variant,
-                "an AshUnion member holds one value: `Member(Type)`",
-            ));
+            return Err(Error::new_spanned(variant, "an AshUnion member holds one value: `Member(Type)`"));
         };
         if fields.unnamed.len() != 1 {
-            return Err(Error::new_spanned(
-                variant,
-                "an AshUnion member holds one value: `Member(Type)`",
-            ));
+            return Err(Error::new_spanned(variant, "an AshUnion member holds one value: `Member(Type)`"));
         }
         let ty = &fields.unnamed[0].ty;
         let member = renamed(&variant.attrs)?.unwrap_or_else(|| snake_case(&ident.to_string()));

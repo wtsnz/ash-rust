@@ -91,14 +91,11 @@ impl Value {
             Self::Null => serde_json::Value::Null,
             Self::Bool(b) => serde_json::Value::Bool(*b),
             Self::Int(i) => serde_json::Value::from(*i),
-            Self::Float(n) => serde_json::Number::from_f64(*n)
-                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            Self::Float(n) => serde_json::Number::from_f64(*n).map_or(serde_json::Value::Null, serde_json::Value::Number),
             Self::Uuid(u) => serde_json::Value::String(u.to_string()),
             Self::String(s) => serde_json::Value::String(s.clone()),
             Self::Map(m) => serde_json::Value::Object(
-                m.iter()
-                    .map(|(k, v)| (k.clone(), v.to_plain_json()))
-                    .collect(),
+                m.iter().map(|(k, v)| (k.clone(), v.to_plain_json())).collect(),
             ),
             Self::Array(a) => serde_json::Value::Array(a.iter().map(Self::to_plain_json).collect()),
         }
@@ -112,9 +109,7 @@ impl Value {
             serde_json::Value::Bool(b) => Self::Bool(b),
             serde_json::Value::Number(n) => match n.as_i64() {
                 Some(i) => Self::Int(i),
-                None => n
-                    .as_f64()
-                    .map_or_else(|| Self::String(n.to_string()), Self::Float),
+                None => n.as_f64().map_or_else(|| Self::String(n.to_string()), Self::Float),
             },
             serde_json::Value::String(s) => match Uuid::parse_str(&s) {
                 Ok(u) => Self::Uuid(u),
@@ -407,9 +402,7 @@ pub type FieldMap = HashMap<String, Value>;
 /// text), as Ash's primary keys are.
 pub fn required_pk(fields: &FieldMap, key: &str) -> Result<Value> {
     match fields.get(key) {
-        Some(Value::Null) | None => Err(Error::Missing {
-            field: key.to_string(),
-        }),
+        Some(Value::Null) | None => Err(Error::Missing { field: key.to_string() }),
         Some(value) => Ok(value.clone()),
     }
 }
@@ -422,9 +415,7 @@ pub fn pk_cast(ty: crate::resource::AttrType, value: &Value) -> Option<Value> {
         (_, Value::Null) => None,
         (AttrType::Uuid, Value::String(text)) => Uuid::parse_str(text).ok().map(Value::Uuid),
         (AttrType::Integer, Value::String(text)) => text.parse().ok().map(Value::Int),
-        (AttrType::Uuid, Value::Uuid(_)) | (AttrType::Integer, Value::Int(_)) => {
-            Some(value.clone())
-        }
+        (AttrType::Uuid, Value::Uuid(_)) | (AttrType::Integer, Value::Int(_)) => Some(value.clone()),
         (AttrType::Uuid | AttrType::Integer, _) => None,
         (_, value) => Some(value.clone()),
     }

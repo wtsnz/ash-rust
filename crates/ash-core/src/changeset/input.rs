@@ -32,9 +32,7 @@ where
     V: Into<Value>,
 {
     fn into_field_map(self) -> FieldMap {
-        self.into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect()
+        self.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
     }
 }
 
@@ -44,8 +42,6 @@ where
     V: Into<Value> + Clone,
 {
     fn into_field_map(self) -> FieldMap {
-        self.into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect()
+        self.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
     }
 }

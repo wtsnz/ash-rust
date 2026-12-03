@@ -252,9 +252,11 @@ fn parse_one_action(input: ParseStream, errors: &mut Vec<Error>) -> Result<Actio
                     }
                     let items;
                     let _ = syn::bracketed!(items in body);
-                    let exprs = Punctuated::<Expr, Token![,]>::parse_terminated(&items)?;
-                    for expr in exprs {
-                        changes.push(parse_change(&expr, errors)?);
+                    while !items.is_empty() {
+                        changes.push(parse_change_stream(&items, errors)?);
+                        if items.peek(Token![,]) {
+                            let _: Token![,] = items.parse()?;
+                        }
                     }
                     if body.peek(Token![;]) {
                         let _: Token![;] = body.parse()?;
@@ -662,23 +664,6 @@ pub fn parse_change(expr: &Expr, errors: &mut Vec<Error>) -> Result<ChangeSpec> 
             Err(Error::new_spanned(
                 call,
                 "expected `optimistic_lock(field)`",
-            ))
-        }
-        "atomic_update" => {
-            if call.args.len() == 2 {
-                let field = expr_to_ident(&call.args[0])?;
-                let tokens = quote::quote!(#call);
-                let arg_tokens = {
-                    let arg = &call.args[1];
-                    quote::quote!(#arg)
-                };
-                let expr = syn::parse::Parser::parse2(super::expr::parse_expr, arg_tokens)
-                    .map_err(|_| Error::new_spanned(tokens, "invalid atomic_update expression"))?;
-                return Ok(ChangeSpec::AtomicUpdate { field, expr });
-            }
-            Err(Error::new_spanned(
-                call,
-                "expected `atomic_update(field, expression)`",
             ))
         }
         "custom" => {

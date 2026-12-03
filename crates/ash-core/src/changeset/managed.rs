@@ -17,10 +17,7 @@ pub(crate) fn extract_managed_relationships(
 ) -> Vec<ManagedRelationshipSpec> {
     let mut managed_relationships = Vec::new();
     for change in action.changes {
-        if let Change::ManageRelationship {
-            relationship,
-            rel_type,
-        } = change
+        if let Change::ManageRelationship { relationship, rel_type } = change
             && let Some(val) = arguments.get(*relationship)
         {
             let mut inputs = Vec::new();
@@ -45,9 +42,7 @@ pub(crate) fn extract_managed_relationships(
         }
     }
     for rel in resource.relationships {
-        if !managed_relationships
-            .iter()
-            .any(|m| m.relationship == rel.name)
+        if !managed_relationships.iter().any(|m| m.relationship == rel.name)
             && let Some(val) = arguments.get(rel.name)
         {
             let mut inputs = Vec::new();
