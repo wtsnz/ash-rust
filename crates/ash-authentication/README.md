@@ -382,9 +382,24 @@ Subjects of any key type add these breaking changes:
   actor key type.
 - `AshToken.subject` changes from `UUID` to `TEXT` in Postgres. Apply
   `20261202000000_text_token_subjects` from [migrations](migrations), or generate the
-  change with cargo-ash. UUID subjects keep their sessions: their text is the `sub`
-  their JWTs already carry. SQLite already stores subjects as text. The down migration
-  deletes sessions of subjects without UUID keys.
+  change with cargo-ash. Existing durable UUID sessions stay valid on upgrade (`USING
+  subject::text` produces the same lowercase UUID spelling JWTs already carry; SQLite
+  already stores subjects as text).
+  - **Table rewrite and locking:** PostgreSQL's `ALTER COLUMN subject TYPE TEXT USING
+    subject::text` rewrites `ash_tokens` under an `ACCESS EXCLUSIVE` lock, blocking
+    reads and writes to the token table while it runs. Plan a maintenance window for
+    large token tables.
+  - **Rollback invalidates all sessions:** Rolling back deletes every persisted
+    session and token in `ash_tokens` (`DELETE FROM ash_tokens;`) before narrowing
+    `subject` back to `UUID`. A stored row cannot prove its subject came from a
+    UUID-key resource (a string-key subject can be UUID-shaped), so keeping any row on
+    downgrade is unsafe; users must sign in again.
+  - **Generated app migrations:** `cargo-ash` codegen emits only `ALTER TABLE
+    "ash_tokens" ALTER COLUMN "subject" TYPE UUID USING "subject"::UUID;` for the down
+    migration, which fails once non-UUID subjects exist and would otherwise retain
+    UUID-shaped text rows. Applications that generate their own copy of the token
+    table must apply the same down rule by editing the generated `.down.sql` to run
+    `DELETE FROM "ash_tokens";` before the `ALTER TABLE` statement.
 
 No schema or dependency change is required for step 11. Pruning also removes legacy
 permanent tombstones identified by `purpose = 'revocation'`, a nil subject and

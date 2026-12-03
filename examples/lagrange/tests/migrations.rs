@@ -177,3 +177,82 @@ async fn postgres_history_renames_without_losing_rows() {
     .unwrap();
     assert_eq!(tables, 0);
 }
+
+#[tokio::test]
+async fn postgres_text_token_subjects_rollback_clears_all_sessions() {
+    let Ok(base) = std::env::var("DATABASE_URL") else {
+        assert!(std::env::var("CI").is_err(), "CI must set DATABASE_URL");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let schema = format!("lagrange_tokens_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{separator}options=-c%20search_path%3D{schema}%2Cpublic");
+    let db = Postgres::connect(&url).await.unwrap();
+    let raw = sqlx::PgPool::connect(&url).await.unwrap();
+
+    assert_eq!(
+        db.migrate(lagrange::migrations_dir()).await.unwrap().len(),
+        7
+    );
+    sqlx::raw_sql(
+        "INSERT INTO ash_tokens (id, resource, tenant_key, jti, subject, purpose, expires_at) VALUES
+          ('00000000-0000-0000-0000-000000000001', 'CrewMember', 'null', 'jti-uuid', '11111111-1111-1111-1111-111111111111', 'access', 4102444800),
+          ('00000000-0000-0000-0000-000000000002', 'StringUser', 'null', 'jti-uuid-shaped-text', '22222222-2222-2222-2222-222222222222', 'access', 4102444800),
+          ('00000000-0000-0000-0000-000000000003', 'StringUser', 'null', 'jti-plain-text', 'alice', 'access', 4102444800),
+          ('00000000-0000-0000-0000-000000000004', 'IntUser', 'null', 'jti-int', '42', 'access', 4102444800);",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        db.rollback(lagrange::migrations_dir())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("20261202234750")
+    );
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ash_tokens")
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+    let col_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'ash_tokens' AND column_name = 'subject'",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(col_type, "uuid");
+
+    assert_eq!(
+        db.migrate(lagrange::migrations_dir()).await.unwrap().len(),
+        1
+    );
+    let col_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'ash_tokens' AND column_name = 'subject'",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(col_type, "text");
+    sqlx::raw_sql(
+        "INSERT INTO ash_tokens (id, resource, tenant_key, jti, subject, purpose, expires_at) VALUES
+          ('00000000-0000-0000-0000-000000000005', 'StringUser', 'null', 'jti-after-reupgrade', 'bob', 'access', 4102444800);",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+
+    raw.close().await;
+    drop(db);
+    sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
