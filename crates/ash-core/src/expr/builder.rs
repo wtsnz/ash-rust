@@ -362,36 +362,36 @@ impl Expr {
 }
 
 fn value_matches_attr_type(value: &Value, ty: AttrType) -> bool {
-    match (value, ty) {
-        (Value::Null, _) => true,
-        (Value::Bool(_), AttrType::Boolean) => true,
-        (Value::Int(_), AttrType::Integer) => true,
-        (Value::Float(_), AttrType::Float) => true,
-        (Value::Uuid(_), AttrType::Uuid) => true,
-        (
-            Value::String(_),
-            AttrType::String
-            | AttrType::CiString
-            | AttrType::Atom { .. }
-            | AttrType::Date
-            | AttrType::UtcDatetime { .. }
-            | AttrType::Decimal
-            | AttrType::Float
-            | AttrType::Uuid
-            | AttrType::Inet
-            | AttrType::Binary
-            | AttrType::Vector { .. },
-        ) => true,
-        (Value::Array(_), AttrType::Array { .. }) => true,
-        (
-            Value::Map(_),
-            AttrType::Map
-            | AttrType::Embedded(_)
-            | AttrType::TypedMap { .. }
-            | AttrType::Union { .. },
-        ) => true,
-        _ => false,
-    }
+    matches!(
+        (value, ty),
+        (Value::Null, _)
+            | (Value::Bool(_), AttrType::Boolean)
+            | (Value::Int(_), AttrType::Integer)
+            | (Value::Float(_), AttrType::Float)
+            | (Value::Uuid(_), AttrType::Uuid)
+            | (
+                Value::String(_),
+                AttrType::String
+                    | AttrType::CiString
+                    | AttrType::Atom { .. }
+                    | AttrType::Date
+                    | AttrType::UtcDatetime { .. }
+                    | AttrType::Decimal
+                    | AttrType::Float
+                    | AttrType::Uuid
+                    | AttrType::Inet
+                    | AttrType::Binary
+                    | AttrType::Vector { .. },
+            )
+            | (Value::Array(_), AttrType::Array { .. })
+            | (
+                Value::Map(_),
+                AttrType::Map
+                    | AttrType::Embedded(_)
+                    | AttrType::TypedMap { .. }
+                    | AttrType::Union { .. },
+            )
+    )
 }
 
 impl From<Value> for Expr {
