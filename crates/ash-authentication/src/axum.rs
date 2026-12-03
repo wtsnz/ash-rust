@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::BoundIdentity;
-use ash_core::{Context, DataLayer, Resource};
+use ash_core::{ActorId, Context, DataLayer, Resource};
 use axum::extract::{FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -9,11 +9,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::error::AuthError;
 use crate::strategy::AuthStrategy;
-use crate::token::JwtService;
+use crate::token::{JwtService, TokenPair};
 
 /// Async request authentication configured with a strategy and server-resolved tenant.
 /// Expose this type through Axum's `FromRef` instead of exposing a bare JwtService.
@@ -159,10 +158,48 @@ pub struct AuthTokenResponse {
     /// Token scheme ("Bearer").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
-    /// Authenticated User ID.
-    pub user_id: Uuid,
+    /// Authenticated user ID: a JSON string for UUID and string keys, or a JSON number for
+    /// integer keys.
+    pub user_id: serde_json::Value,
     /// User role if present on record.
     pub role: Option<String>,
+}
+
+/// Encode a supported subject key for JSON auth responses: UUIDs and strings as JSON
+/// strings, integers as JSON numbers.
+fn user_id_json(id: &ActorId) -> serde_json::Value {
+    match id {
+        ActorId::Uuid(uuid) => serde_json::Value::String(uuid.to_string()),
+        ActorId::Int(n) => serde_json::Value::from(*n),
+        ActorId::String(s) => serde_json::Value::String(s.clone()),
+    }
+}
+
+fn record_user_id_json<R: Resource>(record: &R) -> Result<serde_json::Value, AuthRejection> {
+    let id = ActorId::from_primary_key(&R::DEF, record.pk())
+        .map_err(|err| AuthRejection::AuthError(AuthError::Core(err)))?;
+    Ok(user_id_json(&id))
+}
+
+fn token_response<R: Resource>(
+    record: &R,
+    pair: TokenPair,
+) -> Result<AuthTokenResponse, AuthRejection> {
+    let fields = record.to_fields();
+    let role = match fields.get("role") {
+        Some(ash_core::Value::String(r)) => Some(r.clone()),
+        _ => None,
+    };
+
+    Ok(AuthTokenResponse {
+        token: pair.access_token.clone(),
+        access_token: Some(pair.access_token),
+        refresh_token: Some(pair.refresh_token),
+        expires_in: Some(pair.expires_in),
+        token_type: Some(pair.token_type),
+        user_id: record_user_id_json(record)?,
+        role,
+    })
 }
 
 /// State container for the authentication router.
@@ -216,21 +253,7 @@ async fn sign_in_handler<R: Resource, D: DataLayer>(
         .await
         .map_err(AuthRejection::AuthError)?;
 
-    let fields = record.to_fields();
-    let role = match fields.get("role") {
-        Some(ash_core::Value::String(r)) => Some(r.clone()),
-        _ => None,
-    };
-
-    Ok(Json(AuthTokenResponse {
-        token: pair.access_token.clone(),
-        access_token: Some(pair.access_token),
-        refresh_token: Some(pair.refresh_token),
-        expires_in: Some(pair.expires_in),
-        token_type: Some(pair.token_type),
-        user_id: record.id(),
-        role,
-    }))
+    Ok(Json(token_response(&record, pair)?))
 }
 
 async fn refresh_handler<R: Resource, D: DataLayer>(
@@ -243,21 +266,7 @@ async fn refresh_handler<R: Resource, D: DataLayer>(
         .await
         .map_err(AuthRejection::AuthError)?;
 
-    let fields = record.to_fields();
-    let role = match fields.get("role") {
-        Some(ash_core::Value::String(r)) => Some(r.clone()),
-        _ => None,
-    };
-
-    Ok(Json(AuthTokenResponse {
-        token: pair.access_token.clone(),
-        access_token: Some(pair.access_token),
-        refresh_token: Some(pair.refresh_token),
-        expires_in: Some(pair.expires_in),
-        token_type: Some(pair.token_type),
-        user_id: record.id(),
-        role,
-    }))
+    Ok(Json(token_response(&record, pair)?))
 }
 
 async fn revoke_handler<R: Resource, D: DataLayer>(
@@ -329,7 +338,7 @@ async fn change_password_handler<R: Resource, D: DataLayer>(
 
     Ok(Json(serde_json::json!({
         "status": "password_changed",
-        "user_id": updated_user.pk().to_plain_json()
+        "user_id": record_user_id_json(&updated_user)?
     })))
 }
 
@@ -366,7 +375,7 @@ async fn reset_password_handler<R: Resource, D: DataLayer>(
 
     Ok(Json(serde_json::json!({
         "status": "password_reset",
-        "user_id": updated_user.pk().to_plain_json()
+        "user_id": record_user_id_json(&updated_user)?
     })))
 }
 
@@ -389,7 +398,7 @@ async fn me_handler<R: Resource, D: DataLayer>(
         .await
         .map_err(AuthRejection::AuthError)?;
     Ok(Json(serde_json::json!({
-        "user_id": identity.actor().id.to_value().to_plain_json(),
+        "user_id": user_id_json(&identity.actor().id),
         "role": identity.actor().role(),
         "tenant": identity.tenant(),
     })))

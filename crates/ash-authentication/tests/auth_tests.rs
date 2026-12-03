@@ -234,10 +234,12 @@ async fn test_axum_auth_router_and_auth_user_extractor() -> Result<()> {
         .await
         .unwrap()
         .to_bytes();
+    let raw_auth: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(raw_auth["user_id"], json!(user.id.to_string()));
     let auth_res: ash_authentication::AuthTokenResponse =
         serde_json::from_slice(&body_bytes).unwrap();
 
-    assert_eq!(auth_res.user_id, user.id);
+    assert_eq!(auth_res.user_id, json!(user.id.to_string()));
     assert_eq!(auth_res.role.as_deref(), None);
     let token = auth_res.token;
 
@@ -645,9 +647,11 @@ async fn test_axum_full_auth_lifecycle() -> Result<()> {
         .await
         .unwrap()
         .to_bytes();
+    let raw_auth: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(raw_auth["user_id"], json!(user.id.to_string()));
     let auth_res: ash_authentication::AuthTokenResponse =
         serde_json::from_slice(&body_bytes).unwrap();
-    assert_eq!(auth_res.user_id, user.id);
+    assert_eq!(auth_res.user_id, json!(user.id.to_string()));
     let initial_access_token = auth_res.token;
     let initial_refresh_token = auth_res
         .refresh_token
@@ -673,8 +677,11 @@ async fn test_axum_full_auth_lifecycle() -> Result<()> {
         .await
         .unwrap()
         .to_bytes();
+    let raw_refresh: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(raw_refresh["user_id"], json!(user.id.to_string()));
     let refresh_res: ash_authentication::AuthTokenResponse =
         serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(refresh_res.user_id, json!(user.id.to_string()));
     assert_ne!(initial_access_token, refresh_res.token);
     let second_access_token = refresh_res.token;
 
@@ -835,4 +842,320 @@ async fn test_axum_full_auth_lifecycle() -> Result<()> {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
     Ok(())
+}
+
+#[cfg(feature = "axum")]
+mod non_uuid_axum_routes {
+    use super::*;
+    use axum::Router;
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    mod int_route_user {
+        use super::*;
+
+        #[authentication]
+        ash_core::resource! {
+            IntRouteUser {
+                table "axum_int_route_users";
+                attributes {
+                    id: i64 [pk];
+                    email: String;
+                    role: String = "member";
+                }
+                authentication {
+                    strategy password { identity_field: email; }
+                    strategy tokens { token_lifetime_secs: 3600; }
+                }
+                actions {
+                    create register_with_password { accept [id, email]; }
+                    read read { primary; }
+                }
+            }
+        }
+    }
+
+    mod text_route_user {
+        use super::*;
+
+        #[authentication]
+        ash_core::resource! {
+            TextRouteUser {
+                table "axum_text_route_users";
+                attributes {
+                    id: String [pk];
+                    email: String;
+                    role: String = "editor";
+                }
+                authentication {
+                    strategy password { identity_field: email; }
+                    strategy tokens { token_lifetime_secs: 3600; }
+                }
+                actions {
+                    create register_with_password { accept [id, email]; }
+                    read read { primary; }
+                }
+            }
+        }
+    }
+
+    use int_route_user::IntRouteUser;
+    use text_route_user::TextRouteUser;
+
+    async fn post_json(
+        app: &Router,
+        uri: &str,
+        bearer: Option<&str>,
+        body: serde_json::Value,
+    ) -> (StatusCode, bytes::Bytes) {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("Content-Type", "application/json");
+        if let Some(token) = bearer {
+            builder = builder.header("Authorization", format!("Bearer {token}"));
+        }
+        let req = builder
+            .body(http_body_util::BodyExt::boxed(http_body_util::Full::from(
+                body.to_string(),
+            )))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, bytes)
+    }
+
+    async fn get_bearer(app: &Router, uri: &str, token: &str) -> (StatusCode, bytes::Bytes) {
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("Authorization", format!("Bearer {token}"))
+            .body(http_body_util::BodyExt::boxed(http_body_util::Full::new(
+                bytes::Bytes::new(),
+            )))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn test_axum_sign_in_and_refresh_with_integer_keys() -> Result<()> {
+        let runtime = ash_core::Runtime::new(Memory::new());
+        let ctx = runtime.bootstrap();
+        let jwt = Arc::new(JwtService::new(
+            "test-super-secret-int-axum-route-key-1234567890",
+        ));
+        let strategy = IntRouteUser::auth_strategy(&runtime);
+        let app: Router =
+            Router::new().nest("/auth", auth_router(strategy, jwt.clone(), ctx.clone()));
+
+        for (id, email) in [
+            (7_i64, "pos7@example.test"),
+            (-42_i64, "neg42@example.test"),
+            (i64::MAX, "max64@example.test"),
+        ] {
+            let user = IntRouteUser::register_with_password(&ctx)
+                .id(id)
+                .email(email)
+                .password("strong-password-123")
+                .password_confirmation("strong-password-123")
+                .await
+                .unwrap();
+            assert_eq!(user.id, id);
+
+            // POST /auth/sign-in returns user_id as a JSON number.
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/sign-in",
+                None,
+                json!({ "identity": email, "password": "strong-password-123" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(raw["user_id"].as_i64(), Some(id), "raw body: {raw}");
+            let sign_in: ash_authentication::AuthTokenResponse =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(sign_in.user_id, json!(id));
+            assert_eq!(sign_in.role.as_deref(), Some("member"));
+            let refresh_token = sign_in
+                .refresh_token
+                .expect("refresh token should be present");
+
+            // POST /auth/refresh returns user_id as the same JSON number.
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/refresh",
+                None,
+                json!({ "refresh_token": refresh_token }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(raw["user_id"].as_i64(), Some(id), "raw body: {raw}");
+            let refreshed: ash_authentication::AuthTokenResponse =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(refreshed.user_id, json!(id));
+
+            // GET /auth/me returns the same JSON number.
+            let (status, bytes) = get_bearer(&app, "/auth/me", &refreshed.token).await;
+            assert_eq!(status, StatusCode::OK);
+            let me: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(me["user_id"].as_i64(), Some(id), "me body: {me}");
+
+            // POST /auth/change-password returns the same JSON number.
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/change-password",
+                Some(&refreshed.token),
+                json!({
+                    "current_password": "strong-password-123",
+                    "new_password": "changed-password-456",
+                    "password_confirmation": "changed-password-456"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(changed["user_id"].as_i64(), Some(id));
+
+            // POST /auth/reset-password returns the same JSON number.
+            let (_, reset_token) = IntRouteUser::auth_strategy(&runtime)
+                .with_jwt_service((*jwt).clone())
+                .request_password_reset(&ctx, email)
+                .await
+                .unwrap();
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/reset-password",
+                None,
+                json!({
+                    "reset_token": reset_token,
+                    "new_password": "reset-password-789",
+                    "password_confirmation": "reset-password-789"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let reset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reset["user_id"].as_i64(), Some(id));
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_axum_sign_in_and_refresh_with_text_keys() -> Result<()> {
+        let runtime = ash_core::Runtime::new(Memory::new());
+        let ctx = runtime.bootstrap();
+        let jwt = Arc::new(JwtService::new(
+            "test-super-secret-text-axum-route-key-1234567890",
+        ));
+        let strategy = TextRouteUser::auth_strategy(&runtime);
+        let app: Router =
+            Router::new().nest("/auth", auth_router(strategy, jwt.clone(), ctx.clone()));
+
+        for (id, email) in [
+            ("alice-01", "alice@example.test"),
+            ("42", "numtext@example.test"),
+        ] {
+            let user = TextRouteUser::register_with_password(&ctx)
+                .id(id)
+                .email(email)
+                .password("strong-password-123")
+                .password_confirmation("strong-password-123")
+                .await
+                .unwrap();
+            assert_eq!(user.id, id);
+
+            // POST /auth/sign-in returns user_id as a JSON string.
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/sign-in",
+                None,
+                json!({ "identity": email, "password": "strong-password-123" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(raw["user_id"].as_str(), Some(id), "raw body: {raw}");
+            let sign_in: ash_authentication::AuthTokenResponse =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(sign_in.user_id, json!(id));
+            assert_eq!(sign_in.role.as_deref(), Some("editor"));
+            let refresh_token = sign_in
+                .refresh_token
+                .expect("refresh token should be present");
+
+            // POST /auth/refresh returns user_id as the same JSON string.
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/refresh",
+                None,
+                json!({ "refresh_token": refresh_token }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(raw["user_id"].as_str(), Some(id), "raw body: {raw}");
+            let refreshed: ash_authentication::AuthTokenResponse =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(refreshed.user_id, json!(id));
+
+            // GET /auth/me returns the same JSON string.
+            let (status, bytes) = get_bearer(&app, "/auth/me", &refreshed.token).await;
+            assert_eq!(status, StatusCode::OK);
+            let me: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(me["user_id"].as_str(), Some(id), "me body: {me}");
+
+            // POST /auth/change-password returns the same JSON string.
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/change-password",
+                Some(&refreshed.token),
+                json!({
+                    "current_password": "strong-password-123",
+                    "new_password": "changed-password-456",
+                    "password_confirmation": "changed-password-456"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(changed["user_id"].as_str(), Some(id));
+
+            // POST /auth/reset-password returns the same JSON string.
+            let (_, reset_token) = TextRouteUser::auth_strategy(&runtime)
+                .with_jwt_service((*jwt).clone())
+                .request_password_reset(&ctx, email)
+                .await
+                .unwrap();
+            let (status, bytes) = post_json(
+                &app,
+                "/auth/reset-password",
+                None,
+                json!({
+                    "reset_token": reset_token,
+                    "new_password": "reset-password-789",
+                    "password_confirmation": "reset-password-789"
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let reset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reset["user_id"].as_str(), Some(id));
+        }
+
+        Ok(())
+    }
 }
