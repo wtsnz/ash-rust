@@ -181,7 +181,13 @@ extractor. The standard router uses the same async decision for `/me` and
 
 All issued access, refresh and reset JWTs have a persisted `AshToken` row.
 The unique key is `(resource, tenant_key, subject, jti)`. `resource` is the subject's
-`ResourceDef::name`. Keep resource names unique within a token store. `tenant_key`
+`ResourceDef::name` (the unqualified struct name, e.g. `User`). **Known limitation:**
+two resources in different modules with the same short name (for example, two `User`
+resources) share one `resource` namespace in `AshToken` and in signed `resource` claims
+if they also share a JWT signing key and token table. The signed `sub_type` claim still
+separates different key types (such as integer `42` vs text `"42"`), and tenant checks
+separate tenants, but resources with the same short name and key type must use distinct
+resource names or distinct signing keys and token stores. `tenant_key`
 is the JSON encoding of the optional tenant: no tenant is `null`, while a tenant
 named `null` is the JSON string `"null"`. Empty strings remain distinct too.
 Missing state rejects the token. No local acceptance cache or local revocation
@@ -291,11 +297,16 @@ primary-key type — a `Date`, say, which stores as text — is refused by
 `ActorId::from_primary_key` before a token is signed or a session persisted, so
 issuance can always read the subject back. The JWT `sub` claim carries the key as
 canonical text (`ActorId`'s `Display`: a lowercase hyphenated UUID, a decimal integer,
-or the string), and `Claims::subject(ty)` reads it back as the subject resource's key
-type, rejecting any other spelling. `AshToken.subject` is `TEXT`, so revocation by
-subject, the `(resource, tenant_key, subject, jti)` namespace and credential versions
-work the same for every key type. `AuthStrategy::to_actor` returns `Result<Actor>`
-whose id is the record's `pk()` and whose principal resource is the subject resource.
+or the string), and every newly minted token (`access`, `refresh`, `password_reset`,
+`email_confirmation`) also signs `sub_type` (`"uuid"`, `"int"`, or `"string"`).
+`Claims::subject(ty)` — and `AuthStrategy` before any lookup — rejects any token whose
+`sub_type` does not match the subject resource's primary-key type, as well as any
+non-canonical `sub` spelling. Legacy tokens without `sub_type` are accepted only when
+the subject resource's primary key is a UUID, keeping existing UUID sessions valid.
+`AshToken.subject` is `TEXT`, so revocation by subject, the
+`(resource, tenant_key, subject, jti)` namespace and credential versions work the same
+for every key type. `AuthStrategy::to_actor` returns `Result<Actor>` whose id is the
+record's `pk()` and whose principal resource is the subject resource.
 
 ## Migrate existing installations
 
@@ -349,7 +360,9 @@ Step 11 adds these breaking changes:
 
 Subjects of any key type add these breaking changes:
 
-- `Claims::sub` is a `String`, `JwtService` signers take `impl Into<ActorId>`,
+- `Claims::sub` is a `String` and `Claims::sub_type` is an `Option<String>` (`"uuid"`,
+  `"int"`, or `"string"`, set on every newly minted token; absent legacy tokens are
+  accepted only for UUID subjects). `JwtService` signers take `impl Into<ActorId>`,
   `DatabaseTokenStore::revoke_all_for_subject` takes `&ActorId`, and
   `AuthStrategy::get_user_by_id` / `change_password` take `impl Into<ActorId>`.
   `AuthStrategy::to_actor` returns `Result<Actor>` and sets the actor's principal

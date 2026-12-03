@@ -50,6 +50,7 @@ async fn write_new_session<D: TransactionSupport>(data: D) {
     );
     let claims = Claims {
         sub: Uuid::new_v4().to_string(),
+        sub_type: Some("uuid".into()),
         resource: "User".into(),
         credential_version: 0,
         jti: "new-session".into(),
@@ -65,9 +66,10 @@ async fn write_new_session<D: TransactionSupport>(data: D) {
     assert!(store.consume(&claims).await.is_err());
 }
 
-fn session(sub: String, jti: &str) -> Claims {
+fn session(sub: String, sub_type: &str, jti: &str) -> Claims {
     Claims {
         sub,
+        sub_type: Some(sub_type.into()),
         resource: "User".into(),
         credential_version: 0,
         jti: jti.into(),
@@ -88,8 +90,8 @@ async fn keep_uuid_subject_sessions(data: ash_postgres::Postgres) {
         "User",
         runtime.credential_writes::<AshToken>(["revoked", "consumed"]),
     );
-    let uuid = session(Uuid::new_v4().to_string(), "uuid-session");
-    let int = session("42".into(), "int-session");
+    let uuid = session(Uuid::new_v4().to_string(), "uuid", "uuid-session");
+    let int = session("42".into(), "int", "int-session");
     store.store_token(&uuid).await.unwrap();
     store.store_token(&int).await.unwrap();
     assert!(data.rollback(migrations()).await.unwrap().is_some());

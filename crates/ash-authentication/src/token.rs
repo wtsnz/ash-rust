@@ -11,12 +11,34 @@ fn default_purpose() -> String {
     "access".to_string()
 }
 
+fn sub_type_for_actor_id(subject: &ActorId) -> &'static str {
+    match subject {
+        ActorId::Uuid(_) => "uuid",
+        ActorId::Int(_) => "int",
+        ActorId::String(_) => "string",
+    }
+}
+
+fn expected_sub_type(ty: AttrType) -> Option<&'static str> {
+    match ty {
+        AttrType::Uuid => Some("uuid"),
+        AttrType::Integer => Some("int"),
+        AttrType::String => Some("string"),
+        _ => None,
+    }
+}
+
 /// JWT token claims payload conforming to RFC 7519 standards.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Claims {
     /// Subject: the authenticated record's primary key as canonical text (as
     /// [`ActorId`] displays it), whatever its key type. Read it with [`Claims::subject`].
     pub sub: String,
+    /// Subject primary-key type (`"uuid"`, `"int"`, or `"string"`). Always set on newly
+    /// minted tokens; absent on legacy pre-key-type tokens, which are accepted only for
+    /// UUID subjects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_type: Option<String>,
     /// Resource namespace. Required; pre-version tokens are rejected.
     pub resource: String,
     /// Subject's persisted credential version when issued.
@@ -39,9 +61,27 @@ pub struct Claims {
 }
 
 impl Claims {
-    /// The subject's key, read as the subject resource's primary key type `ty`. Only
-    /// the canonical text [`JwtService`] signs is accepted.
+    /// The subject's key, read as the subject resource's primary key type `ty`. Rejects
+    /// any token whose signed `sub_type` does not match `ty` as well as non-canonical
+    /// spellings. A legacy token without `sub_type` is accepted only when `ty` is
+    /// [`AttrType::Uuid`].
     pub fn subject(&self, ty: AttrType) -> Result<ActorId> {
+        let expected = expected_sub_type(ty)
+            .ok_or_else(|| AuthError::InvalidToken("unsupported subject key type".into()))?;
+        match self.sub_type.as_deref() {
+            Some(actual) if actual == expected => {}
+            None if ty == AttrType::Uuid => {}
+            Some(actual) => {
+                return Err(AuthError::InvalidToken(format!(
+                    "subject key type mismatch: expected '{expected}', got '{actual}'"
+                )));
+            }
+            None => {
+                return Err(AuthError::InvalidToken(format!(
+                    "missing subject key type for '{expected}' subject"
+                )));
+            }
+        }
         ActorId::parse(ty, &self.sub)
             .ok_or_else(|| AuthError::InvalidToken("invalid subject".into()))
     }
@@ -263,6 +303,7 @@ impl JwtService {
 
         let claims = Claims {
             sub: subject.to_string(),
+            sub_type: Some(sub_type_for_actor_id(&subject).into()),
             resource: namespace.0.into(),
             credential_version: namespace.1,
             exp,
@@ -354,22 +395,132 @@ mod tests {
     #[test]
     fn subjects_of_any_key_type() {
         let service = JwtService::new("my-super-secret-key-that-is-at-least-32-chars-long");
-        let token = service
+        let uuid = Uuid::new_v4();
+
+        // Every minted token purpose carries `sub_type`.
+        for (subject, expected_type) in [
+            (ActorId::Uuid(uuid), "uuid"),
+            (ActorId::Int(42), "int"),
+            (ActorId::String("42".into()), "string"),
+        ] {
+            for token in [
+                service
+                    .sign_access_token(subject.clone(), None, None, "User", 0)
+                    .unwrap(),
+                service
+                    .sign_refresh_token(subject.clone(), None, None, "User", 0)
+                    .unwrap(),
+                service
+                    .sign_reset_token(subject.clone(), None, "User", 0)
+                    .unwrap(),
+                service
+                    .sign_confirmation_token(subject.clone(), None, "User", 0)
+                    .unwrap(),
+            ] {
+                let claims = service.verify_token(&token).unwrap();
+                assert_eq!(claims.sub_type.as_deref(), Some(expected_type));
+            }
+        }
+
+        // Cross-key-type tokens are rejected even when `sub` parses as the other type.
+        let int_token = service
             .sign_access_token(42_i64, None, None, "User", 0)
             .unwrap();
-        let claims = service.verify_token(&token).unwrap();
-        assert_eq!(claims.sub, "42");
-        assert_eq!(claims.subject(AttrType::Integer).unwrap(), ActorId::Int(42));
-        assert!(claims.subject(AttrType::Uuid).is_err());
-        let token = service
-            .sign_access_token("alice", None, None, "User", 0)
-            .unwrap();
-        let claims = service.verify_token(&token).unwrap();
+        let int_claims = service.verify_token(&int_token).unwrap();
+        assert_eq!(int_claims.sub, "42");
+        assert_eq!(int_claims.sub_type.as_deref(), Some("int"));
         assert_eq!(
-            claims.subject(AttrType::String).unwrap(),
-            ActorId::String("alice".into())
+            int_claims.subject(AttrType::Integer).unwrap(),
+            ActorId::Int(42)
         );
+        assert!(int_claims.subject(AttrType::String).is_err());
+        assert!(int_claims.subject(AttrType::Uuid).is_err());
+
+        let text_token = service
+            .sign_access_token("42", None, None, "User", 0)
+            .unwrap();
+        let text_claims = service.verify_token(&text_token).unwrap();
+        assert_eq!(text_claims.sub_type.as_deref(), Some("string"));
+        assert_eq!(
+            text_claims.subject(AttrType::String).unwrap(),
+            ActorId::String("42".into())
+        );
+        assert!(text_claims.subject(AttrType::Integer).is_err());
+        assert!(text_claims.subject(AttrType::Uuid).is_err());
+
+        let uuid_token = service
+            .sign_access_token(uuid, None, None, "User", 0)
+            .unwrap();
+        let uuid_claims = service.verify_token(&uuid_token).unwrap();
+        assert_eq!(uuid_claims.sub_type.as_deref(), Some("uuid"));
+        assert_eq!(
+            uuid_claims.subject(AttrType::Uuid).unwrap(),
+            ActorId::Uuid(uuid)
+        );
+        assert!(uuid_claims.subject(AttrType::String).is_err());
+        assert!(uuid_claims.subject(AttrType::Integer).is_err());
+
+        let uuid_text_token = service
+            .sign_access_token(uuid.to_string(), None, None, "User", 0)
+            .unwrap();
+        let uuid_text_claims = service.verify_token(&uuid_text_token).unwrap();
+        assert_eq!(uuid_text_claims.sub_type.as_deref(), Some("string"));
+        assert!(uuid_text_claims.subject(AttrType::Uuid).is_err());
+    }
+
+    #[test]
+    fn legacy_tokens_without_sub_type_only_work_for_uuid_subjects() {
+        let secret = "my-super-secret-key-that-is-at-least-32-chars-long";
+        let service = JwtService::new(secret);
+        let key = EncodingKey::from_secret(secret.as_bytes());
+        let uuid = Uuid::new_v4();
+
+        let legacy_uuid = encode(
+            &Header::default(),
+            &serde_json::json!({
+                "sub": uuid.to_string(),
+                "resource": "User",
+                "credential_version": 0,
+                "exp": 4102444800_u64,
+                "iat": 0,
+                "jti": "legacy-uuid",
+                "purpose": "access",
+            }),
+            &key,
+        )
+        .unwrap();
+        let claims = service.verify_token(&legacy_uuid).unwrap();
+        assert!(claims.sub_type.is_none());
+        assert_eq!(claims.subject(AttrType::Uuid).unwrap(), ActorId::Uuid(uuid));
+        assert!(claims.subject(AttrType::String).is_err());
         assert!(claims.subject(AttrType::Integer).is_err());
+
+        let legacy_int = encode(
+            &Header::default(),
+            &serde_json::json!({
+                "sub": "42",
+                "resource": "User",
+                "credential_version": 0,
+                "exp": 4102444800_u64,
+                "iat": 0,
+                "jti": "legacy-int",
+                "purpose": "access",
+            }),
+            &key,
+        )
+        .unwrap();
+        let claims = service.verify_token(&legacy_int).unwrap();
+        assert!(claims.sub_type.is_none());
+        assert!(claims.subject(AttrType::Integer).is_err());
+        assert!(claims.subject(AttrType::String).is_err());
+        assert!(claims.subject(AttrType::Uuid).is_err());
+
+        // An unknown `sub_type` is always rejected, even for UUID subjects.
+        let bogus = Claims {
+            sub_type: Some("date".into()),
+            ..service.verify_token(&legacy_uuid).unwrap()
+        };
+        assert!(bogus.subject(AttrType::Uuid).is_err());
     }
 
     #[test]
