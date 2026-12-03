@@ -140,9 +140,10 @@ impl<R: Resource> AuthStrategy<R> {
         Ok(Filter::eq(pk.name, id))
     }
 
-    /// The record's primary key, as a token subject and actor id.
+    /// The record's primary key, as a token subject and actor id. Only a UUID, integer or
+    /// string key can be one: any other key type is refused before a token is signed.
     fn subject_of(&self, user: &R) -> Result<ActorId> {
-        ActorId::try_from(user.pk()).map_err(AuthError::Core)
+        ActorId::from_primary_key(self.resource_def, user.pk()).map_err(AuthError::Core)
     }
 
     fn password_config(&self) -> Result<&PasswordStrategyDef> {
@@ -618,9 +619,10 @@ impl<R: Resource> AuthStrategy<R> {
     }
 
     /// Convert an authenticated record into an `ash_core::Actor` ready for `Runtime::bind`:
-    /// its id is the record's primary key, of any scalar key type.
+    /// its id is the record's primary key, of any scalar key type, and it carries this
+    /// resource so ownership checks can tell it from another resource with the same key.
     pub fn to_actor(&self, record: &R) -> Result<Actor> {
-        let mut actor = Actor::new(self.subject_of(record)?);
+        let mut actor = Actor::new(self.subject_of(record)?).of_resource(self.resource_def.name);
         for (k, v) in record.to_fields() {
             // Do not copy password hashes into the actor metadata
             if !self.resource_def.sensitive_attribute(&k)

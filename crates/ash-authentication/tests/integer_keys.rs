@@ -2,8 +2,8 @@
 //! the key as `sub`, sessions are stored and revoked by it, and the actor they
 //! authenticate as is identified by it.
 
-use ash_authentication::{AshToken, AuthStrategy, JwtService, authentication};
-use ash_core::{ActorId, Context, DataLayer, Runtime};
+use ash_authentication::{AshToken, AuthError, AuthStrategy, JwtService, authentication};
+use ash_core::{ActorId, Context, DataLayer, Date, Resource, Runtime};
 use ash_memory::Memory;
 use ash_sqlite::Sqlite;
 use uuid::Uuid;
@@ -35,6 +35,31 @@ ash_core::resource! {
         }
     }
 }
+
+/// A subject whose key type cannot identify an actor, though it stores as text.
+pub mod dated_user {
+    use super::*;
+
+    #[authentication]
+    ash_core::resource! {
+        DatedUser {
+            table "dated_key_users";
+            attributes {
+                id: Date [pk];
+                email: String;
+            }
+            authentication {
+                strategy password { identity_field: email; }
+                strategy tokens { token_lifetime_secs: 3600; }
+            }
+            actions {
+                read read { primary; }
+            }
+        }
+    }
+}
+
+use dated_user::DatedUser;
 
 struct Fixture<D: DataLayer> {
     runtime: Runtime<D>,
@@ -79,6 +104,7 @@ async fn signed_in<D: DataLayer>(f: &Fixture<D>, email: &str, password: &str) ->
 }
 
 async fn scenario<D: DataLayer + Clone>(f: Fixture<D>) {
+    date_primary_keys_never_become_subjects(&f.runtime);
     let jwt = f.strategy.jwt_service().unwrap();
 
     // The token's subject is the integer key, and authenticating gives an actor with it.
@@ -95,6 +121,7 @@ async fn scenario<D: DataLayer + Clone>(f: Fixture<D>) {
         .await
         .unwrap();
     assert_eq!(identity.actor().id, ActorId::Int(f.member.id));
+    assert_eq!(identity.actor().resource(), Some("Member"));
     assert_eq!(identity.actor().role(), Some("member"));
     assert!(identity.bind(&f.runtime).actor().is_some());
 
@@ -196,8 +223,27 @@ async fn scenario<D: DataLayer + Clone>(f: Fixture<D>) {
     let member = f.strategy.authenticate_api_key(&f.ctx, &key).await.unwrap();
     let actor = f.strategy.to_actor(&member).unwrap();
     assert_eq!(actor.id, ActorId::Int(f.member.id));
+    assert_eq!(actor.resource(), Some("Member"));
     assert!(actor.attr("api_key_hash").is_none());
     assert!(actor.attr("hashed_password").is_none());
+}
+
+/// A key type no token can carry is refused before anything is signed or stored.
+fn date_primary_keys_never_become_subjects<D: DataLayer>(runtime: &Runtime<D>) {
+    let strategy = DatedUser::auth_strategy(runtime);
+    let user = DatedUser::from_fields(&ash_core::fields! {
+        "id" => "2026-01-02",
+        "email" => "dated@example.test",
+    })
+    .unwrap();
+    let error = strategy.to_actor(&user).unwrap_err();
+    assert!(
+        matches!(error, AuthError::Core(ash_core::Error::TypeMismatch { .. })),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("date"), "{error}");
+    // The key stores as text, which is why the declared type must be checked too.
+    assert_eq!(user.pk(), ash_core::Value::String("2026-01-02".into()));
 }
 
 #[tokio::test]
