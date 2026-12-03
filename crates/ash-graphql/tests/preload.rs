@@ -848,3 +848,171 @@ async fn a_mutation_result_checks_field_policies_against_the_record_as_stored() 
         json!({ "title": "Labelled", "commentCount": null })
     );
 }
+
+static SECRET_PARENT_DEF: ResourceDef = ResourceDef {
+    name: "SecretParent",
+    table: "secret_parents",
+    attributes: &[
+        AttributeDef::uuid_pk("id"),
+        AttributeDef::required("name", AttrType::String),
+    ],
+    relationships: &[rel(
+        "hidden_invoices",
+        RelKind::HasMany,
+        || &OPEN_CHILD_DEF,
+        "id",
+        "parent_id",
+    )],
+    field_policies: &[FieldPolicyDef::new(
+        "hidden_invoices",
+        &[PolicyEffect::AuthorizeIf(Check::ActorAttributeEquals {
+            attr: "role",
+            value: ash_core::ConstValue::Str("admin"),
+        })],
+    )],
+    ..AUTHOR_DEF
+};
+
+static OPEN_CHILD_DEF: ResourceDef = ResourceDef {
+    name: "OpenChild",
+    table: "open_children",
+    attributes: &[
+        AttributeDef::uuid_pk("id"),
+        AttributeDef::required("parent_id", AttrType::Uuid),
+        AttributeDef::required("label", AttrType::String),
+    ],
+    relationships: &[],
+    ..AUTHOR_DEF
+};
+
+/// Relationship field policies hold on both preloaded queries and the non-preloaded
+/// fallback resolver (`object.rs`), whether shaped (`limit`) or unshaped (with or
+/// without a `DataLoader`).
+#[tokio::test]
+async fn relationship_field_policies_hold_on_preloaded_and_fallback_resolvers() {
+    use async_graphql::dynamic::{Field, FieldFuture, FieldValue, Object, Schema, TypeRef};
+
+    let data = Counting::default();
+    let parent_id = insert(&data, &SECRET_PARENT_DEF, &[("name", Value::from("Vault"))]).await;
+    insert(
+        &data,
+        &OPEN_CHILD_DEF,
+        &[
+            ("parent_id", Value::Uuid(parent_id)),
+            ("label", Value::from("top-secret")),
+        ],
+    )
+    .await;
+
+    // 1. Preloaded query path
+    let preloaded_schema = AshGraphQL::from_resources(&[&SECRET_PARENT_DEF, &OPEN_CHILD_DEF])
+        .finish::<Counting>()
+        .unwrap();
+    let reader = Actor::new(Uuid::new_v4()).with_attr("role", "reader");
+    let admin = Actor::new(Uuid::new_v4()).with_attr("role", "admin");
+
+    let query = "{ listSecretParents { results { name hiddenInvoices { label } shaped: hiddenInvoices(limit: 5) { label } } } }";
+    let reader_res = preloaded_schema
+        .execute(
+            Request::new(query)
+                .data(ash_core::Runtime::new(data.clone()).bind(Some(reader.clone()), None)),
+        )
+        .await;
+    assert!(reader_res.errors.is_empty(), "{:?}", reader_res.errors);
+    assert_eq!(
+        reader_res.data.into_json().unwrap()["listSecretParents"]["results"],
+        json!([{ "name": "Vault", "hiddenInvoices": [], "shaped": [] }])
+    );
+
+    let admin_res = preloaded_schema
+        .execute(
+            Request::new(query)
+                .data(ash_core::Runtime::new(data.clone()).bind(Some(admin.clone()), None)),
+        )
+        .await;
+    assert!(admin_res.errors.is_empty(), "{:?}", admin_res.errors);
+    assert_eq!(
+        admin_res.data.into_json().unwrap()["listSecretParents"]["results"],
+        json!([{ "name": "Vault", "hiddenInvoices": [{ "label": "top-secret" }], "shaped": [{ "label": "top-secret" }] }])
+    );
+
+    // 2. Non-preloaded fallback path (custom root returns a presented `View` without preload)
+    let parent_obj = ash_graphql::build_resource_object::<Counting>(&SECRET_PARENT_DEF);
+    let child_obj = ash_graphql::build_resource_object::<Counting>(&OPEN_CHILD_DEF);
+    let mut query_root = Object::new("Query");
+    query_root = query_root.field(Field::new(
+        "rawParent",
+        TypeRef::named("SecretParent"),
+        move |ctx| {
+            FieldFuture::new(async move {
+                let ash = ctx
+                    .data::<ash_core::Context<Counting>>()
+                    .expect("context installed");
+                let raw = FieldMap::from([
+                    ("id".to_string(), Value::Uuid(parent_id)),
+                    ("name".to_string(), Value::from("Vault")),
+                ]);
+                let view = ash
+                    .presenter(&SECRET_PARENT_DEF)
+                    .unwrap()
+                    .present(raw.into(), None)
+                    .unwrap();
+                Ok(Some(FieldValue::owned_any(view)))
+            })
+        },
+    ));
+    let mut fallback_builder = Schema::build("Query", None, None)
+        .register(query_root)
+        .register(parent_obj)
+        .register(child_obj);
+    fallback_builder = ash_graphql::sort::register_sort_order(fallback_builder);
+    fallback_builder =
+        ash_graphql::register_resource_filter_inputs(fallback_builder, &OPEN_CHILD_DEF);
+    fallback_builder =
+        ash_graphql::register_resource_sort_inputs(fallback_builder, &OPEN_CHILD_DEF);
+    let fallback_schema = fallback_builder.finish().unwrap();
+
+    let fallback_query = "{ rawParent { name hiddenInvoices { label } shaped: hiddenInvoices(limit: 5) { label } } }";
+    let reader_ctx = ash_core::Runtime::new(data.clone()).bind(Some(reader), None);
+    let reader_fallback = fallback_schema
+        .execute(Request::new(fallback_query).data(reader_ctx.clone()).data(
+            async_graphql::dataloader::DataLoader::new(
+                ash_graphql::AshBatchLoader::new(reader_ctx),
+                tokio::spawn,
+            ),
+        ))
+        .await;
+    assert!(
+        reader_fallback.errors.is_empty(),
+        "{:?}",
+        reader_fallback.errors
+    );
+    assert_eq!(
+        reader_fallback.data.into_json().unwrap()["rawParent"],
+        json!({ "name": "Vault", "hiddenInvoices": [], "shaped": [] }),
+        "GraphQL non-preloaded fallback must enforce relationship field_policies"
+    );
+
+    let admin_ctx = ash_core::Runtime::new(data.clone()).bind(Some(admin), None);
+    let admin_fallback = fallback_schema
+        .execute(Request::new(fallback_query).data(admin_ctx.clone()).data(
+            async_graphql::dataloader::DataLoader::new(
+                ash_graphql::AshBatchLoader::new(admin_ctx),
+                tokio::spawn,
+            ),
+        ))
+        .await;
+    assert!(
+        admin_fallback.errors.is_empty(),
+        "{:?}",
+        admin_fallback.errors
+    );
+    assert_eq!(
+        admin_fallback.data.into_json().unwrap()["rawParent"],
+        json!({
+            "name": "Vault",
+            "hiddenInvoices": [{ "label": "top-secret" }],
+            "shaped": [{ "label": "top-secret" }]
+        })
+    );
+}
