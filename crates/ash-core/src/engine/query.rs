@@ -180,6 +180,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         let mut query = query;
         query.lock = self.lock;
         query.distinct_on = self.distinct_on.clone();
+        query.context = self.ctx.metadata().clone();
         scope_read(
             &R::DEF,
             action,
@@ -254,6 +255,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                 offset: this.offset,
                 lock: this.lock,
                 distinct_on: this.distinct_on.clone(),
+                context: this.ctx.metadata().clone(),
             },
         )?;
         let mut rows = this

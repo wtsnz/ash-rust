@@ -7,7 +7,7 @@ use crate::data_layer::{CompiledQuery, Sort};
 use crate::error::Result;
 use crate::filter::Filter;
 use crate::pipeline::apply_tenant_scope;
-use crate::policy::compile_read_filter;
+use crate::policy::compile_read_filter_with_env;
 use crate::resource::ResourceDef;
 use crate::value::FieldMap;
 
@@ -91,13 +91,18 @@ pub(crate) fn scope_discovery(
     }
     filters.push(crate::read_plan::argument_filter(resource, arguments));
     filters.extend(query.filter.take());
-    let policy_filters: Vec<Filter> = compile_read_filter(resource, action, actor)?
+    let policy_env = crate::expr::TemplateEnv::empty()
+        .with_actor(actor)
+        .with_tenant(query.tenant.as_deref())
+        .with_context(&query.context)
+        .with_arguments(arguments)
+        .with_argument_defs(action.arguments);
+    let policy_filters: Vec<Filter> = compile_read_filter_with_env(resource, action, &policy_env)?
         .into_iter()
         .collect();
     let planned = crate::read_plan::plan_filter_with_filled(
         resource,
-        actor,
-        query.tenant.as_deref(),
+        &policy_env,
         crate::TrustedExpr::Filter(Filter::and(filters)),
         policy_filters,
     )?;

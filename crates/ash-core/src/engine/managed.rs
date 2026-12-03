@@ -72,12 +72,11 @@ async fn destroy_child<D: DataLayer>(
         None => {
             static HARD_DESTROY: ActionDef = ActionDef::destroy("cascade_destroy");
             let action = primary_action(dest_def, ActionKind::Destroy).unwrap_or(&HARD_DESTROY);
-            crate::policy::authorize_write(
-                dest_def,
-                action,
-                ctx.authorization_actor(),
-                Some(child_row),
-            )?;
+            let env = crate::TemplateEnv::empty()
+                .with_actor(ctx.authorization_actor())
+                .with_tenant(ctx.tenant())
+                .with_context(ctx.metadata());
+            crate::policy::authorize_write_with_env(dest_def, action, &env, Some(child_row))?;
             if cascade.enter(dest_def, child_id.clone()) {
                 Box::pin(cascade_deletes(
                     ctx,
@@ -171,7 +170,11 @@ pub(crate) async fn persist_destroy<D: DataLayer>(
             .into_iter()
             .next()
             .ok_or(Error::NotFound)?;
-        crate::policy::authorize_write(resource, action, ctx.authorization_actor(), Some(&stored))?;
+        let env = crate::TemplateEnv::empty()
+            .with_actor(ctx.authorization_actor())
+            .with_tenant(ctx.tenant())
+            .with_context(ctx.metadata());
+        crate::policy::authorize_write_with_env(resource, action, &env, Some(&stored))?;
         stored
     } else {
         existing_fields.clone()
@@ -254,7 +257,11 @@ pub async fn handle_cascading_deletes<D: DataLayer>(
             .ok_or(Error::NotFound)?;
         static DESTROY: ActionDef = ActionDef::destroy("cascade_destroy");
         let action = primary_action(resource, ActionKind::Destroy).unwrap_or(&DESTROY);
-        crate::policy::authorize_write(resource, action, tx.authorization_actor(), Some(&stored))?;
+        let env = crate::TemplateEnv::empty()
+            .with_actor(tx.authorization_actor())
+            .with_tenant(tx.tenant())
+            .with_context(tx.metadata());
+        crate::policy::authorize_write_with_env(resource, action, &env, Some(&stored))?;
         let cascade = Cascade::new(true);
         cascade.enter(resource, parent_id.clone());
         cascade_deletes(&tx, resource, parent_id, &stored, &cascade).await

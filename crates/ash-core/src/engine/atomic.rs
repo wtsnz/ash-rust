@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::expr::{Expr, TemplateEnv};
 use crate::filter::Filter;
 use crate::pipeline::{check_builtin_validation, pk_name, validate_given};
-use crate::policy::write_filter;
+use crate::policy::write_filter_with_env;
 use crate::resource::{AttrType, OnDelete, RelKind, ResourceDef};
 use crate::value::{FieldMap, Value};
 
@@ -90,12 +90,11 @@ impl Guards {
         query.filter = match query
             .filter
             .map(|filter| {
-                crate::read_plan::plan_filled_filter(
-                    resource,
-                    ctx.authorization_actor(),
-                    query.tenant.as_deref(),
-                    filter,
-                )
+                let env = TemplateEnv::empty()
+                    .with_actor(ctx.authorization_actor())
+                    .with_tenant(query.tenant.as_deref())
+                    .with_context(ctx.metadata());
+                crate::read_plan::plan_filled_filter(resource, &env, filter)
             })
             .transpose()
         {
@@ -196,6 +195,8 @@ pub(crate) fn read_scope(
     resource: &'static ResourceDef,
     read: Option<&ActionDef>,
     actor: Option<&Actor>,
+    tenant: Option<&str>,
+    context: &FieldMap,
 ) -> Result<Option<Filter>> {
     let Some(read) = read else {
         return Ok(None);
@@ -204,7 +205,11 @@ pub(crate) fn read_scope(
     if let Some(ref rf) = read_filter {
         crate::expr::check_literal_null_eq(rf.as_expr())?;
     }
-    let policies = crate::policy::compile_read_filter(resource, read, actor)?;
+    let env = TemplateEnv::empty()
+        .with_actor(actor)
+        .with_tenant(tenant)
+        .with_context(context);
+    let policies = crate::policy::compile_read_filter_with_env(resource, read, &env)?;
     Ok(Some(Filter::and(read_filter.into_iter().chain(policies))))
 }
 
@@ -235,6 +240,7 @@ fn atomic_query<D>(
         filter,
         tenant,
         actor: ctx.authorization_actor().cloned(),
+        context: ctx.metadata().clone(),
         limit: Some(1),
         ..crate::data_layer::CompiledQuery::default()
     })
@@ -432,6 +438,7 @@ pub(crate) struct PlanInput<'a> {
     pub actor: Option<&'a Actor>,
     pub authorization_actor: Option<&'a Actor>,
     pub tenant: Option<&'a str>,
+    pub context: &'a FieldMap,
     /// Values set outright: the accepted input, or what a changeset already changes.
     pub sets: FieldMap,
     /// Accepted/forced inputs stripped from `sets` because they equal the existing
@@ -464,6 +471,7 @@ impl<'a> PlanInput<'a> {
             actor: ctx.actor(),
             authorization_actor: ctx.authorization_actor(),
             tenant: ctx.tenant(),
+            context: ctx.metadata(),
             sets,
             unchanged: None,
             arguments,
@@ -533,6 +541,7 @@ fn plan_update(
         actor,
         authorization_actor,
         tenant,
+        context,
         mut sets,
         unchanged,
         arguments,
@@ -624,6 +633,7 @@ fn plan_update(
                 let env = TemplateEnv::empty()
                     .with_actor(actor)
                     .with_tenant(tenant)
+                    .with_context(context)
                     .with_arguments(arguments)
                     .with_argument_defs(action.arguments)
                     .with_atomic_update(&update);
@@ -675,7 +685,13 @@ fn plan_update(
     // Policies no record passes refuse it once its validations have passed on what it
     // sets, as Ash validates a changeset's input before authorizing it.
     let allowed = if authorize {
-        write_filter(resource, action, authorization_actor)?
+        let policy_env = TemplateEnv::empty()
+            .with_actor(authorization_actor)
+            .with_tenant(tenant)
+            .with_context(context)
+            .with_arguments(arguments)
+            .with_argument_defs(action.arguments);
+        write_filter_with_env(resource, action, &policy_env)?
     } else {
         Filter::true_()
     };

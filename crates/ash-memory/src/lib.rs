@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use ash_core::{
     AggregateKind, AttrType, CompiledQuery, DataLayer, Error, EvalContext, EvalHost, Expr,
     FieldMap, Filter, RecordHost, ResourceDef, Result, SchemaSupport, TemplateEnv,
-    TransactionSupport, Traversal, Value, apply_named_with_args, check_literal_null_eq,
+    TransactionSupport, Traversal, Value, apply_named_with_env, check_literal_null_eq,
     compare_typed, eval_expr,
 };
 
@@ -411,7 +411,16 @@ impl DataLayer for Memory {
                     &mut computed,
                 )?;
                 if let Some(filter) = &query.filter {
-                    rows.retain(|row| row_matches_filter(tables, tenant, resource, filter, row));
+                    rows.retain(|row| {
+                        row_matches_filter_with_context(
+                            tables,
+                            tenant,
+                            &query.context,
+                            resource,
+                            filter,
+                            row,
+                        )
+                    });
                 }
                 if let Some(limit) = query.limit {
                     rows.truncate(limit);
@@ -420,6 +429,7 @@ impl DataLayer for Memory {
                     tables,
                     tenant,
                     actor: query.actor.as_ref(),
+                    context: &query.context,
                 };
                 let mut updated = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -492,7 +502,16 @@ impl DataLayer for Memory {
                     &mut computed,
                 )?;
                 if let Some(filter) = &query.filter {
-                    rows.retain(|row| row_matches_filter(tables, tenant, resource, filter, row));
+                    rows.retain(|row| {
+                        row_matches_filter_with_context(
+                            tables,
+                            tenant,
+                            &query.context,
+                            resource,
+                            filter,
+                            row,
+                        )
+                    });
                 }
                 if let Some(limit) = query.limit {
                     rows.truncate(limit);
@@ -501,6 +520,7 @@ impl DataLayer for Memory {
                     tables,
                     tenant,
                     actor: query.actor.as_ref(),
+                    context: &query.context,
                 };
                 for row in &rows {
                     for condition in conditions {
@@ -562,7 +582,16 @@ impl DataLayer for Memory {
                 &mut computed,
             )?;
             if let Some(filter) = &query.filter {
-                rows.retain(|row| row_matches_filter(&tables, tenant, resource, filter, row));
+                rows.retain(|row| {
+                    row_matches_filter_with_context(
+                        &tables,
+                        tenant,
+                        &query.context,
+                        resource,
+                        filter,
+                        row,
+                    )
+                });
             }
 
             let by_sort: Vec<&str> = query.sort.iter().map(|sort| sort.field.as_str()).collect();
@@ -578,7 +607,16 @@ impl DataLayer for Memory {
             if !query.sort.is_empty() {
                 // A guarded sort reads its field as null where the guard doesn't hold.
                 let sort_value = |row: &FieldMap, sort: &ash_core::Sort| match &sort.guard {
-                    Some(guard) if !row_matches_filter(&tables, tenant, resource, guard, row) => {
+                    Some(guard)
+                        if !row_matches_filter_with_context(
+                            &tables,
+                            tenant,
+                            &query.context,
+                            resource,
+                            guard,
+                            row,
+                        ) =>
+                    {
                         Value::Null
                     }
                     _ => ash_core::derived::sort_value(row, sort)
@@ -671,6 +709,7 @@ struct MemoryHost<'a> {
     tables: &'a Tables,
     tenant: Option<&'a str>,
     actor: Option<&'a ash_core::Actor>,
+    context: &'a FieldMap,
 }
 
 impl EvalHost for MemoryHost<'_> {
@@ -693,12 +732,14 @@ impl EvalHost for MemoryHost<'_> {
             tables: self.tables,
             tenant: self.tenant,
             actor: node.actor(),
+            context: self.context,
         };
         let matches = |dest_row: &FieldMap| {
             let dest_row = with_calculations(
                 self.tables,
                 self.tenant,
                 node.actor(),
+                self.context,
                 dest_res,
                 rel_filter,
                 dest_row,
@@ -752,6 +793,7 @@ impl EvalHost for MemoryHost<'_> {
                                 self.tables,
                                 self.tenant,
                                 node.actor(),
+                                self.context,
                                 through_res,
                                 filter,
                                 jr,
@@ -814,13 +856,34 @@ fn row_matches_filter(
     filter: &Filter,
     row: &FieldMap,
 ) -> bool {
-    row_matches_expr(tables, tenant, None, resource, filter.as_expr(), row)
+    let empty = FieldMap::new();
+    row_matches_filter_with_context(tables, tenant, &empty, resource, filter, row)
+}
+
+fn row_matches_filter_with_context(
+    tables: &Tables,
+    tenant: Option<&str>,
+    context: &FieldMap,
+    resource: &ResourceDef,
+    filter: &Filter,
+    row: &FieldMap,
+) -> bool {
+    row_matches_expr(
+        tables,
+        tenant,
+        None,
+        context,
+        resource,
+        filter.as_expr(),
+        row,
+    )
 }
 
 fn row_matches_expr(
     tables: &Tables,
     tenant: Option<&str>,
     actor: Option<&ash_core::Actor>,
+    context: &FieldMap,
     resource: &ResourceDef,
     expr: &Expr,
     row: &FieldMap,
@@ -829,6 +892,7 @@ fn row_matches_expr(
         tables,
         tenant,
         actor,
+        context,
     };
     matches!(
         eval_expr(expr, &EvalContext::new(resource, row, &host)),
@@ -842,6 +906,7 @@ fn with_calculations<'r>(
     tables: &Tables,
     tenant: Option<&str>,
     actor: Option<&ash_core::Actor>,
+    context: &FieldMap,
     resource: &ResourceDef,
     expr: &Expr,
     row: &'r FieldMap,
@@ -858,6 +923,8 @@ fn with_calculations<'r>(
     let mut row = row.clone();
     let query = CompiledQuery {
         actor: actor.cloned(),
+        tenant: tenant.map(str::to_string),
+        context: context.clone(),
         filter: Some(Filter::from_expr(expr.clone())),
         ..Default::default()
     };
@@ -924,12 +991,16 @@ fn compute<'a>(
     for row in rows.iter_mut() {
         for name in &calculations {
             let args = query.calculation_args.get(*name).unwrap_or(&empty_args);
-            ash_core::derived::apply_calculation(
+            let env = TemplateEnv::empty()
+                .with_actor(query.actor.as_ref())
+                .with_tenant(tenant)
+                .with_context(&query.context)
+                .with_arguments(args);
+            ash_core::derived::apply_calculation_with_env(
                 resource,
-                query.actor.as_ref(),
+                &env,
                 row,
                 name,
-                args,
                 query.needs_trusted_value(name),
             )?;
         }
@@ -977,6 +1048,8 @@ fn strip_unrequested_aggregates(resource: &ResourceDef, query: &CompiledQuery, r
 fn actor_reads(
     tables: &Tables,
     tenant: Option<&str>,
+    actor: Option<&ash_core::Actor>,
+    context: &FieldMap,
     resource: &'static ResourceDef,
     policy: &std::result::Result<Option<Filter>, ()>,
     row: &FieldMap,
@@ -989,17 +1062,21 @@ fn actor_reads(
             let mut names = Vec::new();
             filter.collect_fields(&mut names);
             let mut row = row.clone();
+            let env = TemplateEnv::empty()
+                .with_actor(actor)
+                .with_tenant(tenant)
+                .with_context(context);
             for name in names
                 .into_iter()
                 .filter(|name| resource.calculation(name).is_some())
             {
                 if !row.contains_key(name)
-                    && apply_named_with_args(resource, &mut row, name, &FieldMap::new()).is_err()
+                    && apply_named_with_env(resource, &mut row, name, &env).is_err()
                 {
                     return false;
                 }
             }
-            row_matches_filter(tables, tenant, resource, filter, &row)
+            row_matches_filter_with_context(tables, tenant, context, resource, filter, &row)
         }
         Err(()) => false,
     }
@@ -1008,10 +1085,11 @@ fn actor_reads(
 /// `resource`'s read policies for `actor`: a filter, none, or `Err` if it may read nothing.
 fn read_policy(
     tenant: Option<&str>,
+    context: &FieldMap,
     resource: &'static ResourceDef,
     actor: Option<&ash_core::Actor>,
 ) -> Result<std::result::Result<Option<Filter>, ()>> {
-    match ash_core::related_read_filter(resource, actor, tenant) {
+    match ash_core::related_read_filter_with_context(resource, actor, tenant, context) {
         Ok(filter) if filter.is_true() => Ok(Ok(None)),
         Ok(filter) => Ok(Ok(Some(filter))),
         Err(Error::Forbidden) => Ok(Err(())),
@@ -1028,6 +1106,11 @@ fn apply_aggregates(
     query: &CompiledQuery,
 ) -> Result<()> {
     let actor = query.actor.as_ref();
+    let context = &query.context;
+    let base_env = TemplateEnv::empty()
+        .with_actor(actor)
+        .with_tenant(tenant)
+        .with_context(context);
     for agg_name in needed {
         let agg = resource.aggregate(agg_name).ok_or_else(|| {
             Error::Invalid(format!(
@@ -1041,7 +1124,8 @@ fn apply_aggregates(
                 agg.relationship, agg.name, resource.name
             ))
         })?;
-        let own_visibility = ash_core::field_read_condition(resource, agg.name, actor)?;
+        let own_visibility =
+            ash_core::field_read_condition_with_env(resource, agg.name, &base_env)?;
         let trusted = query.needs_trusted_value(agg.name);
         let visible = |row: &FieldMap| {
             own_visibility
@@ -1056,20 +1140,19 @@ fn apply_aggregates(
             continue;
         }
         let dest = (rel.destination)();
-        let dest_policy = read_policy(tenant, dest, actor)?;
+        let dest_policy = read_policy(tenant, context, dest, actor)?;
         let source_field = match agg.kind {
             AggregateKind::First { field } | AggregateKind::Sum { field } => Some(field),
             _ => None,
         };
         let visibility = source_field
-            .map(|field| ash_core::field_read_condition(dest, field, actor))
+            .map(|field| ash_core::field_read_condition_with_env(dest, field, &base_env))
             .transpose()?
             .flatten();
         let projected_value = |row: &FieldMap, field: &str| {
-            if visibility
-                .as_ref()
-                .is_some_and(|condition| !row_matches_filter(tables, tenant, dest, condition, row))
-            {
+            if visibility.as_ref().is_some_and(|condition| {
+                !row_matches_filter_with_context(tables, tenant, context, dest, condition, row)
+            }) {
                 Value::Null
             } else {
                 ash_core::derived::projected_value(row, field)
@@ -1082,8 +1165,7 @@ fn apply_aggregates(
             .map(|src| {
                 let raw = src.get();
                 check_literal_null_eq(&raw.expr)?;
-                let env = TemplateEnv::empty().with_actor(actor).with_tenant(tenant);
-                src.resolve(&env)
+                src.resolve(&base_env)
             })
             .transpose()?;
 
@@ -1091,7 +1173,9 @@ fn apply_aggregates(
             .get(&table_key(dest, tenant))
             .map(|t| {
                 t.values()
-                    .filter(|dest_row| actor_reads(tables, tenant, dest, &dest_policy, dest_row))
+                    .filter(|dest_row| {
+                        actor_reads(tables, tenant, actor, context, dest, &dest_policy, dest_row)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1134,13 +1218,21 @@ fn apply_aggregates(
                 let dest_on_join = rel
                     .destination_attribute_on_join_resource
                     .unwrap_or(rel.destination_attribute);
-                let through_policy = read_policy(tenant, through_def, actor)?;
+                let through_policy = read_policy(tenant, context, through_def, actor)?;
                 let join_rows: Vec<&FieldMap> = tables
                     .get(&table_key(through_def, tenant))
                     .map(|t| {
                         t.values()
                             .filter(|jr| {
-                                actor_reads(tables, tenant, through_def, &through_policy, jr)
+                                actor_reads(
+                                    tables,
+                                    tenant,
+                                    actor,
+                                    context,
+                                    through_def,
+                                    &through_policy,
+                                    jr,
+                                )
                             })
                             .collect()
                     })
@@ -1172,8 +1264,8 @@ fn apply_aggregates(
                 .filter(|dest_row| {
                     if let Some(ref expr) = agg_filter_expr {
                         let dest_row =
-                            with_calculations(tables, tenant, actor, dest, expr, dest_row);
-                        row_matches_expr(tables, tenant, actor, dest, expr, &dest_row)
+                            with_calculations(tables, tenant, actor, context, dest, expr, dest_row);
+                        row_matches_expr(tables, tenant, actor, context, dest, expr, &dest_row)
                     } else {
                         true
                     }

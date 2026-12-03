@@ -148,10 +148,14 @@ pub(crate) async fn load_related_raw<D: DataLayer>(
             if first_values.is_empty() {
                 return Ok(vec![Vec::new(); sources.len()]);
             }
+            let env = crate::TemplateEnv::empty()
+                .with_actor(ctx.authorization_actor())
+                .with_tenant(ctx.tenant())
+                .with_context(ctx.metadata());
             let read = related_read(
                 ctx,
                 dest,
-                crate::policy::readable_condition(dest, &columns, ctx.authorization_actor())?,
+                crate::policy::readable_condition(dest, &columns, &env)?,
                 &query.reading(&columns),
             )?;
             let mut groups: BTreeMap<Vec<Value>, Vec<FieldMap>> = BTreeMap::new();
@@ -208,14 +212,14 @@ pub(crate) async fn load_related_raw<D: DataLayer>(
             if source_ids.is_empty() {
                 return Ok(vec![Vec::new(); sources.len()]);
             }
+            let env = crate::TemplateEnv::empty()
+                .with_actor(ctx.authorization_actor())
+                .with_tenant(ctx.tenant())
+                .with_context(ctx.metadata());
             let read = related_read(
                 ctx,
                 dest,
-                crate::policy::readable_condition(
-                    dest,
-                    &[rel.destination_attribute],
-                    ctx.authorization_actor(),
-                )?,
+                crate::policy::readable_condition(dest, &[rel.destination_attribute], &env)?,
                 &query.reading(&[rel.destination_attribute]),
             )?;
             let mut groups: BTreeMap<Vec<Value>, Vec<FieldMap>> = BTreeMap::new();
@@ -223,11 +227,7 @@ pub(crate) async fn load_related_raw<D: DataLayer>(
             let joins = related_read(
                 ctx,
                 through,
-                crate::policy::readable_condition(
-                    through,
-                    &[source_on_join, dest_on_join],
-                    ctx.authorization_actor(),
-                )?,
+                crate::policy::readable_condition(through, &[source_on_join, dest_on_join], &env)?,
                 &RelatedQuery::default(),
             )?;
             let by = PerKey::Through {
@@ -317,11 +317,13 @@ pub async fn count_related_query<D: DataLayer>(
         ..RelatedQuery::default()
     };
     // The rows the page links: their keys readable to the actor.
+    let policy_env = crate::TemplateEnv::empty()
+        .with_actor(ctx.authorization_actor())
+        .with_tenant(ctx.tenant())
+        .with_context(ctx.metadata());
     let linkable = |columns: &[&str]| -> Result<CompiledQuery> {
         let mut base = unpaged(related_read(ctx, dest, None, &shape)?);
-        if let Some(readable) =
-            crate::policy::readable_condition(dest, columns, ctx.authorization_actor())?
-        {
+        if let Some(readable) = crate::policy::readable_condition(dest, columns, &policy_env)? {
             base.filter = Some(Filter::and(
                 base.filter.take().into_iter().chain([readable]),
             ));
@@ -394,7 +396,7 @@ pub async fn count_related_query<D: DataLayer>(
                 crate::policy::readable_condition(
                     through,
                     &[source_on_join, dest_on_join],
-                    ctx.authorization_actor(),
+                    &policy_env,
                 )?,
                 &RelatedQuery::default(),
             )?;
@@ -561,6 +563,7 @@ fn related_read<D>(
             calculations: shape.calculations.clone(),
             calculation_args: shape.calculation_args.clone(),
             tenant: ctx.tenant().map(str::to_owned),
+            context: ctx.metadata().clone(),
             ..CompiledQuery::default()
         },
     )

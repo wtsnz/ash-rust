@@ -184,32 +184,82 @@ pub fn apply_named_with_args(
     name: &str,
     args: &FieldMap,
 ) -> Result<()> {
-    if let Some(calc) = resource.calculation(name) {
+    let env = TemplateEnv::empty().with_arguments(args);
+    apply_named_with_env(resource, row, name, &env)
+}
+
+pub fn apply_named_with_env(
+    resource: &ResourceDef,
+    row: &mut FieldMap,
+    name: &str,
+    env: &TemplateEnv<'_>,
+) -> Result<()> {
+    let mut visiting = Vec::new();
+    apply_named_inner(resource, row, name, env, &mut visiting)
+}
+
+fn apply_named_inner(
+    resource: &ResourceDef,
+    row: &mut FieldMap,
+    name: &str,
+    env: &TemplateEnv<'_>,
+    visiting: &mut Vec<&'static str>,
+) -> Result<()> {
+    let Some(calc) = resource.calculation(name) else {
+        return Ok(());
+    };
+    if visiting.contains(&calc.name) {
+        return Err(Error::Invalid(format!(
+            "cyclic calculation reference `{}` on {}",
+            calc.name, resource.name
+        )));
+    }
+    visiting.push(calc.name);
+    let result = (|| -> Result<Value> {
         let dependencies = calc.validate_dependencies(resource)?;
-        let value = match calc.source {
+        match calc.source {
             CalculationSource::Custom(callback) => {
                 let inputs = dependencies
                     .iter()
                     .filter_map(|dep| row.get(dep).map(|value| (dep.clone(), value.clone())))
                     .collect();
-                callback(&inputs)?
+                callback(&inputs)
             }
             CalculationSource::Expr(src) => {
                 check_literal_null_eq(&src.get().expr)?;
-                // Ensure any referenced sibling calculations are available on the row.
+                // Sibling calculations inherit actor/tenant/context from `env`, but NOT
+                // the outer calculation's arguments.
+                let empty_args = FieldMap::new();
+                let sibling_env = TemplateEnv {
+                    actor: env.actor,
+                    tenant: env.tenant,
+                    arguments: &empty_args,
+                    argument_defs: &[],
+                    context: env.context,
+                    atomic_update: None,
+                    now: env.now.clone(),
+                };
                 for dep in &dependencies {
                     if resource.calculation(dep).is_some() && !row.contains_key(dep) {
-                        apply_named_with_args(resource, row, dep, args)?;
+                        apply_named_inner(resource, row, dep, &sibling_env, visiting)?;
                     }
                 }
-                let env = TemplateEnv::empty()
-                    .with_arguments(args)
-                    .with_argument_defs(calc.arguments);
-                let resolved = src.resolve(&env)?;
-                eval_expr(&resolved, &EvalContext::record(resource, row))?
+                let calc_env = TemplateEnv {
+                    actor: env.actor,
+                    tenant: env.tenant,
+                    arguments: env.arguments,
+                    argument_defs: calc.arguments,
+                    context: env.context,
+                    atomic_update: env.atomic_update,
+                    now: env.now.clone(),
+                };
+                let resolved = src.resolve(&calc_env)?;
+                eval_expr(&resolved, &EvalContext::record(resource, row))
             }
-        };
-        row.insert(calc.name.to_string(), value);
-    }
+        }
+    })();
+    visiting.pop();
+    let value = result?;
+    row.insert(calc.name.to_string(), value);
     Ok(())
 }

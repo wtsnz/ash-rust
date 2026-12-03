@@ -225,7 +225,13 @@ pub async fn destroy_dynamic_via<D: DataLayer>(
         Some(read) => Some(read),
         None => super::atomic::finding_read(resource, action)?,
     };
-    let scope = super::atomic::read_scope(resource, read, ctx.authorization_actor())?;
+    let scope = super::atomic::read_scope(
+        resource,
+        read,
+        ctx.authorization_actor(),
+        ctx.tenant(),
+        ctx.metadata(),
+    )?;
     let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
         |(accepted, arguments)| {
             let decision = super::atomic::decide_atomic(
@@ -310,10 +316,13 @@ async fn read_visible<D: DataLayer>(
                 by_id,
                 ctx.tenant().map(str::to_owned),
             )?;
+            let env = crate::TemplateEnv::empty()
+                .with_actor(ctx.authorization_actor())
+                .with_tenant(tenant.as_deref())
+                .with_context(ctx.metadata());
             let planned = crate::read_plan::plan_filter_with_filled(
                 resource,
-                ctx.authorization_actor(),
-                tenant.as_deref(),
+                &env,
                 crate::TrustedExpr::Filter(raw_filter.unwrap_or_else(Filter::true_)),
                 vec![scope],
             )?;
@@ -322,13 +331,17 @@ async fn read_visible<D: DataLayer>(
         None => {
             let (filter, tenant) =
                 crate::pipeline::visible_scope(resource, by_id, ctx.tenant().map(str::to_owned))?;
+            let env = crate::TemplateEnv::empty()
+                .with_actor(ctx.authorization_actor())
+                .with_tenant(tenant.as_deref())
+                .with_context(ctx.metadata());
             let filter = filter
                 .map(|filter| {
-                    crate::plan_filter(
+                    crate::read_plan::plan_filter_with_filled(
                         resource,
-                        ctx.authorization_actor(),
-                        tenant.as_deref(),
+                        &env,
                         crate::TrustedExpr::Filter(filter),
+                        Vec::new(),
                     )
                 })
                 .transpose()?;
@@ -343,6 +356,7 @@ async fn read_visible<D: DataLayer>(
                 filter,
                 tenant,
                 actor: ctx.authorization_actor().cloned(),
+                context: ctx.metadata().clone(),
                 ..CompiledQuery::default()
             },
         ))
@@ -400,7 +414,13 @@ pub async fn update_dynamic_via<D: DataLayer>(
         Some(read) => Some(read),
         None => super::atomic::finding_read(resource, action)?,
     };
-    let scope = super::atomic::read_scope(resource, read, ctx.authorization_actor())?;
+    let scope = super::atomic::read_scope(
+        resource,
+        read,
+        ctx.authorization_actor(),
+        ctx.tenant(),
+        ctx.metadata(),
+    )?;
     let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
         |(accepted, arguments)| {
             let decision = super::atomic::decide_atomic(

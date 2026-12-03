@@ -55,6 +55,9 @@ pub struct CompiledQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub tenant: Option<String>,
+    /// Request context metadata (`ctx.metadata()`), available to `^context(...)` in policies,
+    /// calculations, and aggregate filters.
+    pub context: FieldMap,
 }
 
 /// How a row of a relationship's destination relates to the key it's read for.

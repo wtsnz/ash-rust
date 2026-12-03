@@ -6,7 +6,7 @@ use crate::context::Context;
 use crate::data_layer::DataLayer;
 use crate::error::Result;
 use crate::pipeline::{action_named, expect_kind};
-use crate::policy::authorize_write;
+use crate::policy::authorize_write_with_env;
 use crate::resource::Resource;
 
 /// Generic action: policies run, then `f`. No persist.
@@ -23,7 +23,11 @@ where
 {
     let action_def = action_named(&R::DEF, action)?;
     expect_kind(action_def, ActionKind::Generic)?;
-    authorize_write(&R::DEF, action_def, ctx.authorization_actor(), None)?;
+    let env = crate::TemplateEnv::empty()
+        .with_actor(ctx.authorization_actor())
+        .with_tenant(ctx.tenant())
+        .with_context(ctx.metadata());
+    authorize_write_with_env(&R::DEF, action_def, &env, None)?;
     let result = f().await?;
 
     let event = crate::CommittedEvent::new(

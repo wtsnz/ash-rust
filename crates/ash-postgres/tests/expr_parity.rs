@@ -2117,3 +2117,273 @@ async fn review_decimal_atomic_and_typecheck_regressions() {
         run_decimal_atomic_and_typecheck_cases("postgres", &pg_rt).await;
     }
 }
+
+pub mod ctx_policy_item {
+    use super::*;
+
+    resource! {
+        CtxPolicyItem {
+            table "expr_parity_ctx_policy";
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                label: String;
+                owner_id: Uuid;
+                email: CiString;
+                amount: Decimal;
+                secret_note: Option<String>;
+            }
+
+            calculations {
+                is_mine: bool = owner_id == ^actor(id);
+                scoped_label: String = ^tenant <> ":" <> label;
+                ctx_label: String = ^context(zone) <> ":" <> label;
+            }
+
+            policies {
+                policy action_type(create) | action(read) {
+                    authorize_if always;
+                }
+                policy action(read_by_tenant) {
+                    authorize_if expr(^tenant == "acme");
+                }
+                policy action(read_by_context) {
+                    authorize_if expr(^context(zone) == "us");
+                }
+                policy action(read_by_arg) {
+                    authorize_if expr(^arg(passcode) == "open-sesame");
+                }
+                policy action(update_typed_policy) {
+                    authorize_if expr(email == "alice@example.com" && amount == 10);
+                }
+                policy action(update_ctx_policy) {
+                    authorize_if expr(^tenant == "acme" && ^context(zone) == "us" && ^arg(code) == "ok");
+                }
+            }
+
+            field_policies {
+                field secret_note {
+                    authorize_if expr(email == "alice@example.com");
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [id, batch_id, label, owner_id, email, amount, secret_note];
+                }
+                read read { primary; }
+                read read_by_tenant {}
+                read read_by_context {}
+                read read_by_arg {
+                    argument passcode: String;
+                }
+                update update_typed_policy {
+                    require_atomic false;
+                    accept [label];
+                    change func(|_ctx| Ok(()));
+                }
+                update update_ctx_policy {
+                    argument code: String;
+                    accept [label];
+                }
+            }
+        }
+    }
+}
+
+use ctx_policy_item::CtxPolicyItem;
+
+const CTX_POLICY_RESOURCES: &[&ash_core::ResourceDef] = &[&CtxPolicyItem::DEF];
+
+async fn run_policy_and_calc_context_cases<D: DataLayer>(backend: &str, runtime: &Runtime<D>) {
+    let batch = Uuid::new_v4();
+    let owner_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+    let sys = runtime.system().bootstrap();
+
+    let id_alice = Uuid::new_v4();
+    CtxPolicyItem::create(&sys)
+        .id(id_alice)
+        .batch_id(batch)
+        .label("alpha")
+        .owner_id(owner_id)
+        .email(CiString::parse("Alice@Example.COM").unwrap())
+        .amount(Decimal::parse("10.00").unwrap())
+        .secret_note(Some("top-secret".into()))
+        .await
+        .unwrap();
+
+    let id_bob = Uuid::new_v4();
+    CtxPolicyItem::create(&sys)
+        .id(id_bob)
+        .batch_id(batch)
+        .label("beta")
+        .owner_id(other_id)
+        .email(CiString::parse("bob@example.com").unwrap())
+        .amount(Decimal::parse("10.00").unwrap())
+        .secret_note(Some("bob-secret".into()))
+        .await
+        .unwrap();
+
+    let actor = Actor::new(owner_id);
+    let acme_us = runtime
+        .bind(Some(actor.clone()), Some("acme".into()))
+        .with_metadata("zone", "us");
+    let globex_eu = runtime
+        .bind(Some(actor), Some("globex".into()))
+        .with_metadata("zone", "eu");
+    let batch_f = Filter::eq("batch_id", batch);
+
+    // B8 & S2: Calculations with ^actor(id), ^tenant, ^context(zone), plus typed CiString field redaction.
+    let mut rows = CtxPolicyItem::query(&acme_us)
+        .filter(batch_f.clone())
+        .calc(CtxPolicyItem::is_mine)
+        .calc(CtxPolicyItem::scoped_label)
+        .calc(CtxPolicyItem::ctx_label)
+        .all()
+        .await
+        .unwrap();
+    rows.sort_by(|a, b| a.label.cmp(&b.label));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].is_mine,
+        Some(true),
+        "{backend}: B8 ^actor(id) in calc"
+    );
+    assert_eq!(
+        rows[0].scoped_label.as_deref(),
+        Some("acme:alpha"),
+        "{backend}: B8 ^tenant in calc"
+    );
+    assert_eq!(
+        rows[0].ctx_label.as_deref(),
+        Some("us:alpha"),
+        "{backend}: B8 ^context(zone) in calc"
+    );
+    assert_eq!(
+        rows[0].secret_note.as_deref(),
+        Some("top-secret"),
+        "{backend}: S2 CiString field policy must expose secret_note for Alice@Example.COM"
+    );
+    assert_eq!(
+        rows[1].is_mine,
+        Some(false),
+        "{backend}: B8 other row is_mine"
+    );
+    assert_eq!(
+        rows[1].secret_note.as_deref(),
+        None,
+        "{backend}: S2 CiString field policy must redact secret_note for bob"
+    );
+
+    // S2: Non-atomic write policy evaluating CiString + Decimal via eval_check
+    let updated = CtxPolicyItem::update_typed_policy(&acme_us, id_alice)
+        .label("alpha-v2")
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: S2 typed write policy should allow Alice: {e:?}"));
+    assert_eq!(updated.label, "alpha-v2");
+    let denied_bob = CtxPolicyItem::update_typed_policy(&acme_us, id_bob)
+        .label("beta-v2")
+        .await;
+    assert!(
+        matches!(denied_bob, Err(Error::Forbidden)),
+        "{backend}: S2 typed write policy should deny bob, got {denied_bob:?}"
+    );
+
+    // S10: Policy expr(...) with ^tenant, ^context, and ^arg
+    let ok_tenant = CtxPolicyItem::read_by_tenant(&acme_us)
+        .filter(batch_f.clone())
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(ok_tenant.len(), 2, "{backend}: S10 ^tenant == acme allowed");
+    let bad_tenant = CtxPolicyItem::read_by_tenant(&globex_eu)
+        .filter(batch_f.clone())
+        .all()
+        .await
+        .unwrap();
+    assert!(
+        bad_tenant.is_empty(),
+        "{backend}: S10 ^tenant == globex denied"
+    );
+
+    let ok_ctx = CtxPolicyItem::read_by_context(&acme_us)
+        .filter(batch_f.clone())
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_ctx.len(),
+        2,
+        "{backend}: S10 ^context(zone) == us allowed"
+    );
+    let bad_ctx = CtxPolicyItem::read_by_context(&globex_eu)
+        .filter(batch_f.clone())
+        .all()
+        .await
+        .unwrap();
+    assert!(
+        bad_ctx.is_empty(),
+        "{backend}: S10 ^context(zone) == eu denied"
+    );
+
+    let ok_arg = CtxPolicyItem::read_by_arg(&acme_us)
+        .argument("passcode", "open-sesame")
+        .filter(batch_f.clone())
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(ok_arg.len(), 2, "{backend}: S10 ^arg(passcode) allowed");
+    let bad_arg = CtxPolicyItem::read_by_arg(&acme_us)
+        .argument("passcode", "nope")
+        .filter(batch_f)
+        .all()
+        .await
+        .unwrap();
+    assert!(bad_arg.is_empty(), "{backend}: S10 ^arg(passcode) denied");
+
+    let ok_upd = CtxPolicyItem::update_ctx_policy(&acme_us, id_alice)
+        .code("ok")
+        .label("alpha-v3")
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: S10 write policy with tenant/context/arg should allow: {e:?}")
+        });
+    assert_eq!(ok_upd.label, "alpha-v3");
+    let bad_upd_arg = CtxPolicyItem::update_ctx_policy(&acme_us, id_alice)
+        .code("bad")
+        .label("alpha-v4")
+        .await;
+    assert!(
+        matches!(bad_upd_arg, Err(Error::Forbidden)),
+        "{backend}: S10 write policy with wrong arg must forbid, got {bad_upd_arg:?}"
+    );
+    let bad_upd_tenant = CtxPolicyItem::update_ctx_policy(&globex_eu, id_alice)
+        .code("ok")
+        .label("alpha-v4")
+        .await;
+    assert!(
+        matches!(bad_upd_tenant, Err(Error::Forbidden)),
+        "{backend}: S10 write policy with wrong tenant/context must forbid, got {bad_upd_tenant:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_policy_and_calc_context_regressions() {
+    let mem_rt = Runtime::new(Memory::new());
+    run_policy_and_calc_context_cases("memory", &mem_rt).await;
+
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(CTX_POLICY_RESOURCES).await.unwrap();
+    let sqlite_rt = Runtime::new(sqlite);
+    run_policy_and_calc_context_cases("sqlite", &sqlite_rt).await;
+
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = Postgres::connect(&url).await.unwrap();
+        pg.install(CTX_POLICY_RESOURCES).await.unwrap();
+        let pg_rt = Runtime::new(pg);
+        run_policy_and_calc_context_cases("postgres", &pg_rt).await;
+    }
+}

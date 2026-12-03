@@ -98,7 +98,16 @@ pub fn compile_read_filter(
     action: &ActionDef,
     actor: Option<&Actor>,
 ) -> Result<Option<Filter>> {
-    if actor.is_some_and(Actor::is_system) || resource.policies.is_empty() {
+    let env = TemplateEnv::empty().with_actor(actor);
+    compile_read_filter_with_env(resource, action, &env)
+}
+
+pub fn compile_read_filter_with_env(
+    resource: &ResourceDef,
+    action: &ActionDef,
+    env: &TemplateEnv<'_>,
+) -> Result<Option<Filter>> {
+    if env.actor.is_some_and(Actor::is_system) || resource.policies.is_empty() {
         return Ok(None);
     }
 
@@ -111,7 +120,7 @@ pub fn compile_read_filter(
         return Err(Error::Forbidden);
     }
 
-    let filter = combine_policy_filters(resource, &applicable, actor)?;
+    let filter = combine_policy_filters(resource, &applicable, env)?;
     if filter.is_true() {
         Ok(None)
     } else {
@@ -125,7 +134,17 @@ pub fn authorize_write(
     actor: Option<&Actor>,
     record: Option<&FieldMap>,
 ) -> Result<()> {
-    if actor.is_some_and(Actor::is_system) || resource.policies.is_empty() {
+    let env = TemplateEnv::empty().with_actor(actor);
+    authorize_write_with_env(resource, action, &env, record)
+}
+
+pub fn authorize_write_with_env(
+    resource: &ResourceDef,
+    action: &ActionDef,
+    env: &TemplateEnv<'_>,
+    record: Option<&FieldMap>,
+) -> Result<()> {
+    if env.actor.is_some_and(Actor::is_system) || resource.policies.is_empty() {
         return Ok(());
     }
 
@@ -144,7 +163,7 @@ pub fn authorize_write(
     // and at least one normal policy (or a passing bypass) must apply.
     let mut normal_policy_applied = false;
     for policy in applicable {
-        let allowed = eval_policy(resource, policy, actor, record)?;
+        let allowed = eval_policy(resource, policy, env, record)?;
         if policy.bypass {
             if allowed {
                 return Ok(());
@@ -170,12 +189,12 @@ pub fn authorize_write(
 fn combine_policy_filters(
     resource: &ResourceDef,
     applicable: &[&PolicyDef],
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
 ) -> Result<Filter> {
     let mut one_matched = Filter::false_();
     let mut all_match = Filter::true_();
     for policy in applicable.iter().rev() {
-        let filter = policy_to_filter(resource, policy, actor)?;
+        let filter = policy_to_filter(resource, policy, env)?;
         if policy.bypass {
             one_matched = Filter::or([filter.clone(), one_matched]);
             all_match = Filter::or([filter, all_match]);
@@ -190,9 +209,9 @@ fn combine_policy_filters(
 fn policy_to_filter(
     resource: &ResourceDef,
     policy: &PolicyDef,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
 ) -> Result<Filter> {
-    effects_to_filter(resource, policy.checks, actor)
+    effects_to_filter_with_env(resource, policy.checks, env)
 }
 
 /// The expression that holds precisely on records where `expr` (compiled from a [`Check`])
@@ -247,31 +266,41 @@ enum CheckOutcome {
 /// Clauses apply in declaration order (Ash's `Ash.Policy.Policy.policies_expression/1`):
 /// the first clause that decides wins, and if no clause decides, the policy denies
 /// (`Filter::false_()`).
+#[cfg(test)]
 pub fn effects_to_filter(
     resource: &ResourceDef,
     effects: &[PolicyEffect],
     actor: Option<&Actor>,
 ) -> Result<Filter> {
-    if actor.is_some_and(Actor::is_system) {
+    let env = TemplateEnv::empty().with_actor(actor);
+    effects_to_filter_with_env(resource, effects, &env)
+}
+
+pub fn effects_to_filter_with_env(
+    resource: &ResourceDef,
+    effects: &[PolicyEffect],
+    env: &TemplateEnv<'_>,
+) -> Result<Filter> {
+    if env.actor.is_some_and(Actor::is_system) {
         return Ok(Filter::true_());
     }
 
     let mut acc = Filter::false_();
     for effect in effects.iter().rev() {
         acc = match effect {
-            PolicyEffect::AuthorizeIf(check) => match check_outcome(resource, check, actor)? {
+            PolicyEffect::AuthorizeIf(check) => match check_outcome(resource, check, env)? {
                 CheckOutcome::Filter(f) => Filter::or([f, acc]),
                 CheckOutcome::Unsupported => acc,
             },
-            PolicyEffect::AuthorizeUnless(check) => match check_outcome(resource, check, actor)? {
+            PolicyEffect::AuthorizeUnless(check) => match check_outcome(resource, check, env)? {
                 CheckOutcome::Filter(f) => Filter::or([negate_check_filter(f), acc]),
                 CheckOutcome::Unsupported => acc,
             },
-            PolicyEffect::ForbidIf(check) => match check_outcome(resource, check, actor)? {
+            PolicyEffect::ForbidIf(check) => match check_outcome(resource, check, env)? {
                 CheckOutcome::Filter(f) => Filter::and([negate_check_filter(f), acc]),
                 CheckOutcome::Unsupported => Filter::false_(),
             },
-            PolicyEffect::ForbidUnless(check) => match check_outcome(resource, check, actor)? {
+            PolicyEffect::ForbidUnless(check) => match check_outcome(resource, check, env)? {
                 CheckOutcome::Filter(f) => Filter::and([f, acc]),
                 CheckOutcome::Unsupported => Filter::false_(),
             },
@@ -289,39 +318,48 @@ enum CheckEval {
     Unsupported,
 }
 
+#[cfg(test)]
 pub fn eval_policy_effects(
     resource: &ResourceDef,
     effects: &[PolicyEffect],
     actor: Option<&Actor>,
     record: Option<&FieldMap>,
 ) -> Result<bool> {
-    if actor.is_some_and(Actor::is_system) {
+    let env = TemplateEnv::empty().with_actor(actor);
+    eval_policy_effects_with_env(resource, effects, &env, record)
+}
+
+pub fn eval_policy_effects_with_env(
+    resource: &ResourceDef,
+    effects: &[PolicyEffect],
+    env: &TemplateEnv<'_>,
+    record: Option<&FieldMap>,
+) -> Result<bool> {
+    if env.actor.is_some_and(Actor::is_system) {
         return Ok(true);
     }
 
     for effect in effects {
         match effect {
-            PolicyEffect::AuthorizeIf(check) => match eval_check(resource, check, actor, record)? {
+            PolicyEffect::AuthorizeIf(check) => match eval_check(resource, check, env, record)? {
                 CheckEval::True => return Ok(true),
                 CheckEval::False | CheckEval::Unsupported => {}
             },
             PolicyEffect::AuthorizeUnless(check) => {
-                match eval_check(resource, check, actor, record)? {
+                match eval_check(resource, check, env, record)? {
                     CheckEval::False => return Ok(true),
                     CheckEval::True | CheckEval::Unsupported => {}
                 }
             }
-            PolicyEffect::ForbidIf(check) => match eval_check(resource, check, actor, record)? {
+            PolicyEffect::ForbidIf(check) => match eval_check(resource, check, env, record)? {
                 // Unknown fails closed: a deny check it can't evaluate denies.
                 CheckEval::True | CheckEval::Unsupported => return Ok(false),
                 CheckEval::False => {}
             },
-            PolicyEffect::ForbidUnless(check) => {
-                match eval_check(resource, check, actor, record)? {
-                    CheckEval::True => {}
-                    CheckEval::False | CheckEval::Unsupported => return Ok(false),
-                }
-            }
+            PolicyEffect::ForbidUnless(check) => match eval_check(resource, check, env, record)? {
+                CheckEval::True => {}
+                CheckEval::False | CheckEval::Unsupported => return Ok(false),
+            },
         }
     }
 
@@ -331,10 +369,10 @@ pub fn eval_policy_effects(
 fn eval_policy(
     resource: &ResourceDef,
     policy: &PolicyDef,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
     record: Option<&FieldMap>,
 ) -> Result<bool> {
-    eval_policy_effects(resource, policy.checks, actor, record)
+    eval_policy_effects_with_env(resource, policy.checks, env, record)
 }
 
 impl Check {
@@ -382,9 +420,18 @@ pub fn redact_fields(
     actor: Option<&Actor>,
     fields: &mut FieldMap,
 ) -> Result<()> {
+    let env = TemplateEnv::empty().with_actor(actor);
+    redact_fields_with_env(resource, &env, fields)
+}
+
+pub fn redact_fields_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    fields: &mut FieldMap,
+) -> Result<()> {
     // Every policy checks the record as it was read, then the fields they hide go: one
     // hidden first mustn't read as nil to a policy checking it after.
-    for field in hidden_fields(resource, actor, fields)? {
+    for field in hidden_fields_with_env(resource, env, fields)? {
         fields.insert(field.to_string(), Value::Null);
     }
     Ok(())
@@ -397,7 +444,16 @@ pub fn hidden_fields(
     actor: Option<&Actor>,
     record: &FieldMap,
 ) -> Result<Vec<&'static str>> {
-    if actor.is_some_and(Actor::is_system) {
+    let env = TemplateEnv::empty().with_actor(actor);
+    hidden_fields_with_env(resource, &env, record)
+}
+
+pub fn hidden_fields_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    record: &FieldMap,
+) -> Result<Vec<&'static str>> {
+    if env.actor.is_some_and(Actor::is_system) {
         return Ok(Vec::new());
     }
     let mut hidden: Vec<_> = resource
@@ -407,13 +463,13 @@ pub fn hidden_fields(
         .map(|attr| attr.name)
         .collect();
     for fp in resource.field_policies {
-        if !eval_policy_effects(resource, fp.checks, actor, Some(record))? {
+        if !eval_policy_effects_with_env(resource, fp.checks, env, Some(record))? {
             hidden.push(fp.field);
         }
     }
     for calc in resource.calculations {
         if record.contains_key(calc.name)
-            && !crate::derived::calculation_visible(resource, actor, record, calc.name)?
+            && !crate::derived::calculation_visible_with_env(resource, env, record, calc.name)?
         {
             hidden.push(calc.name);
         }
@@ -426,11 +482,11 @@ pub fn hidden_fields(
 pub(crate) fn readable_condition(
     resource: &ResourceDef,
     fields: &[&str],
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
 ) -> Result<Option<Filter>> {
     let conditions: Vec<Filter> = fields
         .iter()
-        .map(|field| field_read_condition(resource, field, actor))
+        .map(|field| field_read_condition_with_env(resource, field, env))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
@@ -451,26 +507,35 @@ pub fn field_read_condition(
     field: &str,
     actor: Option<&Actor>,
 ) -> Result<Option<Filter>> {
-    if resource.sensitive_attribute(field) && !actor.is_some_and(Actor::is_system) {
+    let env = TemplateEnv::empty().with_actor(actor);
+    field_read_condition_with_env(resource, field, &env)
+}
+
+pub fn field_read_condition_with_env(
+    resource: &ResourceDef,
+    field: &str,
+    env: &TemplateEnv<'_>,
+) -> Result<Option<Filter>> {
+    if resource.sensitive_attribute(field) && !env.actor.is_some_and(Actor::is_system) {
         return Ok(Some(Filter::false_()));
     }
 
-    if actor.is_some_and(Actor::is_system) {
+    if env.actor.is_some_and(Actor::is_system) {
         return Ok(None);
     }
     if resource.primary_key().is_some_and(|pk| pk.name == field) {
         return Ok(None);
     }
-    field_condition_inner(resource, field, actor, &mut Vec::new())
+    field_condition_inner(resource, field, env, &mut Vec::new())
 }
 
 fn field_condition_inner(
     resource: &ResourceDef,
     field: &str,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
     visiting: &mut Vec<String>,
 ) -> Result<Option<Filter>> {
-    if resource.sensitive_attribute(field) && !actor.is_some_and(Actor::is_system) {
+    if resource.sensitive_attribute(field) && !env.actor.is_some_and(Actor::is_system) {
         return Ok(Some(Filter::false_()));
     }
     if visiting.iter().any(|name| name == field) || visiting.len() >= 64 {
@@ -483,18 +548,13 @@ fn field_condition_inner(
         .field_policies
         .iter()
         .filter(|policy| policy.field == field)
-        .map(|policy| effects_to_filter(resource, policy.checks, actor))
+        .map(|policy| effects_to_filter_with_env(resource, policy.checks, env))
         .collect::<Result<Vec<_>>>()?;
     if let Some(calc) = resource.calculation(field) {
         let dependencies = calc.validate_dependencies(resource)?;
         if !calc.declassify {
             for dependency in dependencies {
-                conditions.extend(field_condition_inner(
-                    resource,
-                    &dependency,
-                    actor,
-                    visiting,
-                )?);
+                conditions.extend(field_condition_inner(resource, &dependency, env, visiting)?);
             }
         }
     }
@@ -527,7 +587,7 @@ pub fn guard_input_filter(
 /// forbidden trusted nodes (§5).
 pub(crate) fn guard_client_expr(
     resource: &ResourceDef,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
     expr: Expr,
     positive: bool,
 ) -> Result<Expr> {
@@ -540,32 +600,32 @@ pub(crate) fn guard_client_expr(
             PlanNode::Keyset(_) | PlanNode::Traversal(_) => Err(Error::Invalid(
                 "client expressions cannot contain trusted data-layer or keyset nodes".into(),
             )),
-            PlanNode::Client(input) => guard_client_expr(resource, actor, input.0, positive),
+            PlanNode::Client(input) => guard_client_expr(resource, env, input.0, positive),
             PlanNode::Projected(p) => Ok(Expr::Plan(Box::new(PlanNode::Projected(p)))),
         },
         Expr::Lit(Value::Bool(b)) => Ok(Expr::Lit(Value::Bool(b))),
         Expr::And(parts) => Ok(Expr::and(
             parts
                 .into_iter()
-                .map(|part| guard_client_expr(resource, actor, part, positive))
+                .map(|part| guard_client_expr(resource, env, part, positive))
                 .collect::<Result<Vec<_>>>()?,
         )),
         Expr::Or(parts) => Ok(Expr::or(
             parts
                 .into_iter()
-                .map(|part| guard_client_expr(resource, actor, part, positive))
+                .map(|part| guard_client_expr(resource, env, part, positive))
                 .collect::<Result<Vec<_>>>()?,
         )),
         Expr::Unary {
             op: UnaryOp::Not,
             expr,
-        } => Ok(!guard_client_expr(resource, actor, *expr, !positive)?),
+        } => Ok(!guard_client_expr(resource, env, *expr, !positive)?),
         Expr::Exists { path, predicate } => {
             if path.len() == 1
                 && let Some(rel) = resource.relationship(&path[0])
             {
                 let dest = (rel.destination)();
-                let inner = guard_client_expr(dest, actor, *predicate, true)?;
+                let inner = guard_client_expr(dest, env, *predicate, true)?;
                 Ok(Expr::Exists {
                     path,
                     predicate: Box::new(inner),
@@ -581,7 +641,7 @@ pub(crate) fn guard_client_expr(
             left,
             ref right,
         } if matches!(right.as_ref(), Expr::Lit(Value::Array(vals)) if vals.is_empty()) => {
-            guard_client_value_expr(resource, actor, *left)?;
+            guard_client_value_expr(resource, env, *left)?;
             Ok(Expr::false_())
         }
         // Algebraic simplification for simple single-field `is_nil(field)` predicates.
@@ -591,7 +651,7 @@ pub(crate) fn guard_client_expr(
         } if matches!(inner.as_ref(), Expr::Ref(r) if r.path.is_empty()) => {
             let Expr::Ref(r) = *inner else { unreachable!() };
             check_client_field_public(resource, &r.field)?;
-            let cond = field_read_condition(resource, &r.field, actor)?;
+            let cond = field_read_condition_with_env(resource, &r.field, env)?;
             let field_name = r.field.clone();
             let leaf = maybe_project_leaf(
                 resource,
@@ -624,7 +684,7 @@ pub(crate) fn guard_client_expr(
         {
             let Expr::Ref(r) = *left else { unreachable!() };
             check_client_field_public(resource, &r.field)?;
-            let cond = field_read_condition(resource, &r.field, actor)?;
+            let cond = field_read_condition_with_env(resource, &r.field, env)?;
             let field_name = r.field.clone();
             let leaf = maybe_project_leaf(
                 resource,
@@ -655,13 +715,13 @@ pub(crate) fn guard_client_expr(
                 _ => unreachable!(),
             };
             check_client_field_public(resource, &field_name)?;
-            let cond = field_read_condition(resource, &field_name, actor)?;
+            let cond = field_read_condition_with_env(resource, &field_name, env)?;
             let leaf = maybe_project_leaf(resource, &field_name, Expr::Call { func, args });
             Ok(apply_polarity_guard(cond, leaf, positive))
         }
         // General arbitrary client expression: guard every `Expr::Ref` with
         // `if <field_policy> then <ref> else null`.
-        other => guard_client_value_expr(resource, actor, other),
+        other => guard_client_value_expr(resource, env, other),
     }
 }
 
@@ -695,7 +755,7 @@ fn apply_polarity_guard(cond: Option<Filter>, leaf: Expr, positive: bool) -> Exp
 
 fn guard_client_value_expr(
     resource: &ResourceDef,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
     expr: Expr,
 ) -> Result<Expr> {
     Ok(match expr {
@@ -711,12 +771,12 @@ fn guard_client_value_expr(
                     "client expressions cannot contain trusted data-layer or keyset nodes".into(),
                 ));
             }
-            PlanNode::Client(input) => guard_client_value_expr(resource, actor, input.0)?,
+            PlanNode::Client(input) => guard_client_value_expr(resource, env, input.0)?,
             PlanNode::Projected(p) => Expr::Plan(Box::new(PlanNode::Projected(p))),
         },
         Expr::Ref(r) if r.path.is_empty() => {
             check_client_field_public(resource, &r.field)?;
-            let cond = field_read_condition(resource, &r.field, actor)?;
+            let cond = field_read_condition_with_env(resource, &r.field, env)?;
             let field_name = r.field.clone();
             let inner = maybe_project_leaf(resource, &field_name, Expr::Ref(r));
             match cond {
@@ -729,30 +789,30 @@ fn guard_client_value_expr(
         Expr::Lit(v) => Expr::Lit(v),
         Expr::Unary { op, expr } => Expr::Unary {
             op,
-            expr: Box::new(guard_client_value_expr(resource, actor, *expr)?),
+            expr: Box::new(guard_client_value_expr(resource, env, *expr)?),
         },
         Expr::Binary { op, left, right } => Expr::Binary {
             op,
-            left: Box::new(guard_client_value_expr(resource, actor, *left)?),
-            right: Box::new(guard_client_value_expr(resource, actor, *right)?),
+            left: Box::new(guard_client_value_expr(resource, env, *left)?),
+            right: Box::new(guard_client_value_expr(resource, env, *right)?),
         },
         Expr::And(parts) => Expr::And(
             parts
                 .into_iter()
-                .map(|p| guard_client_value_expr(resource, actor, p))
+                .map(|p| guard_client_value_expr(resource, env, p))
                 .collect::<Result<Vec<_>>>()?,
         ),
         Expr::Or(parts) => Expr::Or(
             parts
                 .into_iter()
-                .map(|p| guard_client_value_expr(resource, actor, p))
+                .map(|p| guard_client_value_expr(resource, env, p))
                 .collect::<Result<Vec<_>>>()?,
         ),
         Expr::Call { func, args } => Expr::Call {
             func,
             args: args
                 .into_iter()
-                .map(|a| guard_client_value_expr(resource, actor, a))
+                .map(|a| guard_client_value_expr(resource, env, a))
                 .collect::<Result<Vec<_>>>()?,
         },
         Expr::If {
@@ -760,12 +820,12 @@ fn guard_client_value_expr(
             then_expr,
             else_expr,
         } => Expr::If {
-            cond: Box::new(guard_client_value_expr(resource, actor, *cond)?),
-            then_expr: Box::new(guard_client_value_expr(resource, actor, *then_expr)?),
-            else_expr: Box::new(guard_client_value_expr(resource, actor, *else_expr)?),
+            cond: Box::new(guard_client_value_expr(resource, env, *cond)?),
+            then_expr: Box::new(guard_client_value_expr(resource, env, *then_expr)?),
+            else_expr: Box::new(guard_client_value_expr(resource, env, *else_expr)?),
         },
         Expr::Cast { expr, ty } => Expr::Cast {
-            expr: Box::new(guard_client_value_expr(resource, actor, *expr)?),
+            expr: Box::new(guard_client_value_expr(resource, env, *expr)?),
             ty,
         },
         Expr::Exists { path, predicate } => {
@@ -773,7 +833,7 @@ fn guard_client_value_expr(
                 && let Some(rel) = resource.relationship(&path[0])
             {
                 let dest = (rel.destination)();
-                let inner = guard_client_expr(dest, actor, *predicate, true)?;
+                let inner = guard_client_expr(dest, env, *predicate, true)?;
                 Expr::Exists {
                     path,
                     predicate: Box::new(inner),
@@ -793,10 +853,19 @@ pub fn guard_input_sort(
     actor: Option<&Actor>,
     sorts: Vec<Sort>,
 ) -> Result<Vec<Sort>> {
+    let env = TemplateEnv::empty().with_actor(actor);
+    guard_input_sort_with_env(resource, &env, sorts)
+}
+
+pub fn guard_input_sort_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    sorts: Vec<Sort>,
+) -> Result<Vec<Sort>> {
     sorts
         .into_iter()
         .map(|sort| {
-            let guard = field_read_condition(resource, &sort.field, actor)?;
+            let guard = field_read_condition_with_env(resource, &sort.field, env)?;
             Ok(Sort {
                 guard,
                 projected: true,
@@ -808,12 +877,22 @@ pub fn guard_input_sort(
 
 /// The records `actor` may run the write `action` on, as a filter: what [`authorize_write`]
 /// decides record by record, as Ash compiles a write's policies into an atomic update.
+#[cfg(test)]
 pub fn write_filter(
     resource: &ResourceDef,
     action: &ActionDef,
     actor: Option<&Actor>,
 ) -> Result<Filter> {
-    if actor.is_some_and(Actor::is_system) || resource.policies.is_empty() {
+    let env = TemplateEnv::empty().with_actor(actor);
+    write_filter_with_env(resource, action, &env)
+}
+
+pub fn write_filter_with_env(
+    resource: &ResourceDef,
+    action: &ActionDef,
+    env: &TemplateEnv<'_>,
+) -> Result<Filter> {
+    if env.actor.is_some_and(Actor::is_system) || resource.policies.is_empty() {
         return Ok(Filter::true_());
     }
     let applicable: Vec<_> = resource
@@ -824,7 +903,7 @@ pub fn write_filter(
     if applicable.is_empty() {
         return Ok(Filter::false_());
     }
-    combine_policy_filters(resource, &applicable, actor)
+    combine_policy_filters(resource, &applicable, env)
 }
 
 /// `check` as a filter on `resource`'s records, for `actor`. A check that can't be
@@ -835,7 +914,16 @@ pub fn check_to_filter(
     check: &Check,
     actor: Option<&Actor>,
 ) -> Result<Filter> {
-    Ok(match check_outcome(resource, check, actor)? {
+    let env = TemplateEnv::empty().with_actor(actor);
+    check_to_filter_with_env(resource, check, &env)
+}
+
+pub fn check_to_filter_with_env(
+    resource: &ResourceDef,
+    check: &Check,
+    env: &TemplateEnv<'_>,
+) -> Result<Filter> {
+    Ok(match check_outcome(resource, check, env)? {
         CheckOutcome::Filter(filter) => filter,
         CheckOutcome::Unsupported => Filter::false_(),
     })
@@ -870,14 +958,13 @@ fn is_row_independent(expr: &Expr) -> bool {
 fn expr_check_outcome(
     resource: &ResourceDef,
     source: ExprSource,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
 ) -> CheckOutcome {
     let raw = source.get();
     if check_literal_null_eq(&raw.expr).is_err() {
         return CheckOutcome::Unsupported;
     }
-    let env = TemplateEnv::empty().with_actor(actor);
-    let (resolved, report) = match source.resolve_with_report(&env) {
+    let (resolved, report) = match source.resolve_with_report(env) {
         Ok(res) => res,
         Err(_) => return CheckOutcome::Unsupported,
     };
@@ -910,8 +997,9 @@ fn expr_check_outcome(
 fn check_outcome(
     resource: &ResourceDef,
     check: &Check,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
 ) -> Result<CheckOutcome> {
+    let actor = env.actor;
     Ok(match check {
         Check::Always => CheckOutcome::Filter(Filter::true_()),
         Check::ActorPresent => CheckOutcome::Filter(if actor.is_some() {
@@ -927,12 +1015,12 @@ fn check_outcome(
                 Filter::false_()
             })
         }
-        Check::Expr(source) => expr_check_outcome(resource, *source, actor),
+        Check::Expr(source) => expr_check_outcome(resource, *source, env),
         Check::And(checks) => {
             let mut parts = Vec::new();
             let mut unsupported = false;
             for check in *checks {
-                match check_outcome(resource, check, actor)? {
+                match check_outcome(resource, check, env)? {
                     // One false part is false however unknown the rest are.
                     CheckOutcome::Filter(f) if f.is_false() => {
                         return Ok(CheckOutcome::Filter(Filter::false_()));
@@ -951,7 +1039,7 @@ fn check_outcome(
             let mut parts = Vec::new();
             let mut unsupported = false;
             for check in *checks {
-                match check_outcome(resource, check, actor)? {
+                match check_outcome(resource, check, env)? {
                     // One true part is true however unknown the rest are.
                     CheckOutcome::Filter(f) if f.is_true() => {
                         return Ok(CheckOutcome::Filter(Filter::true_()));
@@ -997,14 +1085,17 @@ fn relates_to_actor(resource: &ResourceDef, field: &str, actor: Option<&Actor>) 
 fn eval_check(
     resource: &ResourceDef,
     check: &Check,
-    actor: Option<&Actor>,
+    env: &TemplateEnv<'_>,
     record: Option<&FieldMap>,
 ) -> Result<CheckEval> {
-    Ok(match check_outcome(resource, check, actor)? {
+    Ok(match check_outcome(resource, check, env)? {
         CheckOutcome::Unsupported => CheckEval::Unsupported,
         CheckOutcome::Filter(filter) => {
             let holds = match record {
-                Some(record) => filter.matches(record),
+                Some(record) => {
+                    eval_expr(filter.as_expr(), &EvalContext::record(resource, record)).ok()
+                        == Some(Value::Bool(true))
+                }
                 None => filter.is_true(),
             };
             if holds {

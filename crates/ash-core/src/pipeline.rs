@@ -251,6 +251,7 @@ pub fn apply_changes_with_context(
                 let env = crate::expr::TemplateEnv::empty()
                     .with_actor(actor)
                     .with_tenant(tenant)
+                    .with_context(metadata)
                     .with_arguments(arguments)
                     .with_argument_defs(action.arguments)
                     .with_atomic_update(&atomic_update);
