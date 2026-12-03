@@ -305,25 +305,36 @@ async fn read_visible<D: DataLayer>(
     let by_id = Some(crate::ClientExpr::new(Filter::eq(pk, id.clone())).into_filter());
     let (filter, tenant) = match scope {
         Some(scope) => {
-            let (filter, tenant) = crate::pipeline::apply_tenant_scope(
+            let (raw_filter, tenant) = crate::pipeline::apply_tenant_scope(
                 resource,
                 by_id,
                 ctx.tenant().map(str::to_owned),
             )?;
-            (crate::pipeline::and_filters(filter, Some(scope)), tenant)
-        }
-        None => crate::pipeline::visible_scope(resource, by_id, ctx.tenant().map(str::to_owned))?,
-    };
-    let filter = filter
-        .map(|filter| {
-            crate::plan_filter(
+            let planned = crate::read_plan::plan_filter_with_filled(
                 resource,
                 ctx.authorization_actor(),
                 tenant.as_deref(),
-                crate::TrustedExpr::Filter(filter),
-            )
-        })
-        .transpose()?;
+                crate::TrustedExpr::Filter(raw_filter.unwrap_or_else(Filter::true_)),
+                vec![scope],
+            )?;
+            (Some(planned), tenant)
+        }
+        None => {
+            let (filter, tenant) =
+                crate::pipeline::visible_scope(resource, by_id, ctx.tenant().map(str::to_owned))?;
+            let filter = filter
+                .map(|filter| {
+                    crate::plan_filter(
+                        resource,
+                        ctx.authorization_actor(),
+                        tenant.as_deref(),
+                        crate::TrustedExpr::Filter(filter),
+                    )
+                })
+                .transpose()?;
+            (filter, tenant)
+        }
+    };
     ctx.raw_data()
         .run_query(&crate::QueryPlan::new(
             ctx,

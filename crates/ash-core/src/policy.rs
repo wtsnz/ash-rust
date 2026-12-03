@@ -574,12 +574,14 @@ pub(crate) fn guard_client_expr(
                 Ok(Expr::Exists { path, predicate })
             }
         }
-        // Empty `IN` is always false regardless of field visibility.
+        // Empty `IN` is always false regardless of field visibility, but `left` must still
+        // be checked for sensitive fields, trusted fragments, templates, and planner nodes.
         Expr::Binary {
             op: BinaryOp::In,
+            left,
             ref right,
-            ..
         } if matches!(right.as_ref(), Expr::Lit(Value::Array(vals)) if vals.is_empty()) => {
+            guard_client_value_expr(resource, actor, *left)?;
             Ok(Expr::false_())
         }
         // Algebraic simplification for simple single-field `is_nil(field)` predicates.
@@ -601,7 +603,7 @@ pub(crate) fn guard_client_expr(
             );
             Ok(match cond {
                 None => leaf,
-                Some(c) => Expr::or([!c.into_expr(), leaf]),
+                Some(c) => Expr::or([negate_check_expr(c.into_expr()), leaf]),
             })
         }
         // Algebraic simplification for simple single-field comparisons (`field op lit`).
@@ -684,10 +686,10 @@ fn maybe_project_leaf(resource: &ResourceDef, field: &str, leaf: Expr) -> Expr {
 fn apply_polarity_guard(cond: Option<Filter>, leaf: Expr, positive: bool) -> Expr {
     match cond {
         None => leaf,
-        // Negated, `not (c and leaf)` would hold where it's hidden: `not c or leaf`
-        // negates to `c and not leaf`.
+        // Negated, `not (c and leaf)` would hold where it's hidden: `negate_check_expr(c) or leaf`
+        // negates to `not_nil_true(c) and not leaf`, failing closed when `c` is SQL NULL.
         Some(c) if positive => Expr::and([c.into_expr(), leaf]),
-        Some(c) => Expr::or([!c.into_expr(), leaf]),
+        Some(c) => Expr::or([negate_check_expr(c.into_expr()), leaf]),
     }
 }
 

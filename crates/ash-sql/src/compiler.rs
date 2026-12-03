@@ -675,6 +675,12 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 }
             }
             Expr::Exists { path, predicate } => {
+                if self.project_values {
+                    return Err(Error::Invalid(
+                        "unplanned `exists` cannot be compiled in a client-projected expression"
+                            .into(),
+                    ));
+                }
                 if path.is_empty() {
                     return Err(Error::Invalid(
                         "exists requires a non-empty relationship path".into(),

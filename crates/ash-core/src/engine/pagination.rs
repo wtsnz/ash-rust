@@ -103,7 +103,10 @@ pub fn build_keyset_filter(
         None => project(filter),
     };
     let is_nil = || match &sort.guard {
-        Some(guard) => Filter::or([!guard.clone(), project(Filter::is_nil(field.clone()))]),
+        Some(guard) => Filter::or([
+            Filter::from_expr(crate::policy::negate_check_expr(guard.clone().into_expr())),
+            project(Filter::is_nil(field.clone())),
+        ]),
         None => project(Filter::is_nil(field.clone())),
     };
     let (beyond, tied) = if value.is_null() {

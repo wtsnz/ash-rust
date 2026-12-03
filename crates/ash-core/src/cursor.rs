@@ -3,8 +3,8 @@
 use crate::{Context, Error, FieldMap, KeysetCursor, ResourceDef, Result, Sort, Value};
 use base64::prelude::*;
 use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadCore, OsRng, Payload},
+    KeyInit, XChaCha20Poly1305, XNonce,
 };
 
 pub(crate) struct CursorKey(XChaCha20Poly1305);
@@ -210,11 +210,11 @@ impl<D> Context<D> {
             after,
         )
         .ok_or_else(invalid)?;
-        crate::plan_filter(
+        crate::read_plan::plan_filled_filter(
             resource,
             self.authorization_actor(),
             self.tenant(),
-            crate::TrustedExpr::Filter(filter),
+            filter,
         )
         .map(crate::Filter::keyset)
     }

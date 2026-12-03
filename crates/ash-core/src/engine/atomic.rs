@@ -90,11 +90,11 @@ impl Guards {
         query.filter = match query
             .filter
             .map(|filter| {
-                crate::plan_filter(
+                crate::read_plan::plan_filled_filter(
                     resource,
                     ctx.authorization_actor(),
                     query.tenant.as_deref(),
-                    crate::TrustedExpr::Filter(filter),
+                    filter,
                 )
             })
             .transpose()
@@ -200,10 +200,12 @@ pub(crate) fn read_scope(
     let Some(read) = read else {
         return Ok(None);
     };
+    let read_filter = resource.read_filter(read);
+    if let Some(ref rf) = read_filter {
+        crate::expr::check_literal_null_eq(rf.as_expr())?;
+    }
     let policies = crate::policy::compile_read_filter(resource, read, actor)?;
-    Ok(Some(Filter::and(
-        resource.read_filter(read).into_iter().chain(policies),
-    )))
+    Ok(Some(Filter::and(read_filter.into_iter().chain(policies))))
 }
 
 /// The query selecting record `id` for an atomic statement of `action`: by its primary
