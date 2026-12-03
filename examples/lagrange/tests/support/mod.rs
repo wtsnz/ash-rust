@@ -37,7 +37,7 @@ impl<D: FleetDb> Harness<D> {
         let mailer = MemoryMailer::new();
         let app = Lagrange::new(fleet, telemetry().await, mailer.clone());
         let sol = seed::sol(&app).await.expect("seed the Sol system");
-        let ctx = seed::contexts(&app, &sol);
+        let ctx = seed::contexts(&app, &sol).expect("sign in the crew");
         Self {
             backend,
             app,

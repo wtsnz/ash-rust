@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ash_core::{ActorId, AttrType};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,8 +14,9 @@ fn default_purpose() -> String {
 /// JWT token claims payload conforming to RFC 7519 standards.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Claims {
-    /// Subject identifier (the authenticated User ID).
-    pub sub: Uuid,
+    /// Subject: the authenticated record's primary key as canonical text (as
+    /// [`ActorId`] displays it), whatever its key type. Read it with [`Claims::subject`].
+    pub sub: String,
     /// Resource namespace. Required; pre-version tokens are rejected.
     pub resource: String,
     /// Subject's persisted credential version when issued.
@@ -34,6 +36,15 @@ pub struct Claims {
     /// Optional tenant string identifier for multi-tenant isolation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+}
+
+impl Claims {
+    /// The subject's key, read as the subject resource's primary key type `ty`. Only
+    /// the canonical text [`JwtService`] signs is accepted.
+    pub fn subject(&self, ty: AttrType) -> Result<ActorId> {
+        ActorId::parse(ty, &self.sub)
+            .ok_or_else(|| AuthError::InvalidToken("invalid subject".into()))
+    }
 }
 
 /// Token pair returned upon successful authentication or token refresh.
@@ -122,26 +133,26 @@ impl JwtService {
     /// Generate and sign a new JWT access token (alias for [`sign_access_token`]).
     pub fn sign_token(
         &self,
-        user_id: Uuid,
+        subject: impl Into<ActorId>,
         role: Option<String>,
         tenant: Option<String>,
         resource: &str,
         credential_version: i64,
     ) -> Result<String> {
-        self.sign_access_token(user_id, role, tenant, resource, credential_version)
+        self.sign_access_token(subject, role, tenant, resource, credential_version)
     }
 
     /// Generate and sign a short-lived JWT access token (`purpose = "access"`).
     pub fn sign_access_token(
         &self,
-        user_id: Uuid,
+        subject: impl Into<ActorId>,
         role: Option<String>,
         tenant: Option<String>,
         resource: &str,
         credential_version: i64,
     ) -> Result<String> {
         self.sign_custom_token(
-            user_id,
+            subject.into(),
             "access",
             self.token_lifetime,
             role,
@@ -153,14 +164,14 @@ impl JwtService {
     /// Generate and sign a long-lived JWT refresh token (`purpose = "refresh"`).
     pub fn sign_refresh_token(
         &self,
-        user_id: Uuid,
+        subject: impl Into<ActorId>,
         role: Option<String>,
         tenant: Option<String>,
         resource: &str,
         credential_version: i64,
     ) -> Result<String> {
         self.sign_custom_token(
-            user_id,
+            subject.into(),
             "refresh",
             self.refresh_token_lifetime,
             role,
@@ -172,13 +183,13 @@ impl JwtService {
     /// Generate and sign a short-lived password reset token (`purpose = "password_reset"`).
     pub fn sign_reset_token(
         &self,
-        user_id: Uuid,
+        subject: impl Into<ActorId>,
         tenant: Option<String>,
         resource: &str,
         credential_version: i64,
     ) -> Result<String> {
         self.sign_custom_token(
-            user_id,
+            subject.into(),
             "password_reset",
             self.reset_token_lifetime,
             None,
@@ -190,13 +201,13 @@ impl JwtService {
     /// Generate and sign an email confirmation token (`purpose = "email_confirmation"`).
     pub fn sign_confirmation_token(
         &self,
-        user_id: Uuid,
+        subject: impl Into<ActorId>,
         tenant: Option<String>,
         resource: &str,
         credential_version: i64,
     ) -> Result<String> {
         self.sign_custom_token(
-            user_id,
+            subject.into(),
             "email_confirmation",
             self.confirmation_token_lifetime,
             None,
@@ -208,21 +219,22 @@ impl JwtService {
     /// Generate an `(access_token, refresh_token)` pair for the given user.
     pub fn sign_token_pair(
         &self,
-        user_id: Uuid,
+        subject: impl Into<ActorId>,
         role: Option<String>,
         tenant: Option<String>,
         resource: &str,
         credential_version: i64,
     ) -> Result<TokenPair> {
+        let subject = subject.into();
         let access_token = self.sign_access_token(
-            user_id,
+            subject.clone(),
             role.clone(),
             tenant.clone(),
             resource,
             credential_version,
         )?;
         let refresh_token =
-            self.sign_refresh_token(user_id, role, tenant, resource, credential_version)?;
+            self.sign_refresh_token(subject, role, tenant, resource, credential_version)?;
 
         Ok(TokenPair {
             access_token,
@@ -234,7 +246,7 @@ impl JwtService {
 
     fn sign_custom_token(
         &self,
-        user_id: Uuid,
+        subject: ActorId,
         purpose: &str,
         lifetime: Duration,
         role: Option<String>,
@@ -250,7 +262,7 @@ impl JwtService {
         let jti = Uuid::new_v4().to_string();
 
         let claims = Claims {
-            sub: user_id,
+            sub: subject.to_string(),
             resource: namespace.0.into(),
             credential_version: namespace.1,
             exp,
@@ -333,10 +345,31 @@ mod tests {
             .unwrap();
 
         let claims = service.verify_token(&token).unwrap();
-        assert_eq!(claims.sub, user_id);
+        assert_eq!(claims.subject(AttrType::Uuid).unwrap(), user_id.into());
         assert_eq!(claims.role.as_deref(), Some("admin"));
         assert_eq!(claims.purpose, "access");
         assert!(claims.tenant.is_none());
+    }
+
+    #[test]
+    fn subjects_of_any_key_type() {
+        let service = JwtService::new("my-super-secret-key-that-is-at-least-32-chars-long");
+        let token = service
+            .sign_access_token(42_i64, None, None, "User", 0)
+            .unwrap();
+        let claims = service.verify_token(&token).unwrap();
+        assert_eq!(claims.sub, "42");
+        assert_eq!(claims.subject(AttrType::Integer).unwrap(), ActorId::Int(42));
+        assert!(claims.subject(AttrType::Uuid).is_err());
+        let token = service
+            .sign_access_token("alice", None, None, "User", 0)
+            .unwrap();
+        let claims = service.verify_token(&token).unwrap();
+        assert_eq!(
+            claims.subject(AttrType::String).unwrap(),
+            ActorId::String("alice".into())
+        );
+        assert!(claims.subject(AttrType::Integer).is_err());
     }
 
     #[test]
@@ -354,12 +387,12 @@ mod tests {
         let access_claims = service
             .verify_token_with_purpose(&pair.access_token, "access")
             .unwrap();
-        assert_eq!(access_claims.sub, user_id);
+        assert_eq!(access_claims.sub, user_id.to_string());
 
         let refresh_claims = service
             .verify_token_with_purpose(&pair.refresh_token, "refresh")
             .unwrap();
-        assert_eq!(refresh_claims.sub, user_id);
+        assert_eq!(refresh_claims.sub, user_id.to_string());
 
         // Attempting to verify refresh token as access token must fail
         assert!(

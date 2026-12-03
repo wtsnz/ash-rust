@@ -235,7 +235,7 @@ where
             Some("Neil"),
         ),
     ] {
-        let dispatch = app.as_crew(&crew[dispatcher]);
+        let dispatch = app.as_crew(&crew[dispatcher])?;
         let ship = Ship::commission(&dispatch)
             .registry(ci(registry))
             .name(name)
@@ -264,13 +264,13 @@ where
 }
 
 /// Contexts for every seeded crew member, signed in.
-pub fn contexts<D>(app: &Lagrange<D>, sol: &Sol) -> BTreeMap<&'static str, Context<D>>
+pub fn contexts<D>(app: &Lagrange<D>, sol: &Sol) -> Result<BTreeMap<&'static str, Context<D>>>
 where
     D: DataLayer + Clone + Send + Sync + 'static,
 {
     sol.crew
         .iter()
-        .map(|(name, member)| (*name, app.as_crew(member)))
+        .map(|(name, member)| Ok((*name, app.as_crew(member)?)))
         .collect()
 }
 

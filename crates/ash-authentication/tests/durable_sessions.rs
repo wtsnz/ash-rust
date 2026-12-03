@@ -497,7 +497,7 @@ async fn token_namespaces_separate_subject_resource_and_optional_tenant<D: DataL
         assert!(original.get_valid_token(&claims).await.unwrap().is_some());
     }
     let other = Claims {
-        sub: Uuid::new_v4(),
+        sub: Uuid::new_v4().to_string(),
         ..claims.clone()
     };
     original.store_token(&other).await.unwrap();
@@ -833,7 +833,7 @@ async fn conditional_consume_checks_purpose_subject_tenant_and_expiry<D: DataLay
             ..claims.clone()
         },
         Claims {
-            sub: Uuid::new_v4(),
+            sub: Uuid::new_v4().to_string(),
             ..claims.clone()
         },
         Claims {

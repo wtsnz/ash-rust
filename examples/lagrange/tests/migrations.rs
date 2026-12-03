@@ -129,7 +129,7 @@ async fn postgres_history_renames_without_losing_rows() {
     sqlx::raw_sql(SEED_V1).execute(&raw).await.unwrap();
     assert_eq!(
         db.migrate(lagrange::migrations_dir()).await.unwrap().len(),
-        5
+        6
     );
     // Timestamps are `timestamptz`, so an offset is kept as the same instant.
     let commissioned: bool =

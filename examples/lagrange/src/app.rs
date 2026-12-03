@@ -103,9 +103,9 @@ where
     }
 
     /// Acts as `crew` within their line.
-    pub fn as_crew(&self, crew: &CrewMember) -> Context<D> {
-        let actor = CrewMember::auth_strategy(&self.base).to_actor(crew);
-        self.base.bind(Some(actor), Some(crew.line.clone()))
+    pub fn as_crew(&self, crew: &CrewMember) -> Result<Context<D>> {
+        let actor = CrewMember::auth_strategy(&self.base).to_actor(crew)?;
+        Ok(self.base.bind(Some(actor), Some(crew.line.clone())))
     }
 
     /// The crew member with this email and password in the adapter-selected line.
@@ -124,7 +124,7 @@ where
     /// Signs in to a line with an email and password.
     pub async fn sign_in(&self, line: &str, email: &str, password: &str) -> Result<Context<D>> {
         let crew = self.authenticate(line, email, password).await?;
-        Ok(self.as_crew(&crew))
+        self.as_crew(&crew)
     }
 
     /// A transponder signs in with its API key. Its context writes telemetry through the
@@ -136,7 +136,7 @@ where
             .await
             .map_err(|_| ash_core::Error::Forbidden)?;
         Ok(self.registry_runtime().bind(
-            Some(strategy.to_actor(&transponder)),
+            Some(strategy.to_actor(&transponder)?),
             Some(transponder.line.clone()),
         ))
     }

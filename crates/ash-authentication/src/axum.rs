@@ -319,11 +319,7 @@ async fn change_password_handler<R: Resource, D: DataLayer>(
         .strategy
         .change_password(
             &state.context,
-            identity
-                .actor()
-                .id
-                .as_uuid()
-                .ok_or(AuthRejection::AuthError(AuthError::UserNotFound))?,
+            identity.actor().id.clone(),
             &payload.current_password,
             &payload.new_password,
             &payload.password_confirmation,
@@ -333,7 +329,7 @@ async fn change_password_handler<R: Resource, D: DataLayer>(
 
     Ok(Json(serde_json::json!({
         "status": "password_changed",
-        "user_id": updated_user.id()
+        "user_id": updated_user.pk().to_plain_json()
     })))
 }
 
@@ -370,7 +366,7 @@ async fn reset_password_handler<R: Resource, D: DataLayer>(
 
     Ok(Json(serde_json::json!({
         "status": "password_reset",
-        "user_id": updated_user.id()
+        "user_id": updated_user.pk().to_plain_json()
     })))
 }
 

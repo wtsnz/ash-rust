@@ -49,7 +49,7 @@ async fn write_new_session<D: TransactionSupport>(data: D) {
         runtime.credential_writes::<AshToken>(["revoked", "consumed"]),
     );
     let claims = Claims {
-        sub: Uuid::new_v4(),
+        sub: Uuid::new_v4().to_string(),
         resource: "User".into(),
         credential_version: 0,
         jti: "new-session".into(),
@@ -63,6 +63,40 @@ async fn write_new_session<D: TransactionSupport>(data: D) {
     assert!(store.get_valid_token(&claims).await.unwrap().is_some());
     store.consume(&claims).await.unwrap();
     assert!(store.consume(&claims).await.is_err());
+}
+
+fn session(sub: String, jti: &str) -> Claims {
+    Claims {
+        sub,
+        resource: "User".into(),
+        credential_version: 0,
+        jti: jti.into(),
+        purpose: "access".into(),
+        exp: 4102444800,
+        iat: 0,
+        role: None,
+        tenant: None,
+    }
+}
+
+/// Text subjects downgrade to UUIDs and back, keeping UUID subjects' sessions; others'
+/// can't be kept.
+async fn keep_uuid_subject_sessions(data: ash_postgres::Postgres) {
+    let runtime = Runtime::new(data.clone());
+    let store = DatabaseTokenStore::new(
+        runtime.bootstrap(),
+        "User",
+        runtime.credential_writes::<AshToken>(["revoked", "consumed"]),
+    );
+    let uuid = session(Uuid::new_v4().to_string(), "uuid-session");
+    let int = session("42".into(), "int-session");
+    store.store_token(&uuid).await.unwrap();
+    store.store_token(&int).await.unwrap();
+    assert!(data.rollback(migrations()).await.unwrap().is_some());
+    assert_eq!(data.migrate(migrations()).await.unwrap().len(), 1);
+    assert!(store.get_valid_token(&uuid).await.unwrap().is_some());
+    assert!(store.get_valid_token(&int).await.unwrap().is_none());
+    assert!(data.rollback(migrations()).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -99,8 +133,9 @@ async fn postgres_token_upgrade_and_downgrade_invalidate_previous_sessions() {
     .unwrap();
     data.install(&[&LegacyToken::DEF]).await.unwrap();
     seed_legacy(data.clone()).await;
-    assert_eq!(data.migrate(migrations()).await.unwrap().len(), 1);
+    assert_eq!(data.migrate(migrations()).await.unwrap().len(), 2);
     write_new_session(data.clone()).await;
+    keep_uuid_subject_sessions(data.clone()).await;
     assert!(data.rollback(migrations()).await.unwrap().is_some());
     assert!(
         LegacyToken::query(&Runtime::new(data).bootstrap())
