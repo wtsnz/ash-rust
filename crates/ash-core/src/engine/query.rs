@@ -1,21 +1,31 @@
 use std::future::Future;
 use std::marker::PhantomData;
 
-
 use crate::context::Context;
 use crate::data_layer::{CompiledQuery, DataLayer, Sort};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::keys::{AggregateName, CalcName, FieldName, RelName};
-use crate::pipeline::{pk_name, read_action};
+use crate::pipeline::read_action;
 use crate::resource::Resource;
 use crate::value::{FieldMap, Value};
 
-use super::lifecycle::get;
-use super::pagination::{KeysetCursor, Page, build_keyset_filter, cursor_for_record, keyset_sort, keyset_values};
+use super::pagination::{Page, keyset_sort};
 use super::read::scope_read;
-use super::relations::attach_relationships;
 
+/// Query shape bound to its context's immutable execution identity.
+///
+/// ```compile_fail
+/// fn switch<R: ash_core::Resource, D: ash_core::DataLayer>(ctx: &ash_core::Context<D>) {
+///     let _ = ash_core::query::<R, D>(ctx).tenant("another-tenant");
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn clear<R: ash_core::Resource, D: ash_core::DataLayer>(ctx: &ash_core::Context<D>) {
+///     let _ = ash_core::query::<R, D>(ctx).without_tenant();
+/// }
+/// ```
 pub struct Query<'a, R, D> {
     ctx: &'a Context<D>,
     action: Option<&'static str>,
@@ -28,7 +38,8 @@ pub struct Query<'a, R, D> {
     loads: Vec<String>,
     limit: Option<usize>,
     offset: Option<usize>,
-    tenant: Option<String>,
+    lock: Option<crate::ReadLock>,
+    distinct_on: Option<crate::DistinctOn>,
     _resource: PhantomData<R>,
 }
 
@@ -46,7 +57,8 @@ impl<'a, R, D> Clone for Query<'a, R, D> {
             loads: self.loads.clone(),
             limit: self.limit,
             offset: self.offset,
-            tenant: self.tenant.clone(),
+            lock: self.lock,
+            distinct_on: self.distinct_on.clone(),
             _resource: PhantomData,
         }
     }
@@ -70,24 +82,13 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         self
     }
 
-    /// Set or override the tenant on this query.
-    pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
-        self.tenant = Some(tenant.into());
-        self
-    }
-
-    /// Clear the tenant on this query.
-    pub fn without_tenant(mut self) -> Self {
-        self.tenant = None;
-        self
-    }
-
     /// Retrieve the current tenant on this query, if set.
     pub fn get_tenant(&self) -> Option<&str> {
-        self.tenant.as_deref()
+        self.ctx.tenant()
     }
 
-    pub fn filter(mut self, filter: Filter) -> Self {
+    pub fn filter(mut self, filter: impl Into<Filter>) -> Self {
+        let filter = filter.into();
         self.filter = Some(match self.filter.take() {
             Some(existing) => Filter::and([existing, filter]),
             None => filter,
@@ -108,6 +109,23 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
             field: field.as_field().to_string(),
             descending,
             ..Default::default()
+        });
+        self
+    }
+
+    pub fn lock(mut self, lock: crate::ReadLock) -> Self {
+        self.lock = Some(lock);
+        self
+    }
+
+    pub fn for_update(self) -> Self {
+        self.lock(crate::ReadLock::ForUpdate)
+    }
+
+    pub fn distinct_on(mut self, fields: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.distinct_on = Some(crate::DistinctOn {
+            fields: fields.into_iter().map(Into::into).collect(),
+            sort: Vec::new(),
         });
         self
     }
@@ -158,20 +176,30 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         action: &crate::action::ActionDef,
         query: CompiledQuery,
     ) -> Result<CompiledQuery> {
-        let tenant = self
-            .tenant
-            .clone()
-            .or_else(|| self.ctx.tenant().map(str::to_string));
+        let tenant = self.ctx.tenant().map(str::to_owned);
+        let mut query = query;
+        query.lock = self.lock;
+        query.distinct_on = self.distinct_on.clone();
+        query.context = self.ctx.metadata().clone();
         scope_read(
             &R::DEF,
             action,
-            self.ctx.actor.as_ref(),
+            self.ctx.authorization_actor(),
             &self.arguments,
             CompiledQuery { tenant, ..query },
         )
     }
 
     pub async fn load(self) -> Result<Vec<R>> {
+        self.load_with_keysets(None)
+            .await
+            .map(|(records, _)| records)
+    }
+
+    async fn load_with_keysets(
+        self,
+        keyset_sort: Option<&[Sort]>,
+    ) -> Result<(Vec<R>, Vec<String>)> {
         let action = read_action(&R::DEF, self.action)?;
         let this = self;
 
@@ -219,27 +247,78 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                 // A typed record holds every attribute.
                 select: None,
                 actor: None,
+                tenant: None,
                 calculations,
                 calculation_args: this.calculation_args.clone(),
                 aggregates,
                 limit: this.limit,
                 offset: this.offset,
-                tenant: None,
+                lock: this.lock,
+                distinct_on: this.distinct_on.clone(),
+                context: this.ctx.metadata().clone(),
             },
         )?;
-        let mut rows = this.ctx.data.run_query(&R::DEF, &query).await?;
+        let mut rows = this
+            .ctx
+            .raw_data()
+            .run_query(&crate::QueryPlan::new(this.ctx, &R::DEF, &query))
+            .await?;
         super::read::after_read(action, &this.arguments, &mut rows)?;
 
-        let mut records = Vec::with_capacity(rows.len());
-        for mut row in rows {
-            crate::policy::redact_fields(&R::DEF, this.ctx.actor.as_ref(), &mut row)?;
-            for operand in &operands {
-                row.remove(*operand);
+        for name in &this.loads {
+            let rel = R::DEF
+                .relationship(name)
+                .ok_or_else(|| Error::Invalid(format!("unknown relationship `{name}`")))?;
+            let groups = super::relations::load_related_raw(
+                this.ctx,
+                &R::DEF,
+                name,
+                &rows,
+                &super::relations::RelatedQuery::default(),
+            )
+            .await?;
+            for (row, related) in rows.iter_mut().zip(groups) {
+                let values: Vec<Value> = related.into_iter().map(Value::Map).collect();
+                let value =
+                    if matches!(rel.kind, crate::RelKind::BelongsTo | crate::RelKind::HasOne) {
+                        values.into_iter().next().unwrap_or(Value::Null)
+                    } else {
+                        Value::Array(values)
+                    };
+                row.insert(name.clone(), value);
             }
-            records.push(R::from_fields(&row)?);
         }
-        attach_relationships(this.ctx, &mut records, &this.loads).await?;
-        Ok(records)
+        let presenter = this.ctx.presenter(&R::DEF)?;
+        let mut records = Vec::with_capacity(rows.len());
+        let mut keysets = Vec::new();
+        for row in rows {
+            if let Some(sort) = keyset_sort {
+                keysets.push(this.ctx.seal_keyset_with_distinct(
+                    &R::DEF,
+                    action.name,
+                    sort,
+                    query.distinct_on.as_ref(),
+                    &row,
+                )?);
+            }
+            let mut fields = presenter.present_fields(row.into())?;
+            for operand in &operands {
+                fields.remove(*operand);
+            }
+            let mut record = R::from_fields(&fields)?;
+            for name in &this.loads {
+                let related = match fields.get(name) {
+                    Some(Value::Map(fields)) => vec![fields.clone()],
+                    Some(Value::Array(values)) => {
+                        values.iter().filter_map(Value::as_map).cloned().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                record.attach(name, related)?;
+            }
+            records.push(record);
+        }
+        Ok((records, keysets))
     }
 
     pub async fn all(self) -> Result<Vec<R>> {
@@ -266,6 +345,8 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
             action,
             CompiledQuery {
                 filter: self.filter.clone(),
+                sort: self.sort.clone(),
+                calculation_args: self.calculation_args.clone(),
                 ..CompiledQuery::default()
             },
         )?;
@@ -273,7 +354,10 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         query.limit = None;
         query.offset = None;
         query.sort.clear();
-        self.ctx.data.count(&R::DEF, &query).await
+        self.ctx
+            .raw_data()
+            .count(&crate::CountPlan::new(self.ctx, &R::DEF, &query))
+            .await
     }
 
     pub async fn page_offset(
@@ -282,20 +366,10 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         offset: usize,
         count_total: bool,
     ) -> Result<Page<R>> {
-        let count_query = count_total.then(|| Query {
-            ctx: self.ctx,
-            action: self.action,
-            arguments: self.arguments.clone(),
-            filter: self.filter.clone(),
-            sort: Vec::new(),
-            calculations: Vec::new(),
-            calculation_args: std::collections::HashMap::new(),
-            aggregates: Vec::new(),
-            loads: Vec::new(),
-            limit: None,
-            offset: None,
-            tenant: self.tenant.clone(),
-            _resource: PhantomData::<R>,
+        let count_query = count_total.then(|| {
+            let mut count = self.clone();
+            count.lock = None;
+            count
         });
 
         self.limit = Some(limit + 1);
@@ -308,7 +382,8 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                 None => Ok(None),
             }
         };
-        let (total_count, mut results) = futures_util::future::try_join(counting, self.load()).await?;
+        let (total_count, mut results) =
+            futures_util::future::try_join(counting, self.load()).await?;
         let has_more = results.len() > limit;
         if has_more {
             results.truncate(limit);
@@ -334,14 +409,24 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         after: Option<&str>,
         before: Option<&str>,
     ) -> Result<Page<R>> {
-        let pk = pk_name(&R::DEF)?.to_string();
-        self.sort = keyset_sort(&R::DEF, std::mem::take(&mut self.sort));
+        let action = read_action(&R::DEF, self.action)?;
+        let scoped = self.scoped(
+            action,
+            CompiledQuery {
+                sort: self.sort.clone(),
+                ..Default::default()
+            },
+        )?;
+        self.distinct_on = scoped.distinct_on;
+        self.sort = keyset_sort(&R::DEF, scoped.sort);
         // Each record's keyset holds the values it sorts by: an aggregate or calculation
         // sorted by loads with it.
         for sort in &self.sort {
             if R::DEF.aggregate(&sort.field).is_some() && !self.aggregates.contains(&sort.field) {
                 self.aggregates.push(sort.field.clone());
-            } else if R::DEF.calculation(&sort.field).is_some() && !self.calculations.contains(&sort.field) {
+            } else if R::DEF.calculation(&sort.field).is_some()
+                && !self.calculations.contains(&sort.field)
+            {
                 self.calculations.push(sort.field.clone());
             }
         }
@@ -349,25 +434,16 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         let is_before = before.is_some() && after.is_none();
         let target_cursor_str = if is_before { before } else { after };
 
-        if let Some(c_str) = target_cursor_str
-            && let Some(mut cursor) = KeysetCursor::decode(c_str)
-        {
-            if cursor.values.is_empty() {
-                if let Ok(rec) = get::<R, D>(self.ctx, cursor.id.clone()).await {
-                    let fields = R::to_fields(&rec);
-                    for s in &self.sort {
-                        let val = fields.get(&s.field).cloned().unwrap_or(Value::Null);
-                        cursor.values.push((s.field.clone(), val));
-                    }
-                } else {
-                    cursor.values.push((pk.clone(), cursor.id.clone()));
-                }
-            }
-
-            let values = keyset_values(&R::DEF, &cursor, &self.sort);
-            if let Some(keyset_filter) = build_keyset_filter(&R::DEF, &self.sort, &values, !is_before) {
-                self = self.filter(keyset_filter);
-            }
+        if let Some(token) = target_cursor_str {
+            let filter = self.ctx.keyset_filter_with_distinct(
+                &R::DEF,
+                action.name,
+                &self.sort,
+                self.distinct_on.as_ref(),
+                token,
+                !is_before,
+            )?;
+            self = self.filter(filter);
         }
 
         let effective_sort = self.sort.clone();
@@ -379,22 +455,16 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         }
 
         self.limit = Some(limit + 1);
-        let mut results = self.load().await?;
+        let (mut results, mut keysets) = self.load_with_keysets(Some(&effective_sort)).await?;
         let has_more = results.len() > limit;
-        if has_more {
-            results.truncate(limit);
-        }
-
+        results.truncate(limit);
+        keysets.truncate(limit);
         if is_before {
             results.reverse();
+            keysets.reverse();
         }
-
-        let after_cursor = results
-            .last()
-            .map(|r| cursor_for_record(r, &effective_sort));
-        let before_cursor = results
-            .first()
-            .map(|r| cursor_for_record(r, &effective_sort));
+        let after_cursor = keysets.last().cloned();
+        let before_cursor = keysets.first().cloned();
 
         Ok(Page {
             results,
@@ -506,7 +576,8 @@ pub fn query<R: Resource, D: DataLayer>(ctx: &Context<D>) -> Query<'_, R, D> {
         loads: Vec::new(),
         limit: None,
         offset: None,
-        tenant: ctx.tenant.clone(),
+        lock: None,
+        distinct_on: None,
         _resource: PhantomData,
     }
 }

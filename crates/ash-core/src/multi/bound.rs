@@ -3,13 +3,13 @@ use std::future::Future;
 use crate::bulk::{BulkCreateOptions, BulkDestroyOptions};
 use crate::changeset::IntoFieldMap;
 use crate::context::Context;
-use crate::value::Value;
 use crate::data_layer::{DataLayer, TransactionSupport};
 use crate::error::Result;
 use crate::resource::Resource;
+use crate::value::Value;
 
-use super::result::{IntoChangeset, MultiResult};
 use super::Multi;
+use super::result::{IntoChangeset, MultiResult};
 
 /// A [`Multi`] pipeline bound to an execution [`Context`].
 ///
@@ -29,7 +29,11 @@ impl<D: DataLayer + 'static> BoundMulti<D> {
     }
 
     /// Add a create operation using a [`Changeset`](crate::changeset::Changeset), `Result<Changeset>`, or direct action builder.
-    pub fn create<R: Resource>(mut self, name: impl Into<String>, op: impl IntoChangeset<R>) -> Self {
+    pub fn create<R: Resource>(
+        mut self,
+        name: impl Into<String>,
+        op: impl IntoChangeset<R>,
+    ) -> Self {
         self.multi = self.multi.create(name, op);
         self
     }
@@ -46,7 +50,11 @@ impl<D: DataLayer + 'static> BoundMulti<D> {
     }
 
     /// Add an update operation using a [`Changeset`](crate::changeset::Changeset), `Result<Changeset>`, or direct action builder.
-    pub fn update<R: Resource>(mut self, name: impl Into<String>, op: impl IntoChangeset<R>) -> Self {
+    pub fn update<R: Resource>(
+        mut self,
+        name: impl Into<String>,
+        op: impl IntoChangeset<R>,
+    ) -> Self {
         self.multi = self.multi.update(name, op);
         self
     }
@@ -101,7 +109,9 @@ impl<D: DataLayer + 'static> BoundMulti<D> {
         I: IntoIterator<Item = F> + Send + 'static,
         F: IntoFieldMap,
     {
-        self.multi = self.multi.bulk_create::<R, I, F>(name, action, inputs, opts);
+        self.multi = self
+            .multi
+            .bulk_create::<R, I, F>(name, action, inputs, opts);
         self
     }
 

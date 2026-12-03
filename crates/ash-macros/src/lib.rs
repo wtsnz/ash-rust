@@ -58,3 +58,12 @@ pub fn resource(input: TokenStream) -> TokenStream {
 pub fn define(input: TokenStream) -> TokenStream {
     define::expand_dsl(input.into()).into()
 }
+
+/// Builds an [`ash_core::Expr`] from Ash expression syntax.
+#[proc_macro]
+pub fn expr(input: TokenStream) -> TokenStream {
+    match syn::parse::Parser::parse2(define::parse::expr::parse_expr, input.into()) {
+        Ok(spec) => define::codegen::calculations::expr_to_tokens(&spec).into(),
+        Err(err) => err.into_compile_error().into(),
+    }
+}

@@ -3,60 +3,10 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::Result;
 use syn::spanned::Spanned;
 
+use super::super::calculations::{expr_source_tokens, expr_to_tokens};
 use super::super::policies::lit_to_const_value;
 use crate::ast_helpers::argument_attr_type;
 use crate::define::ast::{ChangeSpec, PreparationSpec, ResourceDefinition, ValidationSpec};
-
-pub(crate) fn filter_expr_to_tokens(expr: &syn::Expr, resource: &syn::Ident) -> TokenStream {
-    match expr {
-        syn::Expr::Binary(b) => {
-            let left = filter_expr_to_tokens(&b.left, resource);
-            let right = filter_expr_to_tokens(&b.right, resource);
-            match &b.op {
-                syn::BinOp::Eq(_) => quote_spanned! { b.span() => (#left).eq(#right) },
-                syn::BinOp::Ne(_) => quote_spanned! { b.span() => (#left).ne(#right) },
-                syn::BinOp::Lt(_) => quote_spanned! { b.span() => (#left).lt(#right) },
-                syn::BinOp::Le(_) => quote_spanned! { b.span() => (#left).lte(#right) },
-                syn::BinOp::Gt(_) => quote_spanned! { b.span() => (#left).gt(#right) },
-                syn::BinOp::Ge(_) => quote_spanned! { b.span() => (#left).gte(#right) },
-                syn::BinOp::And(_) | syn::BinOp::BitAnd(_) => {
-                    quote_spanned! { b.span() => (#left) & (#right) }
-                }
-                syn::BinOp::Or(_) | syn::BinOp::BitOr(_) => {
-                    quote_spanned! { b.span() => (#left) | (#right) }
-                }
-                _ => quote_spanned! { expr.span() => #expr },
-            }
-        }
-        syn::Expr::MethodCall(m) => {
-            let receiver = filter_expr_to_tokens(&m.receiver, resource);
-            let method = &m.method;
-            let args = &m.args;
-            quote_spanned! { m.span() => (#receiver).#method(#args) }
-        }
-        syn::Expr::Path(p) if p.path.get_ident().is_some() => {
-            let id = p.path.get_ident().unwrap();
-            if id == "Self" {
-                quote_spanned! { id.span() => #resource }
-            } else {
-                quote_spanned! { id.span() => #resource::#id }
-            }
-        }
-        syn::Expr::Path(p) if p.path.segments.len() == 2 && p.path.segments[0].ident == "Self" => {
-            let id = &p.path.segments[1].ident;
-            quote_spanned! { id.span() => #resource::#id }
-        }
-        syn::Expr::Paren(p) => {
-            let inner = filter_expr_to_tokens(&p.expr, resource);
-            quote_spanned! { p.span() => (#inner) }
-        }
-        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
-            let inner = filter_expr_to_tokens(&u.expr, resource);
-            quote_spanned! { u.span() => !(#inner) }
-        }
-        _ => quote_spanned! { expr.span() => #expr },
-    }
-}
 
 fn set_change_tokens(field: &syn::Ident, value: &syn::Expr, new: bool) -> Result<TokenStream> {
     let field_str = field.to_string();
@@ -90,7 +40,6 @@ pub fn expand_action_defs(def: &ResourceDefinition) -> Result<(Vec<TokenStream>,
     let mut action_defs = Vec::new();
     let mut has_primary_read = false;
     let actions = &def.actions;
-    let resource = &def.resource;
 
     for act in actions {
         let name_str = act.name.to_string();
@@ -147,8 +96,8 @@ pub fn expand_action_defs(def: &ResourceDefinition) -> Result<(Vec<TokenStream>,
                     }
                     ChangeSpec::AtomicUpdate { field, expr } => {
                         let field_str = field.to_string();
-                        let expr_tokens = crate::define::codegen::calculations::calc_expr_to_tokens(expr);
-                        Ok(quote! { ::ash_core::Change::AtomicUpdate { field: #field_str, expr: &#expr_tokens } })
+                        let src_tokens = expr_source_tokens(expr);
+                        Ok(quote! { ::ash_core::Change::AtomicUpdate { field: #field_str, expr: #src_tokens } })
                     }
                     ChangeSpec::SetFromArg { field, argument } => {
                         let field_str = field.to_string();
@@ -266,12 +215,16 @@ pub fn expand_action_defs(def: &ResourceDefinition) -> Result<(Vec<TokenStream>,
             let mut prep_tokens = Vec::new();
             for (idx, prep) in act.preparations.iter().enumerate() {
                 match prep {
+                    PreparationSpec::TrustedFilter(path) => {
+                        prep_tokens
+                            .push(quote! { ::ash_core::PreparationDef::FilterWithArgs(#path) });
+                    }
                     PreparationSpec::Filter { expr } => {
                         let prep_fn_name = format_ident!("__prep_{}_{}_filter", act.name, idx);
-                        let filter_tokens = filter_expr_to_tokens(expr, resource);
+                        let expr_tokens = expr_to_tokens(expr);
                         prep_helpers.push(quote! {
-                            fn #prep_fn_name() -> ::ash_core::Filter {
-                                #filter_tokens
+                            fn #prep_fn_name() -> ::ash_core::TrustedExpr {
+                                ::ash_core::TrustedExpr::Expr(#expr_tokens)
                             }
                         });
                         prep_tokens.push(quote! {
@@ -337,7 +290,11 @@ pub fn expand_action_defs(def: &ResourceDefinition) -> Result<(Vec<TokenStream>,
         }
         if let Some(ret) = &act.returns {
             let ty = crate::ast_helpers::returns_attr_type(ret);
-            builder_chain = quote! { #builder_chain.returns(#ty) };
+            builder_chain = quote! { #builder_chain.returns(#ty).resolve_return_type(|| {
+                #[allow(unused_imports)]
+                use ::ash_core::returned::{AshReturnType as _, OpaqueReturnType as _};
+                (&&::ash_core::returned::ReturnType::<#ret>(::std::marker::PhantomData)).return_type()
+            }) };
         }
         if let Some(spec) = &act.pagination {
             let (keyset, offset) = (spec.keyset, spec.offset);

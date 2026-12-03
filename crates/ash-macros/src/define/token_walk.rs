@@ -198,16 +198,15 @@ fn walk(stream: TokenStream, out: &mut Walked) {
             } else if matches!(
                 name.as_str(),
                 "present" | "string_length" | "one_of" | "numericality"
-            )
-                && let Some(TokenTree::Group(g)) = next
-                    && g.delimiter() == Delimiter::Parenthesis
-                {
-                    if let Some(field) = first_field_ident(g.stream()) {
-                        out.fields.push(field);
-                    }
-                    i += 2;
-                    continue;
+            ) && let Some(TokenTree::Group(g)) = next
+                && g.delimiter() == Delimiter::Parenthesis
+            {
+                if let Some(field) = first_field_ident(g.stream()) {
+                    out.fields.push(field);
                 }
+                i += 2;
+                continue;
+            }
         }
         if let TokenTree::Group(g) = &tokens[i] {
             walk(g.stream(), out);
@@ -395,7 +394,10 @@ mod tests {
         };
         let resource = Ident::new("Ticket", proc_macro2::Span::call_site());
         let out = expand_probes(&tokens, Some(&resource)).to_string();
-        assert!(out.contains("__ash_slot"), "missing empty-slot cursor: {out}");
+        assert!(
+            out.contains("__ash_slot"),
+            "missing empty-slot cursor: {out}"
+        );
         assert!(
             out.contains("rust_analyzer"),
             "empty slots must be rust-analyzer only: {out}"

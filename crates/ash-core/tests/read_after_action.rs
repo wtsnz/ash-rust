@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ash_core::{Context, Error, FieldMap, Value, get_metadata, put_metadata, resource};
+use ash_core::{Error, FieldMap, Value, get_metadata, put_metadata, resource};
 use ash_memory::Memory;
 use uuid::Uuid;
 
@@ -31,21 +31,24 @@ resource! {
     }
 }
 
-fn count_books(arguments: &FieldMap, records: &mut [FieldMap]) -> ash_core::Result<()> {
+fn count_books(arguments: &FieldMap, records: &mut [ash_core::RawRecord]) -> ash_core::Result<()> {
     if arguments.get("refuse") == Some(&Value::Bool(true)) {
         return Err(Error::Invalid("refused".into()));
     }
     for record in records.iter_mut() {
         let seen = SEEN.fetch_add(1, Ordering::SeqCst) as i64 + 1;
-        put_metadata(record, "seen", seen);
-        assert_eq!(get_metadata(record, "seen"), Some(&Value::Int(seen)));
+        put_metadata(record.fields_mut(), "seen", seen);
+        assert_eq!(
+            get_metadata(record.fields(), "seen"),
+            Some(&Value::Int(seen))
+        );
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_read_runs_its_after_action_on_what_it_found() {
-    let ctx = Context::new(Memory::new());
+    let ctx = ash_core::Runtime::new(Memory::new()).bootstrap();
     Book::create(&ctx).title("one").await.unwrap();
     Book::create(&ctx).title("two").await.unwrap();
 
@@ -56,6 +59,10 @@ async fn a_read_runs_its_after_action_on_what_it_found() {
     Book::query(&ctx).all().await.unwrap();
     assert_eq!(SEEN.load(Ordering::SeqCst), 2);
 
-    let refused = Book::query(&ctx).action("counted").argument("refuse", true).all().await;
+    let refused = Book::query(&ctx)
+        .action("counted")
+        .argument("refuse", true)
+        .all()
+        .await;
     assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 }

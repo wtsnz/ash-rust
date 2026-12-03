@@ -71,12 +71,13 @@ cargo run -p lagrange -- simulate --postgres postgres://localhost/lagrange
 cargo run -p lagrange -- serve --port 4000
 ```
 
-Sign in as any seeded crew member (each has the password `correct-horse-battery`) and
-send the token as a bearer token:
+Select a shipping line and sign in as one of its seeded crew members, each with the
+password `correct-horse-battery`. Authentication checks credentials within that line.
+Send the returned token as a bearer token:
 
 ```bash
 curl -s localhost:4000/auth/sign-in -H 'content-type: application/json' \
-  -d '{"email": "ada@helios-freight.example", "password": "correct-horse-battery"}'
+  -d '{"line": "helios-freight", "email": "ada@helios-freight.example", "password": "correct-horse-battery"}'
 ```
 
 ```graphql
@@ -122,3 +123,12 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/ash_test cargo test -p 
 ```
 
 The SDK type check runs when `tsc` is installed.
+
+The log sink declares resource-bound Runtime grants for actor IDs and `client_ip`.
+Delivery email declares only `shipper_email` and `external_ref`. PubSub readers use
+bound scopes and receive projected Views. The registry Runtime is derived from the fleet Runtime with `with_backend`,
+retaining its application authority and declared grants. See [Events and subscriptions](../../docs/scoped-access.md#events-and-subscriptions).
+
+Both WebSocket protocols use the HTTP JWT binder. Browser clients can send
+`{ "authorization": "Bearer <token>" }` in connection-init parameters. A different
+Authorization upgrade header or unsupported parameter is rejected before acknowledgment.

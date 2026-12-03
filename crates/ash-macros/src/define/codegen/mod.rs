@@ -14,9 +14,10 @@ pub fn expand_define(mut def: ResourceDefinition) -> Result<TokenStream> {
         if action.kind != crate::define::ast::ActionKind::Generic {
             for acc in &mut action.accept {
                 if acc.inferred
-                    && let Some(attr) = def.attributes.iter().find(|a| a.ident == acc.name) {
-                        acc.ty = attr.ty.clone();
-                    }
+                    && let Some(attr) = def.attributes.iter().find(|a| a.ident == acc.name)
+                {
+                    acc.ty = attr.ty.clone();
+                }
             }
         }
     }
