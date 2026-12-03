@@ -286,13 +286,16 @@ password change, subject deletion or token expiry is deferred.
 
 ## Subjects of any key type
 
-A subject resource's primary key can be a UUID, an integer or a string. The JWT `sub`
-claim carries it as canonical text (`ActorId`'s `Display`: a lowercase hyphenated
-UUID, a decimal integer, or the string), and `Claims::subject(ty)` reads it back as
-the subject resource's key type, rejecting any other spelling. `AshToken.subject` is
-`TEXT`, so revocation by subject, the `(resource, tenant_key, subject, jti)` namespace
-and credential versions work the same for every key type. `AuthStrategy::to_actor`
-returns `Result<Actor>` whose id is the record's `pk()`.
+A subject resource's primary key can be a UUID, an integer or a string. Any other
+primary-key type — a `Date`, say, which stores as text — is refused by
+`ActorId::from_primary_key` before a token is signed or a session persisted, so
+issuance can always read the subject back. The JWT `sub` claim carries the key as
+canonical text (`ActorId`'s `Display`: a lowercase hyphenated UUID, a decimal integer,
+or the string), and `Claims::subject(ty)` reads it back as the subject resource's key
+type, rejecting any other spelling. `AshToken.subject` is `TEXT`, so revocation by
+subject, the `(resource, tenant_key, subject, jti)` namespace and credential versions
+work the same for every key type. `AuthStrategy::to_actor` returns `Result<Actor>`
+whose id is the record's `pk()` and whose principal resource is the subject resource.
 
 ## Migrate existing installations
 
@@ -349,7 +352,10 @@ Subjects of any key type add these breaking changes:
 - `Claims::sub` is a `String`, `JwtService` signers take `impl Into<ActorId>`,
   `DatabaseTokenStore::revoke_all_for_subject` takes `&ActorId`, and
   `AuthStrategy::get_user_by_id` / `change_password` take `impl Into<ActorId>`.
-  `AuthStrategy::to_actor` returns `Result<Actor>`.
+  `AuthStrategy::to_actor` returns `Result<Actor>` and sets the actor's principal
+  resource. Ownership policies on a `belongs_to` foreign key or a primary key compare
+  it. Only UUID, integer and string primary keys can be subjects; any other key type
+  is refused before signing.
 - `AshToken.subject` changes from `UUID` to `TEXT` in Postgres. Apply
   `20261202000000_text_token_subjects` from [migrations](migrations), or generate the
   change with cargo-ash. UUID subjects keep their sessions: their text is the `sub`
