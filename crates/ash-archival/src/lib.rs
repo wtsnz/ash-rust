@@ -52,8 +52,8 @@
 use std::any::Any;
 
 use ash_core::{
-    ChangeContext, Context, CustomChange, DataLayer, Error, FieldMap, Filter, Resource,
-    ResourceExtension, Result, Value,
+    ChangeContext, Context, CustomChange, DataLayer, Error, FieldMap, Resource, ResourceExtension,
+    Result, Value,
 };
 
 pub use ash_archival_macros::archival;
@@ -191,13 +191,22 @@ pub async fn unarchive<R: Resource, D: DataLayer>(
             R::DEF.name
         ))
     })?;
-    let pk = R::DEF
-        .primary_key()
-        .ok_or_else(|| Error::Invalid(format!("{} has no primary key", R::DEF.name)))?;
-    let record = ash_core::query::<R, D>(ctx)
-        .action(read)
-        .filter(Filter::eq(pk.name, id.into()))
-        .one()
-        .await?;
-    ash_core::update_existing::<R, D>(ctx, action, record, FieldMap::new()).await
+    let action_def = R::DEF.action(action).ok_or_else(|| Error::UnknownAction {
+        resource: R::DEF.name,
+        name: action.to_string(),
+    })?;
+    let read_def = R::DEF.action(read).ok_or_else(|| Error::UnknownAction {
+        resource: R::DEF.name,
+        name: read.to_string(),
+    })?;
+    ash_core::update_dynamic_via(
+        ctx,
+        &R::DEF,
+        Some(read_def),
+        action_def,
+        id.into(),
+        FieldMap::new(),
+    )
+    .await?
+    .into_record()
 }

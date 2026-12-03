@@ -58,29 +58,48 @@ impl Guards {
         }
     }
 
-    /// Why an update of record `id` these guards filtered changed nothing: it's gone, its
-    /// version moved on, or the policies don't let the actor change it.
+    /// Why an update of record `id` changed nothing: it's gone or hidden by `scope` /
+    /// `finding_read` (`Error::StaleRecord` for a record already read, `Error::NotFound`
+    /// by id), its version moved on, or the policies don't let the actor change it.
     pub(crate) async fn unchanged<D: crate::data_layer::DataLayer>(
         &self,
         ctx: &crate::context::Context<D>,
         resource: &'static ResourceDef,
+        action: &ActionDef,
         id: Value,
+        scope: Option<&Filter>,
+        stale_if_missing: bool,
     ) -> Error {
-        let Ok(pk) = pk_name(resource) else {
-            return Error::NotFound;
+        let missing = || {
+            if stale_if_missing {
+                Error::StaleRecord {
+                    resource: resource.name,
+                    id: id.clone(),
+                }
+            } else {
+                Error::NotFound
+            }
         };
-        let Ok((filter, tenant)) = crate::pipeline::apply_tenant_scope(
-            resource,
-            Some(Filter::eq(pk, id.clone())),
-            ctx.tenant().map(str::to_owned),
-        ) else {
-            return Error::NotFound;
+        if self.policy.is_none() && (stale_if_missing || self.versions.is_empty()) {
+            return missing();
+        }
+        let Ok(mut query) = atomic_query(ctx, resource, action, id.clone(), scope) else {
+            return missing();
         };
-        let query = crate::data_layer::CompiledQuery {
-            filter,
-            tenant,
-            limit: Some(1),
-            ..Default::default()
+        query.filter = match query
+            .filter
+            .map(|filter| {
+                crate::plan_filter(
+                    resource,
+                    ctx.authorization_actor(),
+                    query.tenant.as_deref(),
+                    crate::TrustedExpr::Filter(filter),
+                )
+            })
+            .transpose()
+        {
+            Ok(filter) => filter,
+            Err(err) => return err,
         };
         let stored = match ctx
             .raw_data()
@@ -91,7 +110,7 @@ impl Guards {
             Err(err) => return err,
         };
         match stored {
-            None => Error::NotFound,
+            None => missing(),
             Some(row)
                 if self.versions.iter().any(|(field, expected)| {
                     row.get(*field).and_then(Value::as_int) != *expected
@@ -103,7 +122,7 @@ impl Guards {
                 }
             }
             Some(_) if self.policy.is_some() => Error::Forbidden,
-            Some(_) => Error::NotFound,
+            Some(_) => missing(),
         }
     }
 }
@@ -246,7 +265,24 @@ pub(crate) enum AtomicScope {
         /// Whether an optimistic lock will be read from the record before writing
         /// (by-id writes and soft bulk destroys).
         defer_optimistic_lock: bool,
+        has_before_actions: bool,
+        has_managed_relationships: bool,
+        /// Action-level bulk preflight before per-row inputs are known: built-in
+        /// validations on accepted fields not overwritten by changes may be satisfied
+        /// by caller input.
+        assume_accepted_known: bool,
     },
+}
+
+impl AtomicScope {
+    pub(crate) const fn preflight(defer_optimistic_lock: bool) -> Self {
+        Self::Preflight {
+            defer_optimistic_lock,
+            has_before_actions: false,
+            has_managed_relationships: false,
+            assume_accepted_known: false,
+        }
+    }
 }
 
 /// A record's primary key and the optimistic lock versions it must still hold.
@@ -279,11 +315,13 @@ pub(crate) fn expected_versions_of(
 /// Single decision point for whether a write must run atomically, whether it can, and
 /// what happens if not.
 ///
-/// - For updates and soft destroys with `require_atomic == true`: if the data layer
-///   cannot update atomically, or any change, validation, hook, managed relationship,
-///   or condition (on a backend without `can_raise_atomically`) cannot run atomically,
-///   returns `Err(Error::MustBeAtomic { resource, action, reason })` before any side
-///   effect.
+/// - When the data layer does not support atomic updates (`can_update_atomically() == false`),
+///   returns `Ok(AtomicDecision::Fallback)`, matching Elixir Ash (`Ash.Actions.Update`
+///   raises `MustBeAtomic` only on atomic-capable data layers).
+/// - On an atomic-capable data layer, for updates and soft destroys with
+///   `require_atomic == true`: if any change, validation, hook, managed relationship, or
+///   condition (on a backend without `can_raise_atomically`) cannot run atomically, returns
+///   `Err(Error::MustBeAtomic { resource, action, reason })` before any side effect.
 /// - With `require_atomic == false`: returns `Ok(AtomicDecision::Fallback)` when not
 ///   atomic, keeping the read-then-write fallback.
 /// - For hard destroys: `require_atomic` does not apply (matching Ash). By-id hard
@@ -326,28 +364,35 @@ pub(crate) fn decide_atomic<D: crate::data_layer::DataLayer>(
         if action.has_optimistic_lock() || !ctx.raw_data().can_destroy_atomically(resource) {
             return Ok(AtomicDecision::Fallback);
         }
-        return match plan_update(resource, action, input, false, true)? {
+        return match plan_update(resource, action, input, true, false)? {
             Ok(plan) => Ok(AtomicDecision::RunAtomic(Box::new(plan))),
             Err(_) => Ok(AtomicDecision::Fallback),
         };
     }
 
-    // Update or soft destroy.
+    // Update or soft destroy: data layers without atomic update support keep the
+    // read-then-write fallback, matching Elixir Ash (`Ash.Actions.Update`).
     if !ctx.raw_data().can_update_atomically(resource) {
-        return on_not_atomic("the data layer does not support atomic updates".into());
+        return Ok(AtomicDecision::Fallback);
     }
 
-    if let AtomicScope::ByRecord {
-        has_before_actions,
-        has_managed_relationships,
-    } = scope
-    {
-        if has_before_actions {
-            return on_not_atomic("it has a before_action hook".into());
+    let (has_before_actions, has_managed_relationships) = match scope {
+        AtomicScope::ByRecord {
+            has_before_actions,
+            has_managed_relationships,
         }
-        if has_managed_relationships {
-            return on_not_atomic("it manages relationships".into());
-        }
+        | AtomicScope::Preflight {
+            has_before_actions,
+            has_managed_relationships,
+            ..
+        } => (has_before_actions, has_managed_relationships),
+        AtomicScope::ById => (false, false),
+    };
+    if has_before_actions {
+        return on_not_atomic("it has a before_action hook".into());
+    }
+    if has_managed_relationships {
+        return on_not_atomic("it manages relationships".into());
     }
 
     // A by-id or bulk soft destroy with an optimistic lock needs the version as read,
@@ -359,12 +404,20 @@ pub(crate) fn decide_atomic<D: crate::data_layer::DataLayer>(
             scope,
             AtomicScope::ById
                 | AtomicScope::Preflight {
-                    defer_optimistic_lock: true
+                    defer_optimistic_lock: true,
+                    ..
                 }
         );
     let authorize = !matches!(scope, AtomicScope::Preflight { .. });
+    let assume_accepted_known = matches!(
+        scope,
+        AtomicScope::Preflight {
+            assume_accepted_known: true,
+            ..
+        }
+    );
 
-    match plan_update(resource, action, input, defer_lock, authorize)? {
+    match plan_update(resource, action, input, authorize, assume_accepted_known)? {
         Ok(_) if defer_lock => Ok(AtomicDecision::Fallback),
         Ok(plan) => Ok(AtomicDecision::RunAtomic(Box::new(plan))),
         Err(reason) => on_not_atomic(reason),
@@ -378,6 +431,10 @@ pub(crate) struct PlanInput<'a> {
     pub tenant: Option<&'a str>,
     /// Values set outright: the accepted input, or what a changeset already changes.
     pub sets: FieldMap,
+    /// Accepted/forced inputs stripped from `sets` because they equal the existing
+    /// record: still known for upfront built-in validations without writing stale
+    /// unchanged values back over concurrent updates.
+    pub unchanged: Option<&'a FieldMap>,
     pub arguments: &'a FieldMap,
     /// The record's id, for the error, and each lock version it must still have, as read.
     pub expected_versions: Option<ExpectedVersions>,
@@ -387,6 +444,55 @@ pub(crate) struct PlanInput<'a> {
     /// Whether the data layer raises a condition's error within its statement, as Ash's
     /// data layers that can `expr_error`. One that can't runs no plan with conditions.
     pub can_raise: bool,
+    /// Enforce optimistic locks via `Guards::versions` (`WHERE` filter) instead of
+    /// statement-level `ash_raise_error`, so stale rows in transactional bulk updates
+    /// match 0 rows without aborting an open Postgres transaction.
+    pub filter_optimistic_locks: bool,
+}
+
+impl<'a> PlanInput<'a> {
+    pub(crate) fn for_ctx<D: crate::data_layer::DataLayer>(
+        ctx: &'a crate::context::Context<D>,
+        resource: &'static ResourceDef,
+        sets: FieldMap,
+        arguments: &'a FieldMap,
+    ) -> Self {
+        Self {
+            actor: ctx.actor(),
+            authorization_actor: ctx.authorization_actor(),
+            tenant: ctx.tenant(),
+            sets,
+            unchanged: None,
+            arguments,
+            expected_versions: None,
+            collect_hooks: false,
+            can_raise: ctx.raw_data().can_raise_atomically(resource),
+            filter_optimistic_locks: false,
+        }
+    }
+
+    pub(crate) fn with_unchanged(mut self, unchanged: &'a FieldMap) -> Self {
+        self.unchanged = Some(unchanged);
+        self
+    }
+
+    pub(crate) fn with_expected_versions(
+        mut self,
+        expected_versions: Option<ExpectedVersions>,
+    ) -> Self {
+        self.expected_versions = expected_versions;
+        self
+    }
+
+    pub(crate) fn collect_hooks(mut self) -> Self {
+        self.collect_hooks = true;
+        self
+    }
+
+    pub(crate) fn filter_optimistic_locks(mut self) -> Self {
+        self.filter_optimistic_locks = true;
+        self
+    }
 }
 
 /// Plans `action` on `resource` as one statement: an update, or a soft destroy, which
@@ -398,8 +504,8 @@ fn plan_update(
     resource: &'static ResourceDef,
     action: &'static ActionDef,
     input: PlanInput<'_>,
-    defer_lock: bool,
     authorize: bool,
+    assume_accepted_known: bool,
 ) -> Result<std::result::Result<AtomicPlan, String>> {
     if action.persist != PersistKind::DataLayer {
         return Ok(Err("the action is manual".into()));
@@ -425,20 +531,37 @@ fn plan_update(
         authorization_actor,
         tenant,
         mut sets,
+        unchanged,
         arguments,
         expected_versions,
         collect_hooks,
         can_raise,
+        filter_optimistic_locks,
     } = input;
+
+    // Fast structural pass before invoking any `SetAttributeFn` or `Custom::atomic`
+    // callback so statically non-atomic actions fail with zero callback side effects.
+    for change in action.changes {
+        match change {
+            Change::BeforeAction(_) => return Ok(Err("it has a before_action hook".into())),
+            Change::ManageRelationship { .. } => return Ok(Err("it manages relationships".into())),
+            Change::Func(_) => return Ok(Err("it has a change function".into())),
+            Change::AtomicUpdate { field, expr } if atomic_from_expr(expr, arguments).is_none() => {
+                return Ok(Err(format!(
+                    "its update of `{field}` can't run in the data layer"
+                )));
+            }
+            _ => {}
+        }
+    }
+    for validation in action.validations {
+        if matches!(validation, Validation::Func(_)) {
+            return Ok(Err("it has a validation function".into()));
+        }
+    }
+
     let mut guards = Guards::default();
     let locks: Vec<&'static str> = action.optimistic_locks().collect();
-    // The lock checks the version the record had when it was read: an update by id
-    // hasn't read it, so reads it first, as Ash's optimistic lock can't run over a query.
-    if !locks.is_empty() && expected_versions.is_none() && !defer_lock {
-        return Ok(Err(
-            "its optimistic lock checks the version the record was read at".into(),
-        ));
-    }
     let is_lock = |name: &str| locks.contains(&name);
     let updated_at = resource.timestamps.map(|(_, updated_at)| updated_at);
     // The lock versions and `updated_at` are the plan's to set, from the stored record.
@@ -599,7 +722,14 @@ fn plan_update(
             update: &update,
         };
         let value = context.value_of(field);
-        match value.known() {
+        let known = match value.known() {
+            Some(value) => Some(value),
+            None if matches!(&value, AtomicExpr::Field(name) if name == field) => {
+                unchanged.and_then(|given| given.get(field))
+            }
+            None => None,
+        };
+        match known {
             // The value it'll hold is known: check it now, every one, as Ash reports
             // every validation a changeset fails.
             Some(value) => {
@@ -607,6 +737,9 @@ fn plan_update(
                     failed.push(error);
                 }
             }
+            None if assume_accepted_known
+                && matches!(&value, AtomicExpr::Field(name) if name == field)
+                && action.accept.contains(&field) => {}
             None => update
                 .conditions
                 .extend(builtin_conditions(resource, validation, value)),
@@ -620,7 +753,7 @@ fn plan_update(
 
     if let Some((id, expected)) = expected_versions {
         for (version, expected) in expected {
-            if can_raise {
+            if can_raise && !filter_optimistic_locks {
                 let (resource_name, id) = (resource.name, id.clone());
                 let expected_expr = match expected {
                     Some(n) => AtomicExpr::value(n),
@@ -645,7 +778,7 @@ fn plan_update(
     // A data layer that can't raise in its statement can't check what fails there, as
     // Ash's validations aren't atomic on a data layer without `expr_error`.
     if !can_raise && !update.conditions.is_empty() {
-        return Ok(Err("its validations or policies check the stored record, which the data layer can't raise errors from in its statement".into()));
+        return Ok(Err("its validations check the stored record, which the data layer can't raise errors from in its statement".into()));
     }
 
     if hard_destroy {

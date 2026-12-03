@@ -173,11 +173,13 @@ WHERE t."id" = s."id" AND s.check IS NULL
 RETURNING t.*
 ```
 
-The memory data layer runs it under its lock. SQLite runs atomic updates when nothing in
-the statement must raise an error against the stored record (write policies and optimistic
-lock versions are checked as filters, as AshSqlite does); an update with a stored-record
-validation condition cannot run atomically on SQLite and fails with `Error::MustBeAtomic`
-unless `require_atomic false` is set.
+The memory data layer runs it under its lock. SQLite counts as atomic-capable
+(`can_update_atomically() == true`) and runs atomic updates by emulating write policies and
+optimistic lock versions as `WHERE` filters (as AshSqlite does); an update whose validations
+must check the stored record cannot raise from SQLite's statement (`can_raise_atomically() ==
+false`) and fails with `Error::MustBeAtomic` unless `require_atomic false` is set. (In Elixir
+Ash, `Ash.Actions.Update` requires both `:update_query` and `:expr_error` before raising
+`MustBeAtomic`, so AshSqlite falls back silently.)
 
 An update by id (`update_dynamic`, and a GraphQL update mutation) needs no read at all,
 unless its action has an optimistic lock, which needs the version the record was read at.
@@ -185,14 +187,15 @@ One of a record in hand (`update_existing`, or an instance action such as
 `cab.recall_on(&ctx)`) with an optimistic lock checks the record hasn't changed since,
 failing with `StaleRecord` if it has.
 
-An update that cannot run as one statement—whether because the action needs the record in
-memory (a `before_action` hook, a change or validation function, a custom change or
-validation without an `atomic` implementation, managed relationships, or a stored-record
-condition on a backend that cannot raise in its statement) or because the data layer does
-not support atomic updates (`can_update_atomically() == false`)—never falls back silently.
-As Ash's `require_atomic?`, `require_atomic` is on by default across by-id, by-record, and
-bulk updates, so such an update fails with `Error::MustBeAtomic` before any write, change
-callback, validation callback, hook, or notification runs, unless its action opts out:
+Following Elixir Ash (`Ash.Actions.Update`), `require_atomic` is on by default for updates
+and soft destroys, and is a no-op on data layers that do not support atomic updates
+(`can_update_atomically() == false`), which keep the read-then-write fallback. On an
+atomic-capable data layer (Postgres, Memory, SQLite), an update or soft destroy that cannot
+run as one statement—because the action needs the record in memory (manual persistence, a
+`before_action` hook, a change or validation function, a custom change or validation without
+an `atomic` implementation, managed relationships, or a stored-record validation on SQLite)—never
+falls back silently: it fails with `Error::MustBeAtomic` before any read, write, change
+callback, validation callback, hook, or notification runs, unless the action opts out:
 
 ```rust
 update rename {
@@ -202,15 +205,24 @@ update rename {
 }
 ```
 
+Compared with Elixir Ash, `ash-rust` is intentionally stricter in three places on
+atomic-capable data layers: SQLite counts as atomic-capable (raising `MustBeAtomic` on
+stored-record validations while emulating write policies and optimistic locks via guards),
+`bulk_update` and soft `bulk_destroy` enforce `require_atomic` (where Ash defaults to
+`strategy: [:atomic, :stream]`), and `DynamicChangeset::for_update` / `for_destroy_with`
+pre-check action-level atomicity before running changes or validations so rejected actions
+produce zero callback side effects.
+
 > **Upgrade note (breaking behavior change):** Previously, updates and soft destroys with
-> `require_atomic` (the default) silently fell back to read-then-write on data layers with
-> `can_update_atomically() == false`, during `bulk_update`, and for nullable optimistic lock
-> versions; by-record changesets also ran `Change::Func` / `Validation::Func` before
-> rejecting with `MustBeAtomic`. Every update and soft destroy path (by-id, by-record, bulk,
-> and archival) now enforces `require_atomic` strictly before any side effect. Add
-> `require_atomic false;` to any update or soft destroy action that intentionally runs on a
-> non-atomic data layer or uses non-atomic changes, validations, hooks, or managed
-> relationships.
+> `require_atomic` (the default) on atomic-capable data layers silently fell back to
+> read-then-write during `bulk_update` and for nullable optimistic lock versions, and
+> by-record changesets ran `Change::Func` / `Validation::Func` before rejecting with
+> `MustBeAtomic`. Every update and soft destroy path (by-id, by-record, bulk, and archival)
+> now enforces `require_atomic` strictly on atomic-capable data layers before any side
+> effect. Data layers with `can_update_atomically() == false` keep the read-then-write
+> fallback, matching Ash. Add `require_atomic false;` to any update or soft destroy action
+> on an atomic-capable data layer that intentionally uses non-atomic changes, validations,
+> hooks, or managed relationships.
 
 ## 3c. Atomic Destroys
 

@@ -40,6 +40,9 @@ pub struct DynamicChangeset {
     resource: &'static ResourceDef,
     action: &'static ActionDef,
     fields: FieldMap,
+    /// Caller-supplied accepted/forced attributes, kept so `atomic_plan` can validate
+    /// unchanged accepted fields upfront without writing them back over newer stored rows.
+    accepted: FieldMap,
     arguments: FieldMap,
     scope: Arc<Scope>,
     pub metadata: FieldMap,
@@ -64,6 +67,7 @@ impl DynamicChangeset {
             resource,
             action,
             fields,
+            accepted: FieldMap::new(),
             arguments,
             scope,
             metadata: FieldMap::new(),
@@ -283,32 +287,21 @@ impl DynamicChangeset {
     ) -> Result<Self> {
         expect_kind(action, ActionKind::Update)?;
         let (accepted, arguments) = split_input(resource, action, input)?;
+        let mut given = accepted.clone();
+        given.extend(forced);
         if requires_atomic(action) {
-            let mut sets = accepted.clone();
-            sets.extend(forced.clone());
             let expected_versions = expected_versions_of(resource, action, &existing)?;
             decide_atomic(
                 ctx,
                 resource,
                 action,
-                AtomicScope::Preflight {
-                    defer_optimistic_lock: false,
-                },
-                PlanInput {
-                    actor: ctx.actor(),
-                    authorization_actor: ctx.authorization_actor(),
-                    tenant: ctx.tenant(),
-                    sets,
-                    arguments: &arguments,
-                    expected_versions,
-                    collect_hooks: false,
-                    can_raise: ctx.raw_data().can_raise_atomically(resource),
-                },
+                AtomicScope::preflight(false),
+                PlanInput::for_ctx(ctx, resource, given.clone(), &arguments)
+                    .with_expected_versions(expected_versions),
             )?;
         }
         let mut fields = existing.clone();
-        fields.extend(accepted.clone());
-        fields.extend(forced);
+        fields.extend(given.clone());
         prepare_update_fields(resource, action, &existing, &mut fields);
         let mut changeset = Self::new(
             Arc::clone(&ctx.scope),
@@ -318,6 +311,7 @@ impl DynamicChangeset {
             arguments,
             Some(existing),
         );
+        changeset.accepted = given;
         changeset.apply_changes(ctx)?;
         apply_tenant_to_fields(resource, &mut changeset.fields, ctx.tenant(), false)?;
         changeset.run_validations(ctx)?;
@@ -371,23 +365,13 @@ impl DynamicChangeset {
                 ctx,
                 resource,
                 action,
-                AtomicScope::Preflight {
-                    defer_optimistic_lock: false,
-                },
-                PlanInput {
-                    actor: ctx.actor(),
-                    authorization_actor: ctx.authorization_actor(),
-                    tenant: ctx.tenant(),
-                    sets: accepted.clone(),
-                    arguments: &arguments,
-                    expected_versions,
-                    collect_hooks: false,
-                    can_raise: ctx.raw_data().can_raise_atomically(resource),
-                },
+                AtomicScope::preflight(false),
+                PlanInput::for_ctx(ctx, resource, accepted.clone(), &arguments)
+                    .with_expected_versions(expected_versions),
             )?;
         }
         let mut fields = existing.clone();
-        fields.extend(accepted);
+        fields.extend(accepted.clone());
         let mut changeset = Self::new(
             Arc::clone(&ctx.scope),
             resource,
@@ -396,6 +380,7 @@ impl DynamicChangeset {
             arguments,
             Some(existing),
         );
+        changeset.accepted = accepted;
         changeset.apply_changes(ctx)?;
         changeset.run_validations(ctx)?;
         Ok(changeset.with_context(ctx))
@@ -586,16 +571,22 @@ impl DynamicChangeset {
         Box::pin(async move {
             self.require_scope(ctx)?;
             // Decide atomicity before taking or running any hooks or opening a
-            // transaction: a MustBeAtomic failure must have zero side effects.
+            // transaction: a MustBeAtomic failure must have zero side effects, and other
+            // planning errors (validation/authorization) avoid opening an empty transaction.
             let plan = match self.atomic_plan(ctx) {
-                Ok(plan) => Ok(plan),
+                Ok(plan) => plan,
                 Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
-                Err(err) => Err(err),
+                Err(err) => {
+                    for hook in std::mem::take(&mut self.after_transactions) {
+                        hook(Err(&err));
+                    }
+                    return Err(err);
+                }
             };
             let after_transactions = std::mem::take(&mut self.after_transactions);
             let beyond = self.writes_beyond_record();
             let work = move |ctx: Context<D>| async move {
-                if let Some(plan) = plan? {
+                if let Some(plan) = plan {
                     return self.persist_atomically(&ctx, plan, cascade).await;
                 }
                 let id = self.prepare(&ctx).await?;
@@ -630,13 +621,42 @@ impl DynamicChangeset {
     /// expressions and its validations, policies and lock version as conditions. A soft
     /// destroy is an update here, as in Ash; a hard destroy of a record in hand isn't
     /// upgraded, as in Ash. `None` when it runs record by record (`require_atomic false`,
-    /// create, or hard destroy); `Err(Error::MustBeAtomic)` when it requires atomic
-    /// execution and cannot run atomically.
+    /// non-atomic data layer, create, or hard destroy); `Err(Error::MustBeAtomic)` when
+    /// it requires atomic execution on an atomic-capable data layer and cannot run
+    /// atomically.
     pub(crate) fn atomic_plan<D: DataLayer>(&self, ctx: &Context<D>) -> Result<Option<AtomicPlan>> {
+        self.atomic_plan_with(ctx, false)
+    }
+
+    /// [`atomic_plan`](Self::atomic_plan) for `bulk_update`, enforcing optimistic locks
+    /// via `WHERE` guards so stale rows do not raise and abort a Postgres batch transaction.
+    pub(crate) fn atomic_plan_for_bulk<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+    ) -> Result<Option<AtomicPlan>> {
+        self.atomic_plan_with(ctx, true)
+    }
+
+    fn atomic_plan_with<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+        filter_optimistic_locks: bool,
+    ) -> Result<Option<AtomicPlan>> {
         let Some(existing) = self.existing.as_ref() else {
             return Ok(None);
         };
         let expected_versions = expected_versions_of(self.resource, self.action, existing)?;
+        let mut input = PlanInput::for_ctx(
+            ctx,
+            self.resource,
+            self.changes(self.fields.clone()),
+            &self.arguments,
+        )
+        .with_unchanged(&self.accepted)
+        .with_expected_versions(expected_versions);
+        if filter_optimistic_locks {
+            input = input.filter_optimistic_locks();
+        }
         match decide_atomic(
             ctx,
             self.resource,
@@ -645,16 +665,7 @@ impl DynamicChangeset {
                 has_before_actions: !self.before_actions.is_empty(),
                 has_managed_relationships: !self.managed_relationships.is_empty(),
             },
-            PlanInput {
-                actor: ctx.actor(),
-                authorization_actor: ctx.authorization_actor(),
-                tenant: ctx.tenant(),
-                sets: self.changes(self.fields.clone()),
-                arguments: &self.arguments,
-                expected_versions,
-                collect_hooks: false,
-                can_raise: ctx.raw_data().can_raise_atomically(self.resource),
-            },
+            input,
         )? {
             AtomicDecision::RunAtomic(plan) => Ok(Some(*plan)),
             AtomicDecision::Fallback => Ok(None),
@@ -690,14 +701,11 @@ impl DynamicChangeset {
             .await?
             {
                 Some(stored) => stored,
-                None if guards.is_some() => {
-                    return Err(plan.guards.unchanged(ctx, self.resource, id).await);
-                }
                 None => {
-                    return Err(Error::StaleRecord {
-                        resource: self.resource.name,
-                        id,
-                    });
+                    return Err(plan
+                        .guards
+                        .unchanged(ctx, self.resource, self.action, id, None, true)
+                        .await);
                 }
             };
             if destroy {
@@ -773,7 +781,11 @@ impl DynamicChangeset {
                     .await?
                     {
                         Some(stored) => stored,
-                        None => return Err(guarding.unchanged(ctx, resource, id).await),
+                        None => {
+                            return Err(guarding
+                                .unchanged(ctx, resource, action, id, scope.as_ref(), false)
+                                .await);
+                        }
                     };
                     crate::engine::cascade_destroy_related(
                         ctx,
@@ -798,7 +810,11 @@ impl DynamicChangeset {
                 .await?
                 {
                     Some(stored) => stored,
-                    None => return Err(guarding.unchanged(ctx, resource, id).await),
+                    None => {
+                        return Err(guarding
+                            .unchanged(ctx, resource, action, id, scope.as_ref(), false)
+                            .await);
+                    }
                 },
             };
             changeset.finish(ctx, id, stored, true).await
