@@ -1,5 +1,8 @@
 //! Expression provenance and resolved relationship reads shared by all data layers.
 
+use crate::expr::{
+    Expr, PlanNode, TemplateEnv, Traversal, UnaryOp, check_literal_null_eq, fill_template,
+};
 use crate::{Actor, Error, FieldMap, Filter, ResourceDef, Result, Sort};
 
 /// An expression supplied by a client. Hidden fields read as null.
@@ -15,7 +18,13 @@ impl<T> ClientExpr<T> {
 impl ClientExpr<Filter> {
     /// Retain provenance until the scope-bound read planner resolves the expression.
     pub fn into_filter(self) -> Filter {
-        Filter::Client(Box::new(self))
+        Filter::client(self)
+    }
+}
+
+impl ClientExpr<Expr> {
+    pub fn into_expr(self) -> Expr {
+        Expr::Plan(Box::new(PlanNode::Client(self)))
     }
 }
 
@@ -24,35 +33,9 @@ impl ClientExpr<Filter> {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum TrustedExpr {
+    Expr(Expr),
     Filter(Filter),
     DataLayer(crate::BoundFragment),
-}
-
-/// A resolved relationship hop. Its destination and optional join conditions already
-/// include read preparations and attribute tenancy. Client hops also carry destination
-/// and join row authorization; trusted preparation hops retain their server semantics.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Traversal {
-    pub(crate) relationship: String,
-    pub(crate) filter: Box<Filter>,
-    pub(crate) join: Option<Box<Filter>>,
-    pub(crate) actor: Option<Actor>,
-}
-
-impl Traversal {
-    pub fn actor(&self) -> Option<&Actor> {
-        self.actor.as_ref()
-    }
-
-    pub fn relationship(&self) -> &str {
-        &self.relationship
-    }
-    pub fn filter(&self) -> &Filter {
-        &self.filter
-    }
-    pub fn join_filter(&self) -> Option<&Filter> {
-        self.join.as_deref()
-    }
 }
 
 /// Normalize trusted and client expressions through one planner. Backend compilers
@@ -63,15 +46,23 @@ pub fn plan_filter(
     tenant: Option<&str>,
     expression: TrustedExpr,
 ) -> Result<Filter> {
-    let filter = expression.into_filter();
-    Planner {
+    let raw = expression.into_filter().into_expr();
+    check_literal_null_eq(&raw)?;
+    let expr = if raw.has_templates() {
+        let env = TemplateEnv::empty().with_actor(actor).with_tenant(tenant);
+        fill_template(&raw, &env)?.0
+    } else {
+        raw
+    };
+    let planned = Planner {
         actor,
         tenant,
         applying: Vec::new(),
         reads: std::collections::HashMap::new(),
         depth: 0,
     }
-    .filter(resource, filter)
+    .expr(resource, expr)?;
+    Ok(Filter::from_expr(planned))
 }
 
 /// The condition for a destination or join's default read, also used by aggregates.
@@ -80,14 +71,15 @@ pub fn related_read_filter(
     actor: Option<&Actor>,
     tenant: Option<&str>,
 ) -> Result<Filter> {
-    Planner {
+    let expr = Planner {
         actor,
         tenant,
         applying: Vec::new(),
         reads: std::collections::HashMap::new(),
         depth: 0,
     }
-    .read(resource, Origin::Client)
+    .read(resource, Origin::Client)?;
+    Ok(Filter::from_expr(expr))
 }
 
 pub fn plan_client_sort(
@@ -108,12 +100,12 @@ struct Planner<'a> {
     actor: Option<&'a Actor>,
     tenant: Option<&'a str>,
     applying: Vec<&'static str>,
-    reads: std::collections::HashMap<(usize, usize, Origin), Filter>,
+    reads: std::collections::HashMap<(usize, usize, Origin), Expr>,
     depth: usize,
 }
 
 impl Planner<'_> {
-    fn read(&mut self, resource: &ResourceDef, origin: Origin) -> Result<Filter> {
+    fn read(&mut self, resource: &ResourceDef, origin: Origin) -> Result<Expr> {
         // Actor and tenant are fixed for this planner. Cache complete default reads,
         // but never a preparation whose recursion guard depends on an outer read.
         let key = (
@@ -122,25 +114,25 @@ impl Planner<'_> {
             origin,
         );
         let cacheable = self.applying.is_empty();
-        if cacheable && let Some(filter) = self.reads.get(&key) {
-            return Ok(filter.clone());
+        if cacheable && let Some(expr) = self.reads.get(&key) {
+            return Ok(expr.clone());
         }
-        let filter = self.read_scope(resource, origin)?;
+        let expr = self.read_scope(resource, origin)?;
         if cacheable {
-            self.reads.insert(key, filter.clone());
+            self.reads.insert(key, expr.clone());
         }
-        Ok(filter)
+        Ok(expr)
     }
 
-    fn read_scope(&mut self, resource: &ResourceDef, origin: Origin) -> Result<Filter> {
+    fn read_scope(&mut self, resource: &ResourceDef, origin: Origin) -> Result<Expr> {
         let mut parts = Vec::new();
         let (tenant, _) =
             crate::pipeline::apply_tenant_scope(resource, None, self.tenant.map(str::to_owned))?;
-        parts.extend(tenant);
+        parts.extend(tenant.map(Filter::into_expr));
         if origin == Origin::Client {
             match crate::compile_read_filter(resource, resource.default_read(), self.actor) {
-                Ok(policy) => parts.extend(policy),
-                Err(Error::Forbidden) => return Ok(Filter::False),
+                Ok(policy) => parts.extend(policy.map(Filter::into_expr)),
+                Err(Error::Forbidden) => return Ok(Expr::false_()),
                 Err(error) => return Err(error),
             }
         }
@@ -149,66 +141,93 @@ impl Planner<'_> {
             self.applying.push(resource.name);
             let prepared = resource
                 .primary_read_filter()
-                .map(|filter| self.filter(resource, filter))
+                .map(|filter| {
+                    let raw = filter.into_expr();
+                    check_literal_null_eq(&raw)?;
+                    let filled = if raw.has_templates() {
+                        let env = TemplateEnv::empty()
+                            .with_actor(self.actor)
+                            .with_tenant(self.tenant);
+                        fill_template(&raw, &env)?.0
+                    } else {
+                        raw
+                    };
+                    self.expr(resource, filled)
+                })
                 .transpose();
             self.applying.pop();
             parts.extend(prepared?);
         }
-        Ok(Filter::and(parts))
+        Ok(Expr::and(parts))
     }
 
-    fn filter(&mut self, resource: &ResourceDef, filter: Filter) -> Result<Filter> {
-        self.filter_at(resource, filter, true, Origin::Trusted)
+    fn expr(&mut self, resource: &ResourceDef, expr: Expr) -> Result<Expr> {
+        self.expr_at(resource, expr, true, Origin::Trusted)
     }
 
-    fn filter_at(
+    fn expr_at(
         &mut self,
         resource: &ResourceDef,
-        filter: Filter,
+        expr: Expr,
         positive: bool,
         origin: Origin,
-    ) -> Result<Filter> {
+    ) -> Result<Expr> {
         if self.depth >= 64 {
             return Err(Error::Invalid(
                 "recursive read plan exceeds 64 expression levels".into(),
             ));
         }
         self.depth += 1;
-        let result = self.filter_inner(resource, filter, positive, origin);
+        let result = self.expr_inner(resource, expr, positive, origin);
         self.depth -= 1;
         result
     }
 
-    fn filter_inner(
+    fn expr_inner(
         &mut self,
         resource: &ResourceDef,
-        filter: Filter,
+        expr: Expr,
         positive: bool,
         origin: Origin,
-    ) -> Result<Filter> {
-        Ok(match filter {
-            Filter::Client(input) => {
-                let guarded =
-                    crate::policy::guard_client_fields(resource, self.actor, input.0, positive)?;
-                self.filter_at(resource, guarded, positive, Origin::Client)?
-            }
-            Filter::And(parts) => Filter::and(
+    ) -> Result<Expr> {
+        Ok(match expr {
+            Expr::Plan(node) => match *node {
+                PlanNode::Client(input) => {
+                    let guarded =
+                        crate::policy::guard_client_expr(resource, self.actor, input.0, positive)?;
+                    self.expr_at(resource, guarded, positive, Origin::Client)?
+                }
+                other => Expr::Plan(Box::new(other)),
+            },
+            Expr::And(parts) => Expr::and(
                 parts
                     .into_iter()
-                    .map(|part| self.filter_at(resource, part, positive, origin))
+                    .map(|part| self.expr_at(resource, part, positive, origin))
                     .collect::<Result<Vec<_>>>()?,
             ),
-            Filter::Or(parts) => Filter::or(
+            Expr::Or(parts) => Expr::or(
                 parts
                     .into_iter()
-                    .map(|part| self.filter_at(resource, part, positive, origin))
+                    .map(|part| self.expr_at(resource, part, positive, origin))
                     .collect::<Result<Vec<_>>>()?,
             ),
-            Filter::Not(inner) => !self.filter_at(resource, *inner, !positive, origin)?,
-            Filter::Related {
-                relationship,
-                filter,
-            } => {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => !self.expr_at(resource, *expr, !positive, origin)?,
+            Expr::Exists { path, predicate } => {
+                if path.is_empty() {
+                    return Err(Error::Invalid(
+                        "exists requires a non-empty relationship path".into(),
+                    ));
+                }
+                if path.len() > 1 {
+                    return Err(Error::UnsupportedPlanNode {
+                        node: "multi_hop_exists",
+                        data_layer: resource.data_layer,
+                    });
+                }
+                let relationship = path.into_iter().next().unwrap();
                 let rel = resource.relationship(&relationship).ok_or_else(|| {
                     Error::Invalid(format!(
                         "unknown relationship `{relationship}` on {}",
@@ -216,20 +235,20 @@ impl Planner<'_> {
                     ))
                 })?;
                 let dest = (rel.destination)();
-                let inner = self.filter_at(dest, *filter, true, origin)?;
+                let inner = self.expr_at(dest, *predicate, true, origin)?;
                 let scoped = self.read(dest, origin)?;
                 let join = rel
                     .through
-                    .map(|through| self.read(through(), origin).map(Box::new))
+                    .map(|through| self.read(through(), origin))
                     .transpose()?;
-                Filter::Traversal(Box::new(Traversal {
+                Expr::Plan(Box::new(PlanNode::Traversal(Traversal::new(
                     relationship,
-                    filter: Box::new(Filter::and([scoped, inner])),
+                    Expr::and([scoped, inner]),
                     join,
-                    actor: self.actor.cloned(),
-                }))
+                    self.actor.cloned(),
+                ))))
             }
-            // Resolved nodes are opaque and can be carried through composed reads.
+            // Resolved or leaf nodes pass through intact.
             other => other,
         })
     }
@@ -242,7 +261,13 @@ pub(crate) fn argument_filter(resource: &ResourceDef, arguments: &FieldMap) -> F
         arguments
             .iter()
             .filter(|(name, _)| resource.attribute(name).is_some())
-            .map(|(name, value)| Filter::eq(name, value.clone())),
+            .map(|(name, value)| {
+                if value.is_null() {
+                    Filter::is_nil(name)
+                } else {
+                    Filter::eq(name, value.clone())
+                }
+            }),
     ))
     .into_filter()
 }

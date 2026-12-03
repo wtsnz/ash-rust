@@ -246,7 +246,18 @@ pub fn apply_changes_with_context(
             // The lock version moves as the update is prepared; it's checked as it's written.
             Change::ManageRelationship { .. } | Change::OptimisticLock { .. } => {}
             Change::AtomicUpdate { field, expr } => {
-                let value = crate::expr::eval_with_args(expr, fields, arguments)?;
+                let atomic_update = crate::atomic::AtomicUpdate::default();
+                let env = crate::expr::TemplateEnv::empty()
+                    .with_actor(actor)
+                    .with_tenant(tenant)
+                    .with_arguments(arguments)
+                    .with_argument_defs(action.arguments)
+                    .with_atomic_update(&atomic_update);
+                let resolved = expr.resolve(&env)?;
+                let value = crate::expr::eval_expr(
+                    &resolved,
+                    &crate::expr::EvalContext::record(resource, fields),
+                )?;
                 fields.insert((*field).to_string(), value);
             }
             Change::Func(f) => {

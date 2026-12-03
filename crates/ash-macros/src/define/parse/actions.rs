@@ -221,8 +221,7 @@ fn parse_one_action(input: ParseStream, errors: &mut Vec<Error>) -> Result<Actio
                     if change_kw.is_none() {
                         change_kw = Some(item_ident.clone());
                     }
-                    let expr: Expr = body.parse()?;
-                    changes.push(parse_change(&expr, errors)?);
+                    changes.push(parse_change_stream(&body, errors)?);
                     require_semi(&body, errors, "change");
                 }
                 "before_action" => {
@@ -560,6 +559,27 @@ fn arg_call_ident(expr: &Expr) -> Option<Ident> {
     expr_to_ident(call.args.first()?).ok()
 }
 
+pub fn parse_change_stream(input: ParseStream, errors: &mut Vec<Error>) -> Result<ChangeSpec> {
+    let fork = input.fork();
+    if let Ok(ident) = fork.parse::<Ident>()
+        && ident == "atomic_update"
+        && fork.peek(syn::token::Paren)
+    {
+        let _: Ident = input.parse()?;
+        let content;
+        syn::parenthesized!(content in input);
+        let field: Ident = content.parse()?;
+        let _: Token![,] = content.parse()?;
+        let expr = super::expr::parse_expr(&content)?;
+        if !content.is_empty() {
+            return Err(content.error("unexpected token in `atomic_update(field, expression)`"));
+        }
+        return Ok(ChangeSpec::AtomicUpdate { field, expr });
+    }
+    let expr: Expr = input.parse()?;
+    parse_change(&expr, errors)
+}
+
 pub fn parse_change(expr: &Expr, errors: &mut Vec<Error>) -> Result<ChangeSpec> {
     let Expr::Call(call) = expr else {
         return Err(Error::new_spanned(
@@ -647,7 +667,13 @@ pub fn parse_change(expr: &Expr, errors: &mut Vec<Error>) -> Result<ChangeSpec> 
         "atomic_update" => {
             if call.args.len() == 2 {
                 let field = expr_to_ident(&call.args[0])?;
-                let expr = super::calculations::parse_calc_expr(&call.args[1])?;
+                let tokens = quote::quote!(#call);
+                let arg_tokens = {
+                    let arg = &call.args[1];
+                    quote::quote!(#arg)
+                };
+                let expr = syn::parse::Parser::parse2(super::expr::parse_expr, arg_tokens)
+                    .map_err(|_| Error::new_spanned(tokens, "invalid atomic_update expression"))?;
                 return Ok(ChangeSpec::AtomicUpdate { field, expr });
             }
             Err(Error::new_spanned(
@@ -1005,7 +1031,10 @@ pub fn parse_preparation(input: ParseStream) -> Result<PreparationSpec> {
         match func_name.to_string().as_str() {
             "trusted_filter" => Ok(PreparationSpec::TrustedFilter(content.parse()?)),
             "filter" => {
-                let expr: Expr = content.parse()?;
+                let expr = super::expr::parse_expr(&content)?;
+                if !content.is_empty() {
+                    return Err(content.error("unexpected token in `filter(...)`"));
+                }
                 Ok(PreparationSpec::Filter { expr })
             }
             "sort" => {
@@ -1057,7 +1086,7 @@ pub fn parse_preparation(input: ParseStream) -> Result<PreparationSpec> {
         let _ = input.parse::<proc_macro2::TokenTree>()?;
         match func_name.to_string().as_str() {
             "filter" => {
-                let expr: Expr = input.parse()?;
+                let expr = super::expr::parse_expr(input)?;
                 Ok(PreparationSpec::Filter { expr })
             }
             "sort" => {

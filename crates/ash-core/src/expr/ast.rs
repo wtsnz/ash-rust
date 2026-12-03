@@ -563,6 +563,11 @@ impl Expr {
                         data_layer: layer,
                     });
                 }
+                if let Some(calc) = resource.calculation(&r.field)
+                    && let Some(src) = calc.expr_source()
+                {
+                    src.get().expr.validate_data_layer(resource, layer)?;
+                }
             }
             Self::Parent(_) => {
                 return Err(Error::UnsupportedPlanNode {

@@ -114,7 +114,7 @@ impl CompiledQuery {
                 .is_none_or(|select| select.iter().any(|name| name == attribute.name))
             || self.custom_calculations(resource).any(|calc| {
                 calc.dependency_fields()
-                    .is_ok_and(|fields| fields.contains(&attribute.name))
+                    .is_ok_and(|fields| fields.iter().any(|field| field == attribute.name))
                     || crate::field_policy_fields(resource).contains(&attribute.name)
             })
     }
@@ -128,7 +128,7 @@ impl CompiledQuery {
         self.calculations
             .iter()
             .filter_map(|name| resource.calculation(name))
-            .filter(|calc| calc.expr.is_custom())
+            .filter(|calc| calc.is_custom())
     }
 }
 

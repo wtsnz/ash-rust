@@ -147,7 +147,7 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
             read.resource,
             self.ctx.authorization_actor(),
             self.ctx.tenant(),
-            crate::TrustedExpr::Filter(request.filter.clone().unwrap_or(Filter::True)),
+            crate::TrustedExpr::Filter(request.filter.clone().unwrap_or_else(Filter::true_)),
         )?;
         Ok(CompiledQuery {
             filter: crate::pipeline::and_filters(read.query.filter.clone(), Some(filter)),

@@ -1,10 +1,9 @@
-use super::calculations::calc_expr_to_tokens;
-use super::policies::lit_to_const_value;
+use super::calculations::expr_source_tokens;
 use crate::ast_helpers::{
     argument_attr_type, is_bool, is_integer, is_string, is_uuid, option_inner, screaming_snake,
     snake_case,
 };
-use crate::define::ast::{AggregateFilterSpec, AggregateKindSpec, RelType, ResourceDefinition};
+use crate::define::ast::{AggregateKindSpec, CalculationBodySpec, RelType, ResourceDefinition};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Error, Result, Type};
@@ -396,47 +395,71 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
         } else {
             quote! { ::ash_core::AttrType::String }
         };
-        let expr_tokens = calc_expr_to_tokens(&c.expr);
         let dependencies = c.dependencies.as_ref().map(|fields| {
             let fields: Vec<_> = fields.iter().map(ToString::to_string).collect();
             quote! { .dependencies(&[#(#fields),*]) }
         });
         let declassify = c.declassify.then(|| quote! { .declassify() });
-        if c.arguments.is_empty() {
-            calc_defs.push(quote! {
-                ::ash_core::CalculationDef::new(
-                    #name_str,
-                    #ty_tokens,
-                    #expr_tokens,
-                ) #dependencies #declassify
-            });
-        } else {
-            let arg_defs: Vec<_> = c
-                .arguments
-                .iter()
-                .map(|arg| {
-                    let arg_name = arg.name.to_string();
-                    let arg_ty = &arg.ty;
-                    let arg_allow_nil = option_inner(arg_ty).is_some();
-                    let arg_type_tok = argument_attr_type(arg_ty);
-                    quote! {
-                        ::ash_core::ArgumentDef {
-                            name: #arg_name,
-                            ty: #arg_type_tok,
-                            allow_nil: #arg_allow_nil,
-                            default: ::std::option::Option::None,
-                        }
+        let arg_defs: Vec<_> = c
+            .arguments
+            .iter()
+            .map(|arg| {
+                let arg_name = arg.name.to_string();
+                let arg_ty = &arg.ty;
+                let arg_allow_nil = option_inner(arg_ty).is_some();
+                let arg_type_tok = argument_attr_type(arg_ty);
+                quote! {
+                    ::ash_core::ArgumentDef {
+                        name: #arg_name,
+                        ty: #arg_type_tok,
+                        allow_nil: #arg_allow_nil,
+                        default: ::std::option::Option::None,
                     }
-                })
-                .collect();
-            calc_defs.push(quote! {
-                ::ash_core::CalculationDef::with_arguments(
-                    #name_str,
-                    #ty_tokens,
-                    #expr_tokens,
-                    &[#(#arg_defs),*],
-                ) #dependencies #declassify
-            });
+                }
+            })
+            .collect();
+        match &c.expr {
+            CalculationBodySpec::Expr(expr) => {
+                let src_tokens = expr_source_tokens(expr);
+                if arg_defs.is_empty() {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::new(
+                            #name_str,
+                            #ty_tokens,
+                            #src_tokens,
+                        ) #dependencies #declassify
+                    });
+                } else {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::with_arguments(
+                            #name_str,
+                            #ty_tokens,
+                            #src_tokens,
+                            &[#(#arg_defs),*],
+                        ) #dependencies #declassify
+                    });
+                }
+            }
+            CalculationBodySpec::Custom(path) => {
+                if arg_defs.is_empty() {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::custom(
+                            #name_str,
+                            #ty_tokens,
+                            #path,
+                        ) #dependencies #declassify
+                    });
+                } else {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::custom_with_arguments(
+                            #name_str,
+                            #ty_tokens,
+                            #path,
+                            &[#(#arg_defs),*],
+                        ) #dependencies #declassify
+                    });
+                }
+            }
         }
     }
 
@@ -483,19 +506,9 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
 
         let filter_tokens = match &agg.filter {
             None => quote! { ::std::option::Option::None },
-            Some(AggregateFilterSpec::Eq { field, value }) => {
-                let f_str = field.to_string();
-                let const_val = lit_to_const_value(value)?;
-                quote! {
-                    ::std::option::Option::Some(::ash_core::AggregateFilter::Eq(#f_str, #const_val))
-                }
-            }
-            Some(AggregateFilterSpec::Ne { field, value }) => {
-                let f_str = field.to_string();
-                let const_val = lit_to_const_value(value)?;
-                quote! {
-                    ::std::option::Option::Some(::ash_core::AggregateFilter::Ne(#f_str, #const_val))
-                }
+            Some(expr) => {
+                let src = expr_source_tokens(expr);
+                quote! { ::std::option::Option::Some(#src) }
             }
         };
 

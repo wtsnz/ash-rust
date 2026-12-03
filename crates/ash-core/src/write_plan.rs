@@ -104,7 +104,7 @@ impl<'a> UpsertPlan<'a> {
             id,
             fields,
             updates,
-            conflict_filter: filter.unwrap_or(Filter::True),
+            conflict_filter: filter.unwrap_or_else(Filter::true_),
         })
     }
 

@@ -712,7 +712,7 @@ pub enum Change {
     /// one, or computed from the record read first.
     AtomicUpdate {
         field: &'static str,
-        expr: &'static crate::expr::Expr,
+        expr: crate::expr::ExprSource,
     },
     /// Ash's `optimistic_lock(:field)`: the action writes only if `field` still holds the
     /// value it had when the record was read, else [`crate::Error::StaleRecord`], and

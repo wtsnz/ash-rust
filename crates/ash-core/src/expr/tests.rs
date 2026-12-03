@@ -454,7 +454,8 @@ fn templates_and_static_expr_source_caching() {
     ];
     let context = fields! { "req" => Value::Map(fields! { "id" => "r1" }) };
     let fixed_now = UtcDateTimeUsec::parse("2026-12-02T15:30:00.123456Z").unwrap();
-    let lookup = |field: &str| Expr::field(field) + Expr::lit(1_i64);
+    let mut atomic_update = crate::atomic::AtomicUpdate::default();
+    atomic_update.set("count", Expr::field("count") + Expr::lit(1_i64));
 
     let env = TemplateEnv::empty()
         .with_actor(Some(&actor))
@@ -462,7 +463,7 @@ fn templates_and_static_expr_source_caching() {
         .with_arguments(&args)
         .with_argument_defs(ARG_DEFS)
         .with_context(&context)
-        .with_atomic_lookup(&lookup)
+        .with_atomic_update(&atomic_update)
         .with_now(fixed_now);
 
     let (e, rep) = fill_template(&Expr::actor("id"), &env).unwrap();

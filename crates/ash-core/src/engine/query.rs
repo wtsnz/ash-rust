@@ -87,7 +87,8 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         self.ctx.tenant()
     }
 
-    pub fn filter(mut self, filter: Filter) -> Self {
+    pub fn filter(mut self, filter: impl Into<Filter>) -> Self {
+        let filter = filter.into();
         self.filter = Some(match self.filter.take() {
             Some(existing) => Filter::and([existing, filter]),
             None => filter,

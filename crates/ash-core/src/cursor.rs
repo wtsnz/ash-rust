@@ -216,6 +216,6 @@ impl<D> Context<D> {
             self.tenant(),
             crate::TrustedExpr::Filter(filter),
         )
-        .map(|filter| crate::Filter::Keyset(Box::new(filter)))
+        .map(crate::Filter::keyset)
     }
 }

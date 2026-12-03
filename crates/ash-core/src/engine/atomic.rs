@@ -10,8 +10,9 @@ use crate::action::{
     PersistKind, Validation,
 };
 use crate::actor::Actor;
-use crate::atomic::{Atomic, AtomicCondition, AtomicContext, AtomicExpr, AtomicUpdate};
+use crate::atomic::{Atomic, AtomicCondition, AtomicContext, AtomicUpdate};
 use crate::error::{Error, Result};
+use crate::expr::{Expr, TemplateEnv};
 use crate::filter::Filter;
 use crate::pipeline::{check_builtin_validation, pk_name, validate_given};
 use crate::policy::write_filter;
@@ -546,7 +547,7 @@ fn plan_update(
             Change::BeforeAction(_) => return Ok(Err("it has a before_action hook".into())),
             Change::ManageRelationship { .. } => return Ok(Err("it manages relationships".into())),
             Change::Func(_) => return Ok(Err("it has a change function".into())),
-            Change::AtomicUpdate { field, expr } if atomic_from_expr(expr, arguments).is_none() => {
+            Change::AtomicUpdate { field, expr } if expr.get().has_fragments => {
                 return Ok(Err(format!(
                     "its update of `{field}` can't run in the data layer"
                 )));
@@ -570,7 +571,7 @@ fn plan_update(
 
     let mut update = AtomicUpdate::default();
     for (name, value) in sets {
-        update.set(name, AtomicExpr::Value(value));
+        update.set(name, Expr::Lit(value));
     }
     let mut after_actions = Vec::new();
     let mut after_transactions = Vec::new();
@@ -580,35 +581,30 @@ fn plan_update(
             // The lock version moves below, after the conditions.
             Change::OptimisticLock { .. } => {}
             Change::SetAttribute { field, value } => {
-                update.set(*field, AtomicExpr::value(Value::from(*value)))
+                update.set(*field, Expr::lit(Value::from(*value)))
             }
-            Change::SetAttributeFn { field, value } => {
-                update.set(*field, AtomicExpr::Value(value()))
-            }
+            Change::SetAttributeFn { field, value } => update.set(*field, Expr::Lit(value())),
             Change::SetNewAttribute { field, value } => {
                 let current = update.value_of(field);
                 update.set(
                     *field,
-                    AtomicExpr::Coalesce(vec![current, AtomicExpr::value(Value::from(*value))]),
+                    Expr::coalesce([current, Expr::lit(Value::from(*value))]),
                 );
             }
             Change::SetNewAttributeFn { field, value } => {
                 let current = update.value_of(field);
-                update.set(
-                    *field,
-                    AtomicExpr::Coalesce(vec![current, AtomicExpr::Value(value())]),
-                );
+                update.set(*field, Expr::coalesce([current, Expr::Lit(value())]));
             }
             Change::RelateActor { field } => {
                 let actor = actor.ok_or(Error::Forbidden)?;
                 update.set(
                     *field,
-                    AtomicExpr::value(crate::pipeline::relate_actor_value(resource, field, actor)?),
+                    Expr::lit(crate::pipeline::relate_actor_value(resource, field, actor)?),
                 );
             }
             Change::SetFromArgument { field, argument } => {
                 if let Some(value) = arguments.get(*argument) {
-                    update.set(*field, AtomicExpr::Value(value.clone()));
+                    update.set(*field, Expr::Lit(value.clone()));
                 }
             }
             Change::AfterAction(hook) => {
@@ -621,14 +617,21 @@ fn plan_update(
                     after_transactions.push(Box::new(*hook) as DynamicAfterTransactionHook);
                 }
             }
-            Change::AtomicUpdate { field, expr } => match atomic_from_expr(expr, arguments) {
-                Some(expr) => update.set(*field, expr),
-                None => {
+            Change::AtomicUpdate { field, expr } => {
+                let env = TemplateEnv::empty()
+                    .with_actor(actor)
+                    .with_tenant(tenant)
+                    .with_arguments(arguments)
+                    .with_argument_defs(action.arguments)
+                    .with_atomic_update(&update);
+                let resolved = expr.resolve(&env)?.into_owned();
+                if resolved.contains_fragment() {
                     return Ok(Err(format!(
                         "its update of `{field}` can't run in the data layer"
                     )));
                 }
-            },
+                update.set(*field, resolved);
+            }
             Change::BeforeAction(_) => return Ok(Err("it has a before_action hook".into())),
             Change::ManageRelationship { .. } => return Ok(Err("it manages relationships".into())),
             Change::Func(_) => return Ok(Err("it has a change function".into())),
@@ -662,7 +665,7 @@ fn plan_update(
         .collect();
     validate_given(resource, &mut known)?;
     for (name, value) in known {
-        update.set(name, AtomicExpr::Value(value));
+        update.set(name, Expr::Lit(value));
     }
 
     // The write policies, against the record as stored, as Ash authorizes an atomic update.
@@ -671,12 +674,12 @@ fn plan_update(
     let allowed = if authorize {
         write_filter(resource, action, authorization_actor)?
     } else {
-        Filter::True
+        Filter::true_()
     };
-    if !matches!(allowed, Filter::True | Filter::False) {
+    if !allowed.is_true() && !allowed.is_false() {
         if can_raise {
             update.conditions.push(AtomicCondition::failing_with(
-                AtomicExpr::not_true(AtomicExpr::Filter(allowed.clone())),
+                Expr::not_true(allowed.clone().into_expr()),
                 || Error::Forbidden,
             ));
         } else {
@@ -722,11 +725,11 @@ fn plan_update(
             update: &update,
         };
         let value = context.value_of(field);
+        let is_stored_field =
+            matches!(&value, Expr::Ref(r) if r.path.is_empty() && r.field == field);
         let known = match value.known() {
             Some(value) => Some(value),
-            None if matches!(&value, AtomicExpr::Field(name) if name == field) => {
-                unchanged.and_then(|given| given.get(field))
-            }
+            None if is_stored_field => unchanged.and_then(|given| given.get(field)),
             None => None,
         };
         match known {
@@ -737,9 +740,7 @@ fn plan_update(
                     failed.push(error);
                 }
             }
-            None if assume_accepted_known
-                && matches!(&value, AtomicExpr::Field(name) if name == field)
-                && action.accept.contains(&field) => {}
+            None if assume_accepted_known && is_stored_field && action.accept.contains(&field) => {}
             None => update
                 .conditions
                 .extend(builtin_conditions(resource, validation, value)),
@@ -747,7 +748,7 @@ fn plan_update(
     }
     Error::collect(failed)?;
 
-    if allowed == Filter::False {
+    if allowed.is_false() {
         return Err(Error::Forbidden);
     }
 
@@ -756,14 +757,11 @@ fn plan_update(
             if can_raise && !filter_optimistic_locks {
                 let (resource_name, id) = (resource.name, id.clone());
                 let expected_expr = match expected {
-                    Some(n) => AtomicExpr::value(n),
-                    None => AtomicExpr::Value(Value::Null),
+                    Some(n) => Expr::lit(n),
+                    None => Expr::null(),
                 };
                 update.conditions.push(AtomicCondition::failing_with(
-                    AtomicExpr::DistinctFrom(
-                        Box::new(AtomicExpr::field(version)),
-                        Box::new(expected_expr),
-                    ),
+                    Expr::field(version).is_distinct_from(expected_expr),
                     move || Error::StaleRecord {
                         resource: resource_name,
                         id: id.clone(),
@@ -793,34 +791,24 @@ fn plan_update(
     }
 
     for &version in &locks {
-        let current =
-            AtomicExpr::Coalesce(vec![AtomicExpr::field(version), AtomicExpr::value(0i64)]);
-        let bumped = AtomicExpr::Add(Box::new(current), Box::new(AtomicExpr::value(1i64)));
+        let current = Expr::coalesce([Expr::field(version), Expr::lit(0i64)]);
+        let bumped = current + Expr::lit(1i64);
         update.set(version, bumped);
     }
 
     // `updated_at` moves only when a value does, as Ash's update timestamp.
     if let Some(updated_at) = updated_at {
-        let changed: Vec<AtomicExpr> = update
+        let changed: Vec<Expr> = update
             .set
             .iter()
             .filter(|(name, _)| !is_lock(name))
-            .map(|(name, expr)| {
-                AtomicExpr::DistinctFrom(
-                    Box::new(AtomicExpr::field(name.clone())),
-                    Box::new(expr.clone()),
-                )
-            })
+            .map(|(name, expr)| Expr::field(name.clone()).is_distinct_from(expr.clone()))
             .collect();
         if !changed.is_empty() {
             let now = Value::String(crate::types::UtcDateTimeUsec::now().as_str().to_string());
             update.set(
                 updated_at,
-                AtomicExpr::If {
-                    condition: Box::new(AtomicExpr::Or(changed)),
-                    then: Box::new(AtomicExpr::Value(now)),
-                    otherwise: Box::new(AtomicExpr::field(updated_at)),
-                },
+                Expr::if_else(Expr::or(changed), Expr::Lit(now), Expr::field(updated_at)),
             );
         }
     }
@@ -828,7 +816,7 @@ fn plan_update(
     // An update that sets nothing still checks its conditions and returns the record.
     if update.set.is_empty() {
         let pk = pk_name(resource)?;
-        update.set(pk, AtomicExpr::field(pk));
+        update.set(pk, Expr::field(pk));
     }
 
     Ok(Ok(AtomicPlan {
@@ -845,158 +833,56 @@ fn plan_update(
 fn builtin_conditions(
     resource: &ResourceDef,
     validation: &Validation,
-    value: AtomicExpr,
+    value: Expr,
 ) -> Vec<AtomicCondition> {
     let text = match &value {
-        AtomicExpr::Field(name) => resource
-            .attribute(name)
+        Expr::Ref(r) if r.path.is_empty() => resource
+            .attribute(&r.field)
             .is_some_and(|attr| matches!(attr.ty, AttrType::String | AttrType::CiString)),
         _ => false,
     };
     // Each fails with the validation's own error, as Ash describes it.
     let builtin = *validation;
-    let condition = move |fails_when: AtomicExpr| {
+    let condition = move |fails_when: Expr| {
         AtomicCondition::failing_with(fails_when, move || {
             builtin.error().expect("a built-in validation")
         })
     };
-    let boxed = Box::new;
     match validation {
         Validation::Present { .. } => {
             let blank = if text {
-                AtomicExpr::Or(vec![
-                    AtomicExpr::IsNil(boxed(value.clone())),
-                    AtomicExpr::Eq(
-                        boxed(AtomicExpr::Trim(boxed(value))),
-                        boxed(AtomicExpr::value("")),
-                    ),
-                ])
+                Expr::or([value.clone().is_nil(), value.trim().eq(Expr::lit(""))])
             } else {
-                AtomicExpr::IsNil(boxed(value))
+                value.is_nil()
             };
             vec![condition(blank)]
         }
         Validation::StringLength { min, max, .. } if text => {
-            let length = || boxed(AtomicExpr::StringLength(boxed(value.clone())));
+            let length = || value.clone().string_length();
             let mut conditions = Vec::new();
             if let Some(min) = min {
-                conditions.push(condition(AtomicExpr::Lt(
-                    length(),
-                    boxed(AtomicExpr::value(*min as i64)),
-                )));
+                conditions.push(condition(length().lt(Expr::lit(*min as i64))));
             }
             if let Some(max) = max {
-                conditions.push(condition(AtomicExpr::Gt(
-                    length(),
-                    boxed(AtomicExpr::value(*max as i64)),
-                )));
+                conditions.push(condition(length().gt(Expr::lit(*max as i64))));
             }
             conditions
         }
         Validation::OneOf { allowed, .. } => {
-            vec![condition(AtomicExpr::Not(boxed(AtomicExpr::In(
-                boxed(value),
-                allowed
-                    .iter()
-                    .map(|v| Value::String((*v).to_string()))
-                    .collect(),
-            ))))]
+            vec![condition(!value.in_list(
+                allowed.iter().map(|v| Value::String((*v).to_string())),
+            ))]
         }
         Validation::Numericality { min, max, .. } => {
             let mut conditions = Vec::new();
             if let Some(min) = min {
-                conditions.push(condition(AtomicExpr::Lt(
-                    boxed(value.clone()),
-                    boxed(AtomicExpr::value(*min)),
-                )));
+                conditions.push(condition(value.clone().lt(Expr::lit(*min))));
             }
             if let Some(max) = max {
-                conditions.push(condition(AtomicExpr::Gt(
-                    boxed(value.clone()),
-                    boxed(AtomicExpr::value(*max)),
-                )));
+                conditions.push(condition(value.clone().gt(Expr::lit(*max))));
             }
             conditions
         }
         Validation::StringLength { .. } | Validation::Custom(_) | Validation::Func(_) => Vec::new(),
     }
-}
-
-/// `expr`, a resource expression, as an atomic one over the record as stored, its
-/// arguments' values known: `None` where it calls Rust, which a statement can't.
-pub(crate) fn atomic_from_expr(
-    expr: &crate::expr::Expr,
-    arguments: &FieldMap,
-) -> Option<AtomicExpr> {
-    use crate::expr::Expr;
-    let of = |e: &Expr| atomic_from_expr(e, arguments);
-    let both = |a: &Expr, b: &Expr| Some((Box::new(of(a)?), Box::new(of(b)?)));
-    Some(match *expr {
-        Expr::Field(name) => AtomicExpr::field(name),
-        Expr::Arg(name) => AtomicExpr::Value(arguments.get(name).cloned().unwrap_or(Value::Null)),
-        Expr::LitInt(n) => AtomicExpr::value(n),
-        Expr::LitString(s) => AtomicExpr::value(s.to_string()),
-        Expr::LitBool(b) => AtomicExpr::value(b),
-        Expr::Null => AtomicExpr::Value(Value::Null),
-        Expr::StringLength(name) => AtomicExpr::StringLength(Box::new(AtomicExpr::field(name))),
-        Expr::Length(e) => AtomicExpr::StringLength(Box::new(of(e)?)),
-        Expr::Lower(e) => AtomicExpr::Lower(Box::new(of(e)?)),
-        Expr::Upper(e) => AtomicExpr::Upper(Box::new(of(e)?)),
-        Expr::Concat(parts) => {
-            AtomicExpr::Concat(parts.iter().map(|e| of(e)).collect::<Option<_>>()?)
-        }
-        Expr::Coalesce(parts) => {
-            AtomicExpr::Coalesce(parts.iter().map(|e| of(e)).collect::<Option<_>>()?)
-        }
-        Expr::Add(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Add(a, b)
-        }
-        Expr::Sub(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Sub(a, b)
-        }
-        Expr::Mul(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Mul(a, b)
-        }
-        Expr::Div(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Div(a, b)
-        }
-        Expr::Eq(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Eq(a, b)
-        }
-        Expr::Ne(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Not(Box::new(AtomicExpr::Eq(a, b)))
-        }
-        Expr::Gt(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Gt(a, b)
-        }
-        Expr::Lt(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Lt(a, b)
-        }
-        Expr::Gte(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Not(Box::new(AtomicExpr::Lt(a, b)))
-        }
-        Expr::Lte(a, b) => {
-            let (a, b) = both(a, b)?;
-            AtomicExpr::Not(Box::new(AtomicExpr::Gt(a, b)))
-        }
-        Expr::IfElse {
-            cond,
-            then_expr,
-            else_expr,
-        } => AtomicExpr::If {
-            condition: Box::new(of(cond)?),
-            then: Box::new(of(then_expr)?),
-            otherwise: Box::new(of(else_expr)?),
-        },
-        Expr::Fragment(_) | Expr::Custom(_) => return None,
-    })
 }

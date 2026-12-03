@@ -93,7 +93,7 @@ pub fn build_keyset_filter(
     let field = sort.field.clone();
     let project = |filter| {
         if sort.projected {
-            Filter::Projected(Box::new(filter))
+            Filter::projected(filter)
         } else {
             filter
         }
@@ -103,28 +103,28 @@ pub fn build_keyset_filter(
         None => project(filter),
     };
     let is_nil = || match &sort.guard {
-        Some(guard) => Filter::or([!guard.clone(), project(Filter::IsNil(field.clone()))]),
-        None => project(Filter::IsNil(field.clone())),
+        Some(guard) => Filter::or([!guard.clone(), project(Filter::is_nil(field.clone()))]),
+        None => project(Filter::is_nil(field.clone())),
     };
     let (beyond, tied) = if value.is_null() {
         let beyond = if nulls_ahead {
-            Filter::False
+            Filter::false_()
         } else {
             !is_nil()
         };
         (beyond, is_nil())
     } else {
         let past = guarded(if growing {
-            Filter::Gt(field.clone(), value.clone())
+            Filter::gt(field.clone(), value.clone())
         } else {
-            Filter::Lt(field.clone(), value.clone())
+            Filter::lt(field.clone(), value.clone())
         });
         let beyond = if nulls_ahead && nullable {
             Filter::or([past, is_nil()])
         } else {
             past
         };
-        (beyond, guarded(Filter::Eq(field.clone(), value.clone())))
+        (beyond, guarded(Filter::eq(field.clone(), value.clone())))
     };
     match build_keyset_filter(resource, &sorts[1..], &values[1..], is_after) {
         None => Some(beyond),

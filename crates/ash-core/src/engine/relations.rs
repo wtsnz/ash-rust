@@ -421,10 +421,7 @@ pub async fn count_related_query<D: DataLayer>(
                     continue;
                 };
                 let mut read = base.clone();
-                let among = Filter::In(
-                    rel.destination_attribute.to_string(),
-                    ids.iter().cloned().collect(),
-                );
+                let among = Filter::in_list(rel.destination_attribute, ids.iter().cloned());
                 read.filter = Some(Filter::and(read.filter.take().into_iter().chain([among])));
                 counts.insert(
                     source_id.clone(),
@@ -552,9 +549,9 @@ fn related_read<D>(
         ctx.authorization_actor(),
         &FieldMap::new(),
         CompiledQuery {
-            filter: match Filter::and([filter, shape.filter.clone()].into_iter().flatten()) {
-                Filter::True => None,
-                filter => Some(filter),
+            filter: {
+                let f = Filter::and([filter, shape.filter.clone()].into_iter().flatten());
+                if f.is_true() { None } else { Some(f) }
             },
             sort: shape.sort.clone(),
             limit: shape.limit,
@@ -586,7 +583,7 @@ async fn read_batch<D: DataLayer>(
     if values.is_empty() {
         return Ok(related);
     }
-    let by_key = Filter::In(field.to_string(), values);
+    let by_key = Filter::in_list(field, values);
     read.filter = Some(match read.filter.take() {
         Some(filter) => Filter::and([by_key, filter]),
         None => by_key,
