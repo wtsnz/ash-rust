@@ -131,7 +131,7 @@ impl CustomChange for ArchiveChange {
         ash_core::Atomic::Atomic {
             set: vec![(
                 self.attribute.to_string(),
-                ash_core::AtomicExpr::Value(ash_core::AshType::to_value(
+                ash_core::Expr::Lit(ash_core::AshType::to_value(
                     &ash_core::UtcDateTimeUsec::now(),
                 )),
             )],
@@ -160,10 +160,7 @@ impl CustomChange for UnarchiveChange {
 
     fn atomic(&self, _ctx: &ash_core::AtomicContext<'_>) -> ash_core::Atomic {
         ash_core::Atomic::Atomic {
-            set: vec![(
-                self.attribute.to_string(),
-                ash_core::AtomicExpr::Value(Value::Null),
-            )],
+            set: vec![(self.attribute.to_string(), ash_core::Expr::Lit(Value::Null))],
             conditions: Vec::new(),
         }
     }
