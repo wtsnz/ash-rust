@@ -81,7 +81,7 @@ impl SqlFragment {
 }
 
 /// A trusted predicate with owned parameter values. Only developer code can bind SQL.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BoundFragment {
     fragment: SqlFragment,
     parameters: FieldMap,
@@ -99,11 +99,34 @@ impl std::fmt::Debug for BoundFragment {
 }
 
 impl BoundFragment {
+    pub fn unbound(fragment: SqlFragment) -> Self {
+        Self {
+            fragment,
+            parameters: FieldMap::new(),
+        }
+    }
+
+    pub fn from_parts(fragment: SqlFragment, parameters: FieldMap) -> Self {
+        Self {
+            fragment,
+            parameters,
+        }
+    }
+
     pub fn fragment(&self) -> &SqlFragment {
         &self.fragment
     }
     pub fn parameters(&self) -> &FieldMap {
         &self.parameters
+    }
+
+    pub fn has_unbound_parameters(&self) -> bool {
+        self.parameters.is_empty()
+            && self
+                .fragment
+                .parts
+                .iter()
+                .any(|part| matches!(part, FragmentPart::Param { .. }))
     }
 }
 

@@ -3,7 +3,7 @@
 use crate::{Actor, Error, FieldMap, Filter, ResourceDef, Result, Sort};
 
 /// An expression supplied by a client. Hidden fields read as null.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientExpr<T>(pub(crate) T);
 
 impl<T> ClientExpr<T> {

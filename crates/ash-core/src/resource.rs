@@ -289,6 +289,12 @@ impl ResourceDef {
             .any(|extension| extension.sensitive_attribute(field))
     }
 
+    /// Whether a client expression may reference `field` directly.
+    /// In PR 1.1 this rejects sensitive attributes; PR 2.1 extends it with `public: false`.
+    pub fn is_public_field(&self, field: &str) -> bool {
+        !self.sensitive_attribute(field)
+    }
+
     pub fn table_name(&self) -> &'static str {
         if self.table.is_empty() {
             self.name

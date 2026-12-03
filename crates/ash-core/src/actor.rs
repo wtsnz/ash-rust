@@ -189,7 +189,7 @@ impl TryFrom<Value> for ActorId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Actor {
     /// The primary key of the record the actor acts as.
     pub id: ActorId,
