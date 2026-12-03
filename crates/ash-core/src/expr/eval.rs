@@ -7,7 +7,7 @@ use crate::types::{compare_decimal, compare_typed};
 use crate::value::{FieldMap, Value};
 
 use super::ast::{BinaryOp, BuiltinFn, Expr, ExprRef, PlanNode, Traversal, UnaryOp};
-use super::typecheck::field_type;
+use super::typecheck::{field_type, promote_numeric_types, unify_branch_types};
 
 /// Backend host hooks for evaluating expressions that touch related records or
 /// unmaterialized derived fields.
@@ -185,7 +185,10 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value> {
                         got: other.type_name().into(),
                     }),
                 },
-                UnaryOp::Neg => eval_neg(val),
+                UnaryOp::Neg => {
+                    let ty = infer_numeric_operand_type(ctx.resource, expr);
+                    eval_neg(val, ty)
+                }
             }
         }
         Expr::And(parts) => {
@@ -364,10 +367,33 @@ fn eval_embedded_relation(
     }
 }
 
+fn infer_numeric_operand_type(resource: Option<&ResourceDef>, expr: &Expr) -> Option<AttrType> {
+    infer_operand_type(resource, expr).or(match expr {
+        Expr::Lit(Value::Int(_)) => Some(AttrType::Integer),
+        Expr::Lit(Value::Float(_)) => Some(AttrType::Float),
+        _ => None,
+    })
+}
+
 fn infer_operand_type(resource: Option<&ResourceDef>, expr: &Expr) -> Option<AttrType> {
     match expr {
         Expr::Ref(r) if r.path.is_empty() => resource.and_then(|res| field_type(res, &r.field)),
         Expr::Cast { ty, .. } => Some(*ty),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => infer_numeric_operand_type(resource, expr),
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+            left,
+            right,
+        } => promote_numeric_types(
+            infer_numeric_operand_type(resource, left),
+            infer_numeric_operand_type(resource, right),
+        ),
+        Expr::Binary {
+            op: BinaryOp::Rem, ..
+        } => Some(AttrType::Integer),
         Expr::Call {
             func: BuiltinFn::Lower | BuiltinFn::Upper | BuiltinFn::Trim,
             args,
@@ -410,13 +436,45 @@ fn infer_operand_type(resource: Option<&ResourceDef>, expr: &Expr) -> Option<Att
         Expr::Call {
             func: BuiltinFn::Coalesce,
             args,
-        } => args.iter().find_map(|a| infer_operand_type(resource, a)),
+        } => {
+            let mut acc: Option<(&Expr, AttrType)> = None;
+            for arg in args {
+                let Some(t) = infer_operand_type(resource, arg) else {
+                    continue;
+                };
+                acc = match acc {
+                    None => Some((arg, t)),
+                    Some((prev_e, prev_t)) => {
+                        let unified =
+                            unify_branch_types(prev_e, Some(prev_t), arg, Some(t), "coalesce")
+                                .ok()
+                                .flatten()
+                                .unwrap_or(prev_t);
+                        let next_e = if unified == t && !matches!(arg, Expr::Lit(Value::String(_)))
+                        {
+                            arg
+                        } else {
+                            prev_e
+                        };
+                        Some((next_e, unified))
+                    }
+                };
+            }
+            acc.map(|(_, t)| t)
+        }
         Expr::If {
             then_expr,
             else_expr,
             ..
-        } => infer_operand_type(resource, then_expr)
-            .or_else(|| infer_operand_type(resource, else_expr)),
+        } => {
+            let tt = infer_operand_type(resource, then_expr);
+            let et = infer_operand_type(resource, else_expr);
+            unify_branch_types(then_expr, tt, else_expr, et, "if")
+                .ok()
+                .flatten()
+                .or(tt)
+                .or(et)
+        }
         Expr::Plan(node) => match node.as_ref() {
             PlanNode::Projected(p) => infer_operand_type(resource, p.inner()),
             PlanNode::Keyset(k) => infer_operand_type(resource, k.inner()),
@@ -489,8 +547,13 @@ pub fn compare_expr_values(ty: Option<AttrType>, a: &Value, b: &Value) -> Orderi
 }
 
 fn eval_binary(op: BinaryOp, left: &Expr, right: &Expr, ctx: &EvalContext<'_>) -> Result<Value> {
-    let ty =
-        infer_operand_type(ctx.resource, left).or_else(|| infer_operand_type(ctx.resource, right));
+    let l_ty = infer_operand_type(ctx.resource, left);
+    let r_ty = infer_operand_type(ctx.resource, right);
+    let ty = unify_branch_types(left, l_ty, right, r_ty, "binary")
+        .ok()
+        .flatten()
+        .or(l_ty)
+        .or(r_ty);
 
     match op {
         BinaryOp::Eq
@@ -597,7 +660,9 @@ fn eval_binary(op: BinaryOp, left: &Expr, right: &Expr, ctx: &EvalContext<'_>) -
             if l.is_null() || r.is_null() {
                 return Ok(Value::Null);
             }
-            eval_arith(op, l, r, ty)
+            let l_num_ty = infer_numeric_operand_type(ctx.resource, left);
+            let r_num_ty = infer_numeric_operand_type(ctx.resource, right);
+            eval_arith(op, l, r, l_num_ty, r_num_ty)
         }
         BinaryOp::Concat => {
             let l = eval_expr(left, ctx)?;
@@ -613,7 +678,7 @@ fn eval_binary(op: BinaryOp, left: &Expr, right: &Expr, ctx: &EvalContext<'_>) -
     }
 }
 
-fn eval_neg(val: Value) -> Result<Value> {
+fn eval_neg(val: Value, ty: Option<AttrType>) -> Result<Value> {
     match val {
         Value::Null => Ok(Value::Null),
         Value::Int(n) => n
@@ -622,6 +687,16 @@ fn eval_neg(val: Value) -> Result<Value> {
             .ok_or_else(|| Error::Invalid("integer overflow in unary negation".into())),
         Value::Float(f) => Ok(Value::Float(-f)),
         Value::String(s) => {
+            if ty == Some(AttrType::Decimal)
+                && let Ok(d) = s.parse::<rust_decimal::Decimal>()
+            {
+                return Ok(Value::String((-d).to_string()));
+            }
+            if ty.is_none()
+                && let Ok(d) = s.parse::<rust_decimal::Decimal>()
+            {
+                return Ok(Value::String((-d).to_string()));
+            }
             if let Ok(f) = s.parse::<f64>() {
                 let negated = -f;
                 if negated.is_finite() {
@@ -642,6 +717,24 @@ fn eval_neg(val: Value) -> Result<Value> {
     }
 }
 
+fn value_numeric_type(val: &Value) -> Option<AttrType> {
+    match val {
+        Value::Int(_) => Some(AttrType::Integer),
+        Value::Float(_) => Some(AttrType::Float),
+        _ => None,
+    }
+}
+
+fn as_decimal_numeric(val: &Value, ty: Option<AttrType>) -> Option<rust_decimal::Decimal> {
+    match val {
+        Value::Int(n) => Some(rust_decimal::Decimal::from(*n)),
+        Value::String(s) if ty == Some(AttrType::Decimal) || ty.is_none() => {
+            s.parse::<rust_decimal::Decimal>().ok()
+        }
+        _ => None,
+    }
+}
+
 fn as_f64_numeric(val: &Value, ty: Option<AttrType>) -> Option<f64> {
     match val {
         Value::Int(n) => Some(*n as f64),
@@ -653,8 +746,19 @@ fn as_f64_numeric(val: &Value, ty: Option<AttrType>) -> Option<f64> {
     }
 }
 
-fn eval_arith(op: BinaryOp, l: Value, r: Value, ty: Option<AttrType>) -> Result<Value> {
-    if let (Value::Int(a), Value::Int(b)) = (&l, &r) {
+fn eval_arith(
+    op: BinaryOp,
+    l: Value,
+    r: Value,
+    l_ty: Option<AttrType>,
+    r_ty: Option<AttrType>,
+) -> Result<Value> {
+    if let (Value::Int(a), Value::Int(b)) = (&l, &r)
+        && !matches!(
+            promote_numeric_types(l_ty, r_ty),
+            Some(AttrType::Decimal | AttrType::Float)
+        )
+    {
         return match op {
             BinaryOp::Add => a
                 .checked_add(*b)
@@ -698,7 +802,42 @@ fn eval_arith(op: BinaryOp, l: Value, r: Value, ty: Option<AttrType>) -> Result<
         });
     }
 
-    if let (Some(a), Some(b)) = (as_f64_numeric(&l, ty), as_f64_numeric(&r, ty)) {
+    let promoted = promote_numeric_types(
+        l_ty.or_else(|| value_numeric_type(&l)),
+        r_ty.or_else(|| value_numeric_type(&r)),
+    );
+
+    if promoted == Some(AttrType::Decimal)
+        && let (Some(a), Some(b)) = (as_decimal_numeric(&l, l_ty), as_decimal_numeric(&r, r_ty))
+    {
+        let res = match op {
+            BinaryOp::Add => a
+                .checked_add(b)
+                .ok_or_else(|| Error::Invalid("decimal overflow in addition".into()))?,
+            BinaryOp::Sub => a
+                .checked_sub(b)
+                .ok_or_else(|| Error::Invalid("decimal overflow in subtraction".into()))?,
+            BinaryOp::Mul => a
+                .checked_mul(b)
+                .ok_or_else(|| Error::Invalid("decimal overflow in multiplication".into()))?,
+            BinaryOp::Div => {
+                if b.is_zero() {
+                    return Ok(Value::Null);
+                }
+                a.checked_div(b)
+                    .ok_or_else(|| Error::Invalid("decimal overflow in division".into()))?
+            }
+            _ => unreachable!(),
+        };
+        return Ok(Value::String(res.to_string()));
+    }
+
+    let float_l_ty = l_ty.or(promoted);
+    let float_r_ty = r_ty.or(promoted);
+    if let (Some(a), Some(b)) = (
+        as_f64_numeric(&l, float_l_ty),
+        as_f64_numeric(&r, float_r_ty),
+    ) {
         let res = match op {
             BinaryOp::Add => a + b,
             BinaryOp::Sub => a - b,
@@ -895,6 +1034,15 @@ fn eval_cast(val: Value, ty: AttrType) -> Result<Value> {
         (AttrType::Float, Value::Int(n)) => Ok(Value::Float(n as f64)),
         (AttrType::Float, Value::String(s)) => {
             crate::types::Float::parse(&s).map(|f| Value::String(f.as_str().to_string()))
+        }
+        (AttrType::Decimal, Value::Int(n)) => {
+            Ok(Value::String(rust_decimal::Decimal::from(n).to_string()))
+        }
+        (AttrType::Decimal, Value::Float(f)) => rust_decimal::Decimal::try_from(f)
+            .map(|d| Value::String(d.to_string()))
+            .map_err(|_| Error::Invalid(format!("cannot cast float `{f}` to decimal"))),
+        (AttrType::Decimal, Value::String(s)) => {
+            crate::types::Decimal::parse(&s).map(|d| Value::String(d.as_str().to_string()))
         }
         (AttrType::Boolean, Value::Bool(b)) => Ok(Value::Bool(b)),
         (AttrType::Uuid, Value::Uuid(u)) => Ok(Value::Uuid(u)),

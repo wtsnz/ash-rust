@@ -1823,3 +1823,297 @@ async fn review_sql_and_type_parity_regressions() {
         Err(Error::Invalid(_))
     ));
 }
+
+pub mod decimal_atomic_item {
+    use super::*;
+
+    resource! {
+        DecimalAtomicItem {
+            table "expr_parity_decimal_atomic";
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                label: String;
+                title: String;
+                note: Option<String>;
+                score: i64;
+                amount: Decimal;
+                rate: Float;
+                due_date: Option<Date>;
+                public: bool;
+            }
+
+            calculations {
+                amount_plus_one: Option<Decimal> = amount + 1;
+                neg_amount: Option<Decimal> = -amount;
+                amount_plus_rate: Option<Float> = amount + rate;
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [id, batch_id, label, title, note, score, amount, rate, due_date, public];
+                }
+                read read { primary; }
+                update rename_atomic {
+                    argument title: String;
+                    change atomic_update(title, ^arg(title));
+                    validate present(title);
+                    validate string_length(title, min: 3);
+                }
+                update set_score_atomic {
+                    argument score: i64;
+                    change atomic_update(score, ^arg(score));
+                    validate numericality(score, min: 0);
+                }
+                update lower_title_atomic {
+                    change atomic_update(title, lower(title));
+                    validate string_length(title, min: 3);
+                }
+            }
+        }
+    }
+}
+
+use decimal_atomic_item::DecimalAtomicItem;
+
+const DECIMAL_ATOMIC_RESOURCES: &[&ash_core::ResourceDef] = &[&DecimalAtomicItem::DEF];
+
+async fn run_decimal_atomic_and_typecheck_cases<D: DataLayer>(backend: &str, runtime: &Runtime<D>) {
+    let batch = Uuid::new_v4();
+    let sys = runtime.system().bootstrap();
+
+    let id1 = Uuid::new_v4();
+    DecimalAtomicItem::create(&sys)
+        .id(id1)
+        .batch_id(batch)
+        .label("main")
+        .title("ValidTitle")
+        .note(Some("hello".into()))
+        .score(15)
+        .amount(Decimal::parse("10.50").unwrap())
+        .rate(Float::parse("1.5").unwrap())
+        .due_date(Some(Date::parse("2025-06-01").unwrap()))
+        .public(true)
+        .await
+        .unwrap();
+
+    let id2 = Uuid::new_v4();
+    DecimalAtomicItem::create(&sys)
+        .id(id2)
+        .batch_id(batch)
+        .label("tenth")
+        .title("AB")
+        .note(None)
+        .score(1)
+        .amount(Decimal::parse("0.1").unwrap())
+        .rate(Float::parse("0.5").unwrap())
+        .due_date(Some(Date::parse("2024-01-01").unwrap()))
+        .public(false)
+        .await
+        .unwrap();
+
+    let batch_f = Filter::eq("batch_id", batch);
+
+    // B10: Decimal arithmetic calculations stay Decimal and hydrate cleanly; Decimal + Float -> Float.
+    let rows = DecimalAtomicItem::query(&sys)
+        .filter(batch_f.clone() & Filter::eq("label", "main"))
+        .calc(DecimalAtomicItem::amount_plus_one)
+        .calc(DecimalAtomicItem::neg_amount)
+        .calc(DecimalAtomicItem::amount_plus_rate)
+        .all()
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: B10 decimal calc hydration failed: {e:?}"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        ash_core::compare_decimal(rows[0].amount_plus_one.as_ref().unwrap().as_str(), "11.50"),
+        Some(std::cmp::Ordering::Equal),
+        "{backend}: B10 amount + 1 got {:?}",
+        rows[0].amount_plus_one
+    );
+    assert_eq!(
+        ash_core::compare_decimal(rows[0].neg_amount.as_ref().unwrap().as_str(), "-10.50"),
+        Some(std::cmp::Ordering::Equal),
+        "{backend}: B10 -amount got {:?}",
+        rows[0].neg_amount
+    );
+    assert!(
+        (rows[0]
+            .amount_plus_rate
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .parse::<f64>()
+            .unwrap()
+            - 12.0)
+            .abs()
+            < 1e-9,
+        "{backend}: B10 amount + rate got {:?}",
+        rows[0].amount_plus_rate
+    );
+
+    // B10: Exact Decimal arithmetic filter comparison (0.1 + 0.2 == 0.3, and 10.50 + 1 == 11.50)
+    let f1 = Filter::from_expr(expr!((amount + 1) == "11.50"));
+    let m1 = DecimalAtomicItem::query(&sys)
+        .filter(batch_f.clone() & f1)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        m1.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["main"],
+        "{backend}: B10 (amount + 1) == \"11.50\""
+    );
+
+    let f_exact_half = Filter::from_expr(
+        Expr::field("amount")
+            .add(Expr::cast(Expr::lit("0.25"), ash_core::AttrType::Decimal))
+            .eq(Expr::lit("10.75")),
+    );
+    let m_half = DecimalAtomicItem::query(&sys)
+        .filter(batch_f.clone() & f_exact_half)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        m_half.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["main"],
+        "{backend}: B10 (amount + 0.25) == \"10.75\""
+    );
+
+    // Exact base-10 0.1 + 0.2 == 0.3 holds in Memory (rust_decimal) and Postgres (NUMERIC);
+    // SQLite NUMERIC affinity uses IEEE-754 float (documented caveat in design-expr.md §4.4).
+    if backend != "sqlite" {
+        let f2 = Filter::from_expr(
+            Expr::field("amount")
+                .add(Expr::cast(Expr::lit("0.2"), ash_core::AttrType::Decimal))
+                .eq(Expr::lit("0.3")),
+        );
+        let m2 = DecimalAtomicItem::query(&sys)
+            .filter(batch_f.clone() & f2)
+            .all()
+            .await
+            .unwrap();
+        assert_eq!(
+            m2.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["tenth"],
+            "{backend}: B10 exact decimal (0.1 + 0.2) == \"0.3\""
+        );
+    }
+
+    // S8: Numeric promotion Integer + Decimal -> Decimal in SQL and Memory
+    let promo = Filter::from_expr(expr!((score + amount) == "25.50"));
+    let m_promo = DecimalAtomicItem::query(&sys)
+        .filter(batch_f.clone() & promo)
+        .all()
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: S8 score + amount == \"25.50\" failed: {e:?}"));
+    assert_eq!(
+        m_promo.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["main"],
+        "{backend}: S8 (score + amount) == \"25.50\""
+    );
+
+    // S8: Coalesce and If branch unification (literal String + Date -> Date; mismatched String + Int -> error)
+    let coal_date = Filter::from_expr(expr!(coalesce("2025-01-01", due_date) <= due_date));
+    let m_cd = DecimalAtomicItem::query(&sys)
+        .filter(batch_f.clone() & coal_date)
+        .all()
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: S8 coalesce(\"2025-01-01\", due_date) failed: {e:?}")
+        });
+    assert_eq!(
+        m_cd.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["main"],
+        "{backend}: S8 coalesce(\"2025-01-01\", due_date) <= due_date"
+    );
+
+    let if_date = Filter::from_expr(expr!(if(public, "2025-01-01", due_date) <= due_date));
+    let m_id = DecimalAtomicItem::query(&sys)
+        .filter(batch_f.clone() & if_date)
+        .all()
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: S8 if(public, \"2025-01-01\", due_date) failed: {e:?}")
+        });
+    let mut id_labels: Vec<&str> = m_id.iter().map(|r| r.label.as_str()).collect();
+    id_labels.sort();
+    assert_eq!(
+        id_labels,
+        vec!["main", "tenth"],
+        "{backend}: S8 if(public, \"2025-01-01\", due_date) <= due_date"
+    );
+
+    let bad_coal = Filter::from_expr(expr!(coalesce(note, 123) == "x"));
+    let res_bad_coal = DecimalAtomicItem::query(&sys)
+        .filter(batch_f & bad_coal)
+        .all()
+        .await;
+    assert!(
+        matches!(res_bad_coal, Err(Error::TypeMismatch { .. })),
+        "{backend}: S8 coalesce(note, 123) must return TypeMismatch, got {res_bad_coal:?}"
+    );
+
+    // B6: AtomicUpdate with ^arg(...) sees through Cast in Expr::known()
+    let short_err = DecimalAtomicItem::rename_atomic(&sys, id1)
+        .title("ab")
+        .await;
+    assert!(
+        short_err.is_err(),
+        "{backend}: B6 rename_atomic(\"ab\") must fail string_length validation, got {short_err:?}"
+    );
+    let blank_err = DecimalAtomicItem::rename_atomic(&sys, id1)
+        .title("   ")
+        .await;
+    assert!(
+        blank_err.is_err(),
+        "{backend}: B6 rename_atomic(\"   \") must fail present validation, got {blank_err:?}"
+    );
+    let ok_rename = DecimalAtomicItem::rename_atomic(&sys, id1)
+        .title("Renamed")
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: B6 rename_atomic(\"Renamed\") must succeed: {e:?}"));
+    assert_eq!(ok_rename.title, "Renamed");
+
+    let neg_score = DecimalAtomicItem::set_score_atomic(&sys, id1)
+        .score(-5)
+        .await;
+    assert!(
+        neg_score.is_err(),
+        "{backend}: B6 set_score_atomic(-5) must fail numericality validation, got {neg_score:?}"
+    );
+    let ok_score = DecimalAtomicItem::set_score_atomic(&sys, id1)
+        .score(42)
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: B6 set_score_atomic(42) must succeed on {backend}: {e:?}")
+        });
+    assert_eq!(ok_score.score, 42);
+
+    // B6: builtin_conditions checks resource attribute type even for non-Ref expressions (`lower(title)`)
+    let lower_short = DecimalAtomicItem::lower_title_atomic(&sys, id2).await;
+    assert!(
+        lower_short.is_err(),
+        "{backend}: B6 lower_title_atomic on 2-char \"AB\" must fail validation (or MustBeAtomic on SQLite), got {lower_short:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_decimal_atomic_and_typecheck_regressions() {
+    let mem_rt = Runtime::new(Memory::new());
+    run_decimal_atomic_and_typecheck_cases("memory", &mem_rt).await;
+
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(DECIMAL_ATOMIC_RESOURCES).await.unwrap();
+    let sqlite_rt = Runtime::new(sqlite);
+    run_decimal_atomic_and_typecheck_cases("sqlite", &sqlite_rt).await;
+
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = Postgres::connect(&url).await.unwrap();
+        pg.install(DECIMAL_ATOMIC_RESOURCES).await.unwrap();
+        let pg_rt = Runtime::new(pg);
+        run_decimal_atomic_and_typecheck_cases("postgres", &pg_rt).await;
+    }
+}

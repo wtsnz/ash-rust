@@ -344,6 +344,37 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         }
     }
 
+    fn unify_expr_list_type(&self, resource: &ResourceDef, args: &[Expr]) -> Option<AttrType> {
+        let mut acc: Option<(&Expr, AttrType)> = None;
+        for arg in args {
+            let Some(t) = self.expr_type(resource, arg) else {
+                continue;
+            };
+            acc = match acc {
+                None => Some((arg, t)),
+                Some((prev_e, prev_t)) => {
+                    let unified = ash_core::unify_branch_types(
+                        prev_e,
+                        Some(prev_t),
+                        arg,
+                        Some(t),
+                        "coalesce",
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(prev_t);
+                    let next_e = if unified == t && !matches!(arg, Expr::Lit(Value::String(_))) {
+                        arg
+                    } else {
+                        prev_e
+                    };
+                    Some((next_e, unified))
+                }
+            };
+        }
+        acc.map(|(_, t)| t)
+    }
+
     fn expr_type(&self, resource: &ResourceDef, expr: &Expr) -> Option<AttrType> {
         match expr {
             Expr::Ref(ExprRef { path, field }) if path.is_empty() => {
@@ -384,7 +415,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             Expr::Call {
                 func: BuiltinFn::Coalesce,
                 args,
-            } => args.iter().find_map(|a| self.expr_type(resource, a)),
+            } => self.unify_expr_list_type(resource, args),
             Expr::Call {
                 func: BuiltinFn::Now,
                 ..
@@ -411,12 +442,18 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 ..
             } => Some(AttrType::Boolean),
             Expr::Binary {
-                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
                 left,
                 right,
-            } => self
-                .expr_type(resource, left)
-                .or_else(|| self.expr_type(resource, right)),
+            } => ash_core::promote_numeric_types(
+                self.expr_type(resource, left)
+                    .or_else(|| Self::lit_type(left)),
+                self.expr_type(resource, right)
+                    .or_else(|| Self::lit_type(right)),
+            ),
+            Expr::Binary {
+                op: BinaryOp::Rem, ..
+            } => Some(AttrType::Integer),
             Expr::Binary {
                 op: BinaryOp::Concat,
                 left,
@@ -437,9 +474,15 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 then_expr,
                 else_expr,
                 ..
-            } => self
-                .expr_type(resource, then_expr)
-                .or_else(|| self.expr_type(resource, else_expr)),
+            } => {
+                let tt = self.expr_type(resource, then_expr);
+                let et = self.expr_type(resource, else_expr);
+                ash_core::unify_branch_types(then_expr, tt, else_expr, et, "if")
+                    .ok()
+                    .flatten()
+                    .or(tt)
+                    .or(et)
+            }
             Expr::Plan(node) => match node.as_ref() {
                 PlanNode::Projected(p) => self.expr_type(resource, p.inner()),
                 PlanNode::Keyset(_) | PlanNode::Traversal(_) => Some(AttrType::Boolean),
@@ -646,9 +689,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     None,
                     SqlPosition::Predicate,
                 )?;
-                let branch_ty = self
-                    .expr_type(resource, then_expr)
-                    .or_else(|| self.expr_type(resource, else_expr))
+                let tt = self.expr_type(resource, then_expr);
+                let et = self.expr_type(resource, else_expr);
+                let branch_ty = ash_core::unify_branch_types(then_expr, tt, else_expr, et, "if")
+                    .ok()
+                    .flatten()
+                    .or(tt)
+                    .or(et)
                     .or(expected_ty)
                     .or_else(|| Self::lit_type(then_expr))
                     .or_else(|| Self::lit_type(else_expr));
@@ -791,7 +838,11 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                         });
                     }
                 }
-                let ty = l_ty.or(r_ty).or(expected_ty);
+                let ty = ash_core::promote_numeric_types(
+                    l_ty.or_else(|| Self::lit_type(left)),
+                    r_ty.or_else(|| Self::lit_type(right)),
+                )
+                .or(expected_ty);
                 let l =
                     self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
                 let r =
@@ -900,7 +951,11 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         let ty = if mixed_utc {
             Some(AttrType::UTC_DATETIME_USEC)
         } else {
-            l_ty.or(r_ty)
+            ash_core::unify_branch_types(left, l_ty, right, r_ty, "cmp")
+                .ok()
+                .flatten()
+                .or(l_ty)
+                .or(r_ty)
         };
         let mut l =
             self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
@@ -1181,9 +1236,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             }
             BuiltinFn::Coalesce => {
                 expect_arity(1, usize::MAX)?;
-                let ty = args
-                    .iter()
-                    .find_map(|a| self.expr_type(resource, a))
+                let ty = self
+                    .unify_expr_list_type(resource, args)
                     .or(expected_ty)
                     .or_else(|| args.iter().find_map(Self::lit_type));
                 let mut compiled = Vec::with_capacity(args.len());

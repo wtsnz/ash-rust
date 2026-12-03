@@ -383,18 +383,7 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
     let mut calc_defs = Vec::new();
     for c in &def.calculations {
         let name_str = c.ident.to_string();
-        let inner = option_inner(&c.ty).unwrap_or(&c.ty);
-        let ty_tokens = if is_string(inner) {
-            quote! { ::ash_core::AttrType::String }
-        } else if is_integer(inner) {
-            quote! { ::ash_core::AttrType::Integer }
-        } else if is_bool(inner) {
-            quote! { ::ash_core::AttrType::Boolean }
-        } else if is_uuid(inner) {
-            quote! { ::ash_core::AttrType::Uuid }
-        } else {
-            quote! { ::ash_core::AttrType::String }
-        };
+        let ty_tokens = argument_attr_type(&c.ty);
         let dependencies = c.dependencies.as_ref().map(|fields| {
             let fields: Vec<_> = fields.iter().map(ToString::to_string).collect();
             quote! { .dependencies(&[#(#fields),*]) }
@@ -847,7 +836,15 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
         } else if is_uuid(inner) {
             from_inits.push(quote! { #id: ::ash_core::optional_uuid(fields, #name_str)? });
         } else {
-            from_inits.push(quote! { #id: ::ash_core::optional_int(fields, #name_str)? });
+            from_inits.push(quote! {
+                #id: match fields.get(#name_str) {
+                    ::std::option::Option::Some(::ash_core::Value::Null)
+                    | ::std::option::Option::None => ::std::option::Option::None,
+                    ::std::option::Option::Some(v) => {
+                        ::std::option::Option::Some(<#inner as ::ash_core::AshType>::from_value(v)?)
+                    }
+                }
+            });
         }
     }
     for agg in &def.aggregates {
@@ -879,7 +876,15 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
         } else if is_uuid(inner) {
             from_inits.push(quote! { #id: ::ash_core::optional_uuid(fields, #name_str)? });
         } else {
-            from_inits.push(quote! { #id: ::ash_core::optional_int(fields, #name_str)? });
+            from_inits.push(quote! {
+                #id: match fields.get(#name_str) {
+                    ::std::option::Option::Some(::ash_core::Value::Null)
+                    | ::std::option::Option::None => ::std::option::Option::None,
+                    ::std::option::Option::Some(v) => {
+                        ::std::option::Option::Some(<#inner as ::ash_core::AshType>::from_value(v)?)
+                    }
+                }
+            });
         }
     }
     for r in &def.relationships {

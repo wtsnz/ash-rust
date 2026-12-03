@@ -620,6 +620,7 @@ fn plan_update(
                 }
             }
             Change::AtomicUpdate { field, expr } => {
+                crate::expr::check_literal_null_eq(&expr.get().expr)?;
                 let env = TemplateEnv::empty()
                     .with_actor(actor)
                     .with_tenant(tenant)
@@ -837,12 +838,16 @@ fn builtin_conditions(
     validation: &Validation,
     value: Expr,
 ) -> Vec<AtomicCondition> {
-    let text = match &value {
-        Expr::Ref(r) if r.path.is_empty() => resource
-            .attribute(&r.field)
-            .is_some_and(|attr| matches!(attr.ty, AttrType::String | AttrType::CiString)),
-        _ => false,
+    let attr_field = match validation {
+        Validation::Present { field }
+        | Validation::StringLength { field, .. }
+        | Validation::OneOf { field, .. }
+        | Validation::Numericality { field, .. } => Some(*field),
+        Validation::Custom(_) | Validation::Func(_) => None,
     };
+    let text = attr_field
+        .and_then(|field| resource.attribute(field))
+        .is_some_and(|attr| matches!(attr.ty, AttrType::String | AttrType::CiString));
     // Each fails with the validation's own error, as Ash describes it.
     let builtin = *validation;
     let condition = move |fails_when: Expr| {

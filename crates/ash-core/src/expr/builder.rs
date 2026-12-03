@@ -29,10 +29,20 @@ impl Expr {
         matches!(self, Self::Lit(Value::Bool(false)))
     }
 
-    /// The literal value if this expression is a constant `Expr::Lit`.
+    /// The literal value if this expression is a constant `Expr::Lit`, including
+    /// a `Cast` wrapper around a literal that already carries that type (such as a
+    /// filled typed `^arg(...)` template) or `Value::Null`.
     pub fn known(&self) -> Option<&Value> {
         match self {
             Self::Lit(value) => Some(value),
+            Self::Cast { expr, ty } => {
+                let value = expr.known()?;
+                if value_matches_attr_type(value, *ty) {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -348,6 +358,39 @@ impl Expr {
 
     pub fn ilike(self, pattern: impl Into<Expr>) -> Self {
         Self::call(BuiltinFn::ILike, [self, pattern.into()])
+    }
+}
+
+fn value_matches_attr_type(value: &Value, ty: AttrType) -> bool {
+    match (value, ty) {
+        (Value::Null, _) => true,
+        (Value::Bool(_), AttrType::Boolean) => true,
+        (Value::Int(_), AttrType::Integer) => true,
+        (Value::Float(_), AttrType::Float) => true,
+        (Value::Uuid(_), AttrType::Uuid) => true,
+        (
+            Value::String(_),
+            AttrType::String
+            | AttrType::CiString
+            | AttrType::Atom { .. }
+            | AttrType::Date
+            | AttrType::UtcDatetime { .. }
+            | AttrType::Decimal
+            | AttrType::Float
+            | AttrType::Uuid
+            | AttrType::Inet
+            | AttrType::Binary
+            | AttrType::Vector { .. },
+        ) => true,
+        (Value::Array(_), AttrType::Array { .. }) => true,
+        (
+            Value::Map(_),
+            AttrType::Map
+            | AttrType::Embedded(_)
+            | AttrType::TypedMap { .. }
+            | AttrType::Union { .. },
+        ) => true,
+        _ => false,
     }
 }
 
