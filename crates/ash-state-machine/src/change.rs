@@ -1,4 +1,4 @@
-use ash_core::{Atomic, AtomicContext, AtomicExpr, ChangeContext, CustomChange, Result, Value};
+use ash_core::{Atomic, AtomicContext, ChangeContext, CustomChange, Expr, Result, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct TransitionChange {
@@ -28,7 +28,10 @@ impl CustomChange for TransitionChange {
     /// transition's validation checks the state the record is in.
     fn atomic(&self, _ctx: &AtomicContext<'_>) -> Atomic {
         Atomic::Atomic {
-            set: vec![(self.state_attribute.to_string(), AtomicExpr::value(self.target_state))],
+            set: vec![(
+                self.state_attribute.to_string(),
+                Expr::lit(self.target_state),
+            )],
             conditions: Vec::new(),
         }
     }
@@ -66,7 +69,10 @@ impl CustomChange for DefaultStateChange {
         Atomic::Atomic {
             set: vec![(
                 self.state_attribute.to_string(),
-                AtomicExpr::Coalesce(vec![ctx.value_of(self.state_attribute), AtomicExpr::value(self.default_state)]),
+                Expr::coalesce(vec![
+                    ctx.value_of(self.state_attribute),
+                    Expr::lit(self.default_state),
+                ]),
             )],
             conditions: Vec::new(),
         }
