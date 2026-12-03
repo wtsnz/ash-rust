@@ -403,7 +403,13 @@ impl<R: Resource> AuthStrategy<R> {
         ctx.required_transaction(|tx| async move {
             let identity = self.authenticate(&tx, access_token).await?;
             self.token_store(&tx)
-                .revoke_all_for_subject(identity.actor().id)
+                .revoke_all_for_subject(
+                    identity
+                        .actor()
+                        .id
+                        .as_uuid()
+                        .ok_or(AuthError::UserNotFound)?,
+                )
                 .await?;
             Ok(())
         })

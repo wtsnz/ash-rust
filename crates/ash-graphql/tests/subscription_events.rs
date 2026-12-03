@@ -183,7 +183,7 @@ async fn destroy_event_skips_subscribers_who_cannot_read_the_record() {
         .unwrap();
     let mine = Owned::create(&base)
         .title("mine")
-        .owner_id(viewer.id)
+        .owner_id(viewer.id.as_uuid().unwrap())
         .status("open")
         .await
         .unwrap();
@@ -239,13 +239,13 @@ async fn destroy_event_skips_subscribers_whose_filter_excludes_it() {
 
     let open = Owned::create(&base)
         .title("open one")
-        .owner_id(viewer.id)
+        .owner_id(viewer.id.as_uuid().unwrap())
         .status("open")
         .await
         .unwrap();
     let closed = Owned::create(&base)
         .title("closed one")
-        .owner_id(viewer.id)
+        .owner_id(viewer.id.as_uuid().unwrap())
         .status("closed")
         .await
         .unwrap();

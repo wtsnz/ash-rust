@@ -24,7 +24,8 @@ let ctx = runtime.bind(resolved_actor, resolved_tenant);
 let strategy = User::auth_strategy(&runtime);
 ```
 
-`bind` accepts `Option<Actor>` and `Option<String>`. Actor and tenant are private,
+`bind` accepts `Option<Actor>` and `Option<String>`. An actor's `id` is an `ActorId`:
+the primary key of the record it acts as, a UUID, integer or string. Actor and tenant are private,
 immutable members of the context's shared scope. `actor()` and `tenant()` borrow
 them. A request that holds only a context cannot create or replace its identity.
 On an ordinary Runtime, `bootstrap()` is shorthand for the anonymous, tenantless

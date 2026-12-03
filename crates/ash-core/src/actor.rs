@@ -1,25 +1,170 @@
 use std::collections::HashMap;
+use std::fmt;
 
+use serde::Serialize;
 use uuid::Uuid;
 
+use crate::error::{Error, Result};
+use crate::resource::AttrType;
 use crate::value::{ConstValue, Value};
+
+/// An actor's identity: the primary key of the record it acts as, whatever its key type,
+/// as Ash's `^actor(:id)` is. Only scalar keys can identify an actor, so a map, list,
+/// float, boolean or nil can't become one.
+///
+/// Serialized tagged with its type: `{"Int": 1}` and `{"String": "1"}` stay distinct.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub enum ActorId {
+    Uuid(Uuid),
+    Int(i64),
+    String(String),
+}
+
+impl ActorId {
+    pub fn as_uuid(&self) -> Option<Uuid> {
+        match self {
+            Self::Uuid(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        self.clone().into()
+    }
+
+    /// The id as a value of an attribute of type `ty`: `None` where the attribute holds
+    /// another type of key, so a UUID actor relates to no integer column.
+    pub fn value_for(&self, ty: AttrType) -> Option<Value> {
+        match (ty, self) {
+            (AttrType::Uuid, Self::Uuid(id)) => Some(Value::Uuid(*id)),
+            (AttrType::Integer, Self::Int(id)) => Some(Value::Int(*id)),
+            (AttrType::String | AttrType::CiString, Self::String(id)) => {
+                Some(Value::String(id.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads a key of type `ty` from its canonical text, as [`ActorId`]'s `Display`
+    /// writes it: a lowercase hyphenated UUID, a decimal integer without padding, or the
+    /// text itself. `None` for any other spelling or key type.
+    pub fn parse(ty: AttrType, text: &str) -> Option<Self> {
+        let id = match ty {
+            AttrType::Uuid => Self::Uuid(Uuid::parse_str(text).ok()?),
+            AttrType::Integer => Self::Int(text.parse().ok()?),
+            AttrType::String | AttrType::CiString => Self::String(text.to_string()),
+            _ => return None,
+        };
+        (id.to_string() == text).then_some(id)
+    }
+}
+
+impl fmt::Display for ActorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uuid(id) => write!(f, "{id}"),
+            Self::Int(id) => write!(f, "{id}"),
+            Self::String(id) => f.write_str(id),
+        }
+    }
+}
+
+impl From<Uuid> for ActorId {
+    fn from(id: Uuid) -> Self {
+        Self::Uuid(id)
+    }
+}
+
+impl From<i64> for ActorId {
+    fn from(id: i64) -> Self {
+        Self::Int(id)
+    }
+}
+
+macro_rules! actor_id_from_int {
+    ($($t:ty),*) => {$(
+        impl From<$t> for ActorId {
+            fn from(id: $t) -> Self {
+                Self::Int(i64::from(id))
+            }
+        }
+    )*};
+}
+actor_id_from_int!(i8, i16, i32, u8, u16, u32);
+
+impl From<String> for ActorId {
+    fn from(id: String) -> Self {
+        Self::String(id)
+    }
+}
+
+impl From<&str> for ActorId {
+    fn from(id: &str) -> Self {
+        Self::String(id.to_string())
+    }
+}
+
+impl From<ActorId> for Value {
+    fn from(id: ActorId) -> Self {
+        match id {
+            ActorId::Uuid(id) => Value::Uuid(id),
+            ActorId::Int(id) => Value::Int(id),
+            ActorId::String(id) => Value::String(id),
+        }
+    }
+}
+
+/// A record's primary key as an actor id, as [`crate::Resource::pk`] gives it.
+impl TryFrom<Value> for ActorId {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        match value {
+            Value::Uuid(id) => Ok(Self::Uuid(id)),
+            Value::Int(id) => Ok(Self::Int(id)),
+            Value::String(id) => Ok(Self::String(id)),
+            other => Err(Error::TypeMismatch {
+                field: "actor id".into(),
+                expected: "uuid, integer or string".into(),
+                got: other.type_name().into(),
+            }),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Actor {
-    pub id: Uuid,
+    /// The primary key of the record the actor acts as.
+    pub id: ActorId,
     attributes: HashMap<String, Value>,
     system: bool,
 }
 
 impl Actor {
-    pub fn new(id: Uuid) -> Self {
+    pub fn new(id: impl Into<ActorId>) -> Self {
         Self {
-            id,
+            id: id.into(),
             attributes: HashMap::new(),
             system: false,
         }
     }
 
+    /// System authority comes from the private flag alone, never from the id, so no
+    /// actor bound in a request can claim it with any key.
     pub(crate) fn system() -> Self {
         Self {
             system: true,
@@ -41,7 +186,7 @@ impl Actor {
         self.system
     }
 
-    pub(crate) fn cursor_identity(&self) -> (&Uuid, &HashMap<String, Value>) {
+    pub(crate) fn cursor_identity(&self) -> (&ActorId, &HashMap<String, Value>) {
         (&self.id, &self.attributes)
     }
 
@@ -77,5 +222,64 @@ impl Actor {
             (Some(Value::Null), ConstValue::Null) => true,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_of_any_scalar_key_type() {
+        let uuid = Uuid::new_v4();
+        assert_eq!(Actor::new(uuid).id, ActorId::Uuid(uuid));
+        assert_eq!(Actor::new(7_i64).id, ActorId::Int(7));
+        assert_eq!(Actor::new(7_i32).id, ActorId::Int(7));
+        assert_eq!(Actor::new("alice").id, ActorId::String("alice".into()));
+        assert_eq!(ActorId::try_from(Value::Int(7)).unwrap(), ActorId::Int(7));
+        for value in [Value::Null, Value::Bool(true), Value::Float(1.5)] {
+            assert!(ActorId::try_from(value).is_err());
+        }
+    }
+
+    #[test]
+    fn values_only_for_columns_of_the_same_key_type() {
+        let id = ActorId::Int(7);
+        assert_eq!(id.value_for(AttrType::Integer), Some(Value::Int(7)));
+        assert_eq!(id.value_for(AttrType::Uuid), None);
+        assert_eq!(id.value_for(AttrType::String), None);
+        let id = ActorId::Uuid(Uuid::nil());
+        assert_eq!(id.value_for(AttrType::String), None);
+        assert_eq!(id.value_for(AttrType::Integer), None);
+    }
+
+    #[test]
+    fn parses_only_canonical_text() {
+        let uuid = Uuid::new_v4();
+        let text = uuid.to_string();
+        assert_eq!(
+            ActorId::parse(AttrType::Uuid, &text),
+            Some(ActorId::Uuid(uuid))
+        );
+        assert_eq!(ActorId::parse(AttrType::Uuid, &text.to_uppercase()), None);
+        assert_eq!(
+            ActorId::parse(AttrType::Integer, "42"),
+            Some(ActorId::Int(42))
+        );
+        for text in ["042", "+42", " 42", "4.2", ""] {
+            assert_eq!(ActorId::parse(AttrType::Integer, text), None, "{text:?}");
+        }
+        assert_eq!(
+            ActorId::parse(AttrType::String, "042"),
+            Some(ActorId::String("042".into()))
+        );
+        assert_eq!(ActorId::parse(AttrType::Boolean, "true"), None);
+    }
+
+    #[test]
+    fn serializes_tagged_with_its_type() {
+        let int = serde_json::to_string(&ActorId::Int(1)).unwrap();
+        let text = serde_json::to_string(&ActorId::String("1".into())).unwrap();
+        assert_ne!(int, text);
     }
 }

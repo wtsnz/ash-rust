@@ -136,7 +136,7 @@ async fn check_projection<D: DataLayer + Send + Sync + 'static>(runtime: Runtime
     silent(&mut foreign_events).await;
     silent(&mut denied_events).await;
     // A prior owner cannot receive a transfer, and the new owner cannot read its preimage.
-    let new_owner = denied.actor().unwrap().id;
+    let new_owner = denied.actor().unwrap().id.as_uuid().unwrap();
     let moved = written
         .transfer(&writer)
         .owner_id(new_owner)

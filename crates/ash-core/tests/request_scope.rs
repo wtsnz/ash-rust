@@ -295,7 +295,7 @@ async fn system_authority_preserves_identity<D: TransactionSupport>(runtime: Run
         .label("claimed")
         .await
         .unwrap();
-    assert_eq!(claimed.owner, Some(actor.id));
+    assert_eq!(claimed.owner, actor.id.as_uuid());
     // Rebinding a compiler policy identity does not carry system authority with it.
     let ordinary = runtime.bind(system.authorization_actor().cloned(), Some("a".into()));
     assert!(matches!(

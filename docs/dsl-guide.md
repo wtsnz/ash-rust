@@ -479,7 +479,7 @@ let ticket = Ticket::intake(&ctx)
 
 - `change set(field = value);`
 - `change set_new(field = value);`
-- `change relate_actor(field);`
+- `change relate_actor(field);` — sets `field` to the actor's id, the primary key of any type it acts as; the field must have that key's type
 - `change set_from_arg(field, argument_name);` or `change set(field = arg(name));`
 - `change manage_relationship(rel);` or `change manage_relationship(rel, create);` / `manage_relationship(rel, type: create)`
 - `change func(my_fn);` — `fn(&mut ChangeContext<'_>) -> Result<()>`
@@ -489,7 +489,7 @@ let ticket = Ticket::intake(&ctx)
 
 ### Policies
 
-Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names; `is_nil` and `eq` complete attributes and type-check the comparison value.
+Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names, and compare the field with the actor's id (a UUID, integer or string key) as the field's type: an actor with another type of key relates to nothing. `is_nil` and `eq` complete attributes and type-check the comparison value.
 
 ```rust
 actor {

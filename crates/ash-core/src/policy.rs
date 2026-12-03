@@ -117,7 +117,7 @@ pub fn compile_read_filter(
 
     let mut bypass_filters = Vec::new();
     for bp in bypass_policies {
-        let f = policy_to_filter(bp, actor)?;
+        let f = policy_to_filter(resource, bp, actor)?;
         if f == Filter::True {
             return Ok(None);
         }
@@ -133,7 +133,7 @@ pub fn compile_read_filter(
 
     let mut parts = Vec::new();
     for policy in normal_policies {
-        parts.push(policy_to_filter(policy, actor)?);
+        parts.push(policy_to_filter(resource, policy, actor)?);
     }
     let normal_filter = Filter::and(parts);
 
@@ -168,7 +168,7 @@ pub fn authorize_write(
         applicable.into_iter().partition(|p| p.bypass);
 
     for bypass in bypass_policies {
-        if eval_policy(bypass, actor, record)? {
+        if eval_policy(resource, bypass, actor, record)? {
             return Ok(());
         }
     }
@@ -178,39 +178,47 @@ pub fn authorize_write(
     }
 
     for policy in normal_policies {
-        if !eval_policy(policy, actor, record)? {
+        if !eval_policy(resource, policy, actor, record)? {
             return Err(Error::Forbidden);
         }
     }
     Ok(())
 }
 
-fn policy_to_filter(policy: &PolicyDef, actor: Option<&Actor>) -> Result<Filter> {
-    effects_to_filter(policy.checks, actor)
+fn policy_to_filter(
+    resource: &ResourceDef,
+    policy: &PolicyDef,
+    actor: Option<&Actor>,
+) -> Result<Filter> {
+    effects_to_filter(resource, policy.checks, actor)
 }
 
 /// The records `effects` allow `actor`, as a filter: what [`eval_policy_effects`] decides
 /// record by record.
-pub fn effects_to_filter(effects: &[PolicyEffect], actor: Option<&Actor>) -> Result<Filter> {
+pub fn effects_to_filter(
+    resource: &ResourceDef,
+    effects: &[PolicyEffect],
+    actor: Option<&Actor>,
+) -> Result<Filter> {
     let mut forbids = Vec::new();
     let mut authorizes = Vec::new();
 
     for effect in effects {
         match effect {
             PolicyEffect::ForbidIf(check) => {
-                let f = check_to_filter(check, actor)?;
+                let f = check_to_filter(resource, check, actor)?;
                 forbids.push(!f);
             }
             PolicyEffect::ForbidUnless(check) => {
-                let f = check_to_filter(check, actor)?;
+                let f = check_to_filter(resource, check, actor)?;
                 forbids.push(f);
             }
             PolicyEffect::AuthorizeIf(check) => {
-                let f = check_to_filter(check, actor)?;
+                let f = check_to_filter(resource, check, actor)?;
                 authorizes.push(f);
             }
             PolicyEffect::AuthorizeUnless(check) => {
-                let f = check_to_filter(check, actor)?;
+                let f = check_to_filter(resource, check, actor)?;
                 authorizes.push(!f);
             }
         }
@@ -232,6 +240,7 @@ pub fn effects_to_filter(effects: &[PolicyEffect], actor: Option<&Actor>) -> Res
 }
 
 pub fn eval_policy_effects(
+    resource: &ResourceDef,
     effects: &[PolicyEffect],
     actor: Option<&Actor>,
     record: Option<&FieldMap>,
@@ -241,10 +250,10 @@ pub fn eval_policy_effects(
     }
     for effect in effects {
         match effect {
-            PolicyEffect::ForbidIf(check) if eval_check(check, actor, record)? => {
+            PolicyEffect::ForbidIf(check) if eval_check(resource, check, actor, record)? => {
                 return Ok(false);
             }
-            PolicyEffect::ForbidUnless(check) if !eval_check(check, actor, record)? => {
+            PolicyEffect::ForbidUnless(check) if !eval_check(resource, check, actor, record)? => {
                 return Ok(false);
             }
             _ => {}
@@ -256,13 +265,13 @@ pub fn eval_policy_effects(
         match effect {
             PolicyEffect::AuthorizeIf(check) => {
                 has_authorizes = true;
-                if eval_check(check, actor, record)? {
+                if eval_check(resource, check, actor, record)? {
                     return Ok(true);
                 }
             }
             PolicyEffect::AuthorizeUnless(check) => {
                 has_authorizes = true;
-                if !eval_check(check, actor, record)? {
+                if !eval_check(resource, check, actor, record)? {
                     return Ok(true);
                 }
             }
@@ -278,11 +287,12 @@ pub fn eval_policy_effects(
 }
 
 fn eval_policy(
+    resource: &ResourceDef,
     policy: &PolicyDef,
     actor: Option<&Actor>,
     record: Option<&FieldMap>,
 ) -> Result<bool> {
-    eval_policy_effects(policy.checks, actor, record)
+    eval_policy_effects(resource, policy.checks, actor, record)
 }
 
 impl Check {
@@ -346,7 +356,7 @@ pub fn hidden_fields(
         .map(|attr| attr.name)
         .collect();
     for fp in resource.field_policies {
-        if !eval_policy_effects(fp.checks, actor, Some(record))? {
+        if !eval_policy_effects(resource, fp.checks, actor, Some(record))? {
             hidden.push(fp.field);
         }
     }
@@ -420,7 +430,7 @@ fn field_condition_inner(
         .field_policies
         .iter()
         .filter(|policy| policy.field == field)
-        .map(|policy| effects_to_filter(policy.checks, actor))
+        .map(|policy| effects_to_filter(resource, policy.checks, actor))
         .collect::<Result<Vec<_>>>()?;
     if let Some(calc) = resource.calculation(field) {
         let dependencies = calc.validate_dependencies(resource)?;
@@ -572,7 +582,7 @@ pub fn write_filter(
         applicable.into_iter().partition(|p| p.bypass);
     let bypass: Vec<Filter> = bypass_policies
         .into_iter()
-        .map(|policy| policy_to_filter(policy, actor))
+        .map(|policy| policy_to_filter(resource, policy, actor))
         .collect::<Result<_>>()?;
     let normal = if normal_policies.is_empty() {
         Filter::False
@@ -580,7 +590,7 @@ pub fn write_filter(
         Filter::and(
             normal_policies
                 .into_iter()
-                .map(|policy| policy_to_filter(policy, actor))
+                .map(|policy| policy_to_filter(resource, policy, actor))
                 .collect::<Result<Vec<_>>>()?,
         )
     };
@@ -591,7 +601,12 @@ pub fn write_filter(
     })
 }
 
-pub fn check_to_filter(check: &Check, actor: Option<&Actor>) -> Result<Filter> {
+/// `check` as a filter on `resource`'s records, for `actor`.
+pub fn check_to_filter(
+    resource: &ResourceDef,
+    check: &Check,
+    actor: Option<&Actor>,
+) -> Result<Filter> {
     match check {
         Check::Always => Ok(Filter::True),
         Check::ActorPresent => Ok(if actor.is_some() {
@@ -600,7 +615,15 @@ pub fn check_to_filter(check: &Check, actor: Option<&Actor>) -> Result<Filter> {
             Filter::False
         }),
         Check::RelatesToActor { field } => match actor {
-            Some(actor) => Ok(Filter::eq(*field, actor.id)),
+            // The actor relates to records whose field holds its key, compared as the
+            // field's type: an actor with another type of key relates to none.
+            Some(actor) => Ok(match crate::input::field_type(resource, field) {
+                Some(ty) => match actor.id.value_for(ty) {
+                    Some(id) => Filter::eq(*field, id),
+                    None => Filter::False,
+                },
+                None => Filter::eq(*field, actor.id.to_value()),
+            }),
             None => Ok(Filter::False),
         },
         Check::ActorAttributeEquals { attr, value } => {
@@ -615,22 +638,27 @@ pub fn check_to_filter(check: &Check, actor: Option<&Actor>) -> Result<Filter> {
         Check::And(checks) => {
             let parts = checks
                 .iter()
-                .map(|check| check_to_filter(check, actor))
+                .map(|check| check_to_filter(resource, check, actor))
                 .collect::<Result<Vec<_>>>()?;
             Ok(Filter::and(parts))
         }
         Check::Or(checks) => {
             let parts = checks
                 .iter()
-                .map(|check| check_to_filter(check, actor))
+                .map(|check| check_to_filter(resource, check, actor))
                 .collect::<Result<Vec<_>>>()?;
             Ok(Filter::or(parts))
         }
     }
 }
 
-fn eval_check(check: &Check, actor: Option<&Actor>, record: Option<&FieldMap>) -> Result<bool> {
-    let filter = check_to_filter(check, actor)?;
+fn eval_check(
+    resource: &ResourceDef,
+    check: &Check,
+    actor: Option<&Actor>,
+    record: Option<&FieldMap>,
+) -> Result<bool> {
+    let filter = check_to_filter(resource, check, actor)?;
     match record {
         Some(record) => Ok(filter.matches(record)),
         None => Ok(matches!(filter, Filter::True)),
@@ -724,6 +752,18 @@ mod tests {
 
         assert!(filter.matches(&fields! { "owner_id" => owner }));
         assert!(!filter.matches(&fields! { "owner_id" => other }));
+    }
+
+    #[test]
+    fn actor_with_another_key_type_relates_to_nothing() {
+        let owner = Uuid::new_v4();
+        for actor in [Actor::new(7_i64), Actor::new(owner.to_string())] {
+            let filter = compile_read_filter(&THING, &THING.actions[0], Some(&actor))
+                .unwrap()
+                .unwrap();
+            assert_eq!(filter, Filter::False);
+            assert!(!filter.matches(&fields! { "owner_id" => owner }));
+        }
     }
 
     #[test]

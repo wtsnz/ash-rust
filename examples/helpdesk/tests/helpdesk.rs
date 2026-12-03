@@ -315,7 +315,10 @@ async fn manual_intake_skips_data_layer() {
     assert!(Ticket::query(&as_customer).load().await.unwrap().is_empty());
     let stored = intake_get(ticket.id).expect("intake store");
     assert_eq!(stored.subject, "From email");
-    assert_eq!(stored.opener_id, as_customer.actor().unwrap().id);
+    assert_eq!(
+        Some(stored.opener_id),
+        as_customer.actor().unwrap().id.as_uuid()
+    );
 }
 
 #[tokio::test]
