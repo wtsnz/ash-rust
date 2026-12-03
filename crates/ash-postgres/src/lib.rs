@@ -1323,7 +1323,7 @@ impl<'q> RowPlan<'q> {
         for calc_name in &query.calculations {
             if let Some(calc) = resource
                 .calculation(calc_name)
-                .filter(|calc| !calc.expr.is_custom())
+                .filter(|calc| !calc.is_custom())
             {
                 fields.push((calc.name.to_string(), calc.ty, column(calc.name)));
             }

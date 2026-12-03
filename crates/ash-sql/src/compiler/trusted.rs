@@ -1,5 +1,5 @@
 use super::*;
-use ash_core::{DataLayerKind, FragmentPart, ReadLock, SqlFragment};
+use ash_core::{DataLayerKind, FragmentPart, PlanNode, ReadLock, SqlFragment, UnaryOp};
 
 impl<D: SqlDialect> QueryCompiler<'_, D> {
     pub(super) fn data_layer_kind(&self) -> DataLayerKind {
@@ -78,7 +78,7 @@ impl<D: SqlDialect> QueryCompiler<'_, D> {
         inner.limit = None;
         inner.offset = None;
         inner.select = None;
-        let (base, boundary) = split_keyset(query.filter.clone().unwrap_or(Filter::True))?;
+        let (base, boundary) = split_keyset(query.filter.clone().unwrap_or_else(Filter::true_))?;
         inner.filter = Some(base);
         inner.sort = distinct
             .fields
@@ -120,7 +120,7 @@ impl<D: SqlDialect> QueryCompiler<'_, D> {
             "*".into()
         };
         let mut sql = format!("SELECT {items} FROM ({selected}) AS {table}");
-        if boundary != Filter::True {
+        if !boundary.is_true() {
             sql.push_str(" WHERE ");
             sql.push_str(&self.compile_filter(resource, &boundary)?);
         }
@@ -138,35 +138,70 @@ impl<D: SqlDialect> QueryCompiler<'_, D> {
 }
 
 fn split_keyset(filter: Filter) -> Result<(Filter, Filter)> {
-    match filter {
-        Filter::Keyset(inner) => Ok((Filter::True, *inner)),
-        Filter::And(parts) => {
+    let (base, boundary) = split_keyset_expr(filter.into_expr())?;
+    Ok((Filter::from_expr(base), Filter::from_expr(boundary)))
+}
+
+fn split_keyset_expr(expr: Expr) -> Result<(Expr, Expr)> {
+    match expr {
+        Expr::Plan(node) => match *node {
+            PlanNode::Keyset(inner) => Ok((Expr::true_(), inner.inner().clone())),
+            other => Ok((Expr::Plan(Box::new(other)), Expr::true_())),
+        },
+        Expr::And(parts) => {
             let (mut base, mut boundary) = (Vec::new(), Vec::new());
             for part in parts {
-                let (b, p) = split_keyset(part)?;
-                base.push(b);
-                boundary.push(p);
+                let (b, p) = split_keyset_expr(part)?;
+                if b != Expr::true_() {
+                    base.push(b);
+                }
+                if p != Expr::true_() {
+                    boundary.push(p);
+                }
             }
-            Ok((Filter::and(base), Filter::and(boundary)))
+            let base = if base.is_empty() {
+                Expr::true_()
+            } else if base.len() == 1 {
+                base.remove(0)
+            } else {
+                Expr::And(base)
+            };
+            let boundary = if boundary.is_empty() {
+                Expr::true_()
+            } else if boundary.len() == 1 {
+                boundary.remove(0)
+            } else {
+                Expr::And(boundary)
+            };
+            Ok((base, boundary))
         }
-        Filter::Or(parts) => {
+        Expr::Or(parts) => {
             for part in &parts {
-                if split_keyset(part.clone())?.1 != Filter::True {
+                if split_keyset_expr(part.clone())?.1 != Expr::true_() {
                     return Err(Error::Invalid(
                         "distinct_on page boundaries must be conjunctive".into(),
                     ));
                 }
             }
-            Ok((Filter::Or(parts), Filter::True))
+            Ok((Expr::Or(parts), Expr::true_()))
         }
-        Filter::Not(inner) => {
-            if split_keyset(*inner.clone())?.1 != Filter::True {
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } => {
+            if split_keyset_expr((*inner).clone())?.1 != Expr::true_() {
                 return Err(Error::Invalid(
                     "distinct_on page boundaries cannot be negated".into(),
                 ));
             }
-            Ok((Filter::Not(inner), Filter::True))
+            Ok((
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: inner,
+                },
+                Expr::true_(),
+            ))
         }
-        other => Ok((other, Filter::True)),
+        other => Ok((other, Expr::true_())),
     }
 }

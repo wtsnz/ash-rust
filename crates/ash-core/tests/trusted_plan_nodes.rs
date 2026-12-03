@@ -1,6 +1,6 @@
 #[path = "support/trusted_nodes.rs"]
 mod support;
-use ash_core::{ClientExpr, DataLayerKind, Error, FieldMap, Filter, ReadLock, Resource, Runtime};
+use ash_core::{ClientExpr, DataLayerKind, Error, FieldMap, ReadLock, Resource, Runtime};
 use support::*;
 
 #[tokio::test]
@@ -108,11 +108,10 @@ async fn client_expressions_and_json_cannot_supply_sql() {
             .is_err()
     );
     assert_eq!(
-        Filter::DataLayer(match TITLE_MATCH.bind(FieldMap::new()).into_filter() {
-            Filter::DataLayer(node) => node,
-            _ => unreachable!(),
-        })
-        .snapshot_match(&Document::DEF, &FieldMap::new()),
+        TITLE_MATCH
+            .bind(FieldMap::new())
+            .into_filter()
+            .snapshot_match(&Document::DEF, &FieldMap::new()),
         ash_core::FilterMatch::NeedsData
     );
 }

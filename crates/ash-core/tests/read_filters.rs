@@ -142,15 +142,13 @@ static ITEM_DEF: ResourceDef = def!(
             doubled_above_two()
         ))])],
     &[
-        CalculationDef::new(
-            "double_qty",
-            AttrType::Integer,
-            Expr::Mul(&Expr::Field("qty"), &Expr::LitInt(2)),
-        ),
+        CalculationDef::from_expr("double_qty", AttrType::Integer, || {
+            Expr::field("qty").mul(Expr::lit(2_i64))
+        }),
         CalculationDef::with_arguments(
             "plus",
             AttrType::Integer,
-            Expr::Add(&Expr::Field("qty"), &Expr::Arg("extra")),
+            ash_core::ExprSource::Dynamic(|| Expr::field("qty").add(Expr::arg("extra"))),
             &[ArgumentDef::new("extra", AttrType::Integer)],
         ),
     ],

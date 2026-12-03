@@ -863,7 +863,7 @@ async fn test_field_policies<D: TransactionSupport + Clone + 'static>(runtime: &
         Filter::eq("batch_id", batch) & Filter::eq("forbid_only_secret", "top-secret"),
     );
     let found = FieldPolicyDoc::query(&user)
-        .filter(Filter::Client(Box::new(client_eq)))
+        .filter(client_eq.into_filter())
         .all()
         .await
         .unwrap();
@@ -876,7 +876,7 @@ async fn test_field_policies<D: TransactionSupport + Clone + 'static>(runtime: &
         Filter::eq("batch_id", batch) & Filter::is_nil("forbid_only_secret"),
     );
     let nil_rows = FieldPolicyDoc::query(&user)
-        .filter(Filter::Client(Box::new(client_is_nil)))
+        .filter(client_is_nil.into_filter())
         .all()
         .await
         .unwrap();

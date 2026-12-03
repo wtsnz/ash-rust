@@ -22,10 +22,10 @@ static TICKET_ATTRS: &[AttributeDef] = &[
     AttributeDef::optional("priority", AttrType::Integer),
 ];
 
-static TICKET_CALCS: &[CalculationDef] = &[CalculationDef::new(
+static TICKET_CALCS: &[CalculationDef] = &[CalculationDef::from_expr(
     "subject_length",
     AttrType::Integer,
-    Expr::StringLength("subject"),
+    || Expr::field("subject").string_length(),
 )];
 
 static TICKET_IDENTS: &[IdentityDef] = &[IdentityDef::new("unique_subject", &["subject"])];
@@ -119,7 +119,7 @@ fn test_postgres_query_compilation() {
 
     let CompiledSql { sql, params } = compiler.compile_select(&TICKET_DEF, &query).unwrap();
 
-    assert!(sql.contains("WHERE (\"status\" = $1 AND length(\"subject\") > $2)"));
+    assert!(sql.contains("WHERE (\"status\" = $1 AND char_length(\"subject\") > $2)"));
     assert!(sql.contains("LIMIT $3"));
     assert_eq!(params.len(), 3);
 }
@@ -450,20 +450,17 @@ fn test_complex_expressions_compilation() {
     let dialect = PostgresDialect;
     let mut compiler = QueryCompiler::new(&dialect);
 
-    static COND: Expr = Expr::Gt(&Expr::StringLength("subject"), &Expr::LitInt(10));
-    static THEN: Expr = Expr::Upper(&Expr::Field("subject"));
-    static ELSE: Expr = Expr::LitString("short");
-
-    let expr = Expr::IfElse {
-        cond: &COND,
-        then_expr: &THEN,
-        else_expr: &ELSE,
-    };
+    let expr = Expr::if_else(
+        Expr::field("subject").string_length().gt(Expr::lit(10_i64)),
+        Expr::field("subject").upper(),
+        Expr::lit("short"),
+    );
 
     let compiled_expr = compiler.compile_expr(&TICKET_DEF, &expr).unwrap();
     assert!(
-        compiled_expr
-            .contains("CASE WHEN (length(\"subject\") > 10) THEN upper(\"subject\") ELSE $1 END"),
+        compiled_expr.contains(
+            "CASE WHEN (char_length(\"subject\") > $1) THEN upper(\"subject\") ELSE $2 END"
+        ),
         "Got: {}",
         compiled_expr
     );
@@ -681,8 +678,6 @@ fn test_count_compilation() {
     );
 }
 
-static ITEM_NAME: Expr = Expr::Field("name");
-
 static BIN_DEF: ResourceDef = ResourceDef {
     name: "Bin",
     table: "bins",
@@ -712,10 +707,10 @@ static ITEM_DEF: ResourceDef = ResourceDef {
     relationships: &[],
     actions: &[ActionDef::read("read").primary()],
     aggregates: &[],
-    calculations: &[CalculationDef::new(
+    calculations: &[CalculationDef::from_expr(
         "loud_name",
         AttrType::String,
-        Expr::Upper(&ITEM_NAME),
+        || Expr::field("name").upper(),
     )],
     ..FOLDER_DEF
 };

@@ -249,9 +249,9 @@ fn subscription_scope_keys_keep_authority_backend_tenant_and_system_binding() {
 static READ_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 fn current_read() -> ash_core::TrustedExpr {
     ash_core::TrustedExpr::Filter(if READ_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
-        ash_core::Filter::True
+        ash_core::Filter::true_()
     } else {
-        ash_core::Filter::False
+        ash_core::Filter::false_()
     })
 }
 static LIVE_ACTIONS: &[ash_core::ActionDef] = &[

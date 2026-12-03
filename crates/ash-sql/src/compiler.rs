@@ -1,13 +1,22 @@
 mod trusted;
 
 use ash_core::{
-    AggregateDef, AggregateFilter, AggregateKind, AtomicCondition, AtomicExpr, AtomicUpdate,
-    AttrType, CalculationDef, CompiledQuery, Error, Expr, FieldMap, Filter, IdentityDef,
-    KeysetCursor, RelKind, ResourceDef, Result, Sort, Value,
+    AggregateDef, AggregateKind, AtomicCondition, AtomicUpdate, AttrType, BinaryOp, BuiltinFn,
+    CalculationDef, CalculationSource, CompiledQuery, Error, Expr, ExprRef, ExprSource, FieldMap,
+    Filter, IdentityDef, KeysetCursor, PlanNode, RelKind, ResourceDef, Result, Sort, Template,
+    TemplateEnv, UnaryOp, Value,
 };
 
 use crate::dialect::{AggregateStrategy, SqlDialect, TextMatch};
 use crate::param::SqlParam;
+
+/// Whether a compiled SQL expression appears in value position (SELECT/SET/argument)
+/// or boolean predicate position (WHERE/AND/OR/CASE WHEN/FILTER).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlPosition {
+    Value,
+    Predicate,
+}
 
 /// A parameterized SQL statement and its bound parameter values.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +117,7 @@ pub struct QueryCompiler<'a, D: SqlDialect> {
     per_key: Option<String>,
     project_values: bool,
     force_inline_aggregates: bool,
+    calc_stack: Vec<&'static str>,
 }
 
 impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
@@ -127,6 +137,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             per_key: None,
             project_values: false,
             force_inline_aggregates: false,
+            calc_stack: Vec::new(),
         }
     }
 
@@ -137,10 +148,42 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         calc: &CalculationDef,
     ) -> Result<String> {
         calc.validate_dependencies(resource)?;
+        if self.calc_stack.contains(&calc.name) {
+            return Err(Error::Invalid(format!(
+                "cyclic calculation reference `{}` on {}",
+                calc.name, resource.name
+            )));
+        }
+        let src = match calc.source {
+            CalculationSource::Expr(src) => src,
+            CalculationSource::Custom(_) => {
+                return Err(Error::Invalid(
+                    "custom code calculations cannot be directly compiled into SQL".into(),
+                ));
+            }
+        };
+        let raw = src.get();
+        ash_core::check_literal_null_eq(&raw.expr)?;
         let args = self.calc_args.get(calc.name).cloned();
+        let mut env = TemplateEnv::empty()
+            .with_actor(self.actor.as_ref())
+            .with_tenant(self.tenant.as_deref());
+        if let Some(ref args_map) = args {
+            env = env.with_arguments(args_map);
+        }
+        let resolved = src.resolve(&env)?;
         let outer_args = std::mem::replace(&mut self.current_calc_args, args);
         let outer_arguments = std::mem::replace(&mut self.current_calc_arguments, calc.arguments);
-        let compiled = self.compile_expr(resource, &calc.expr);
+        self.calc_stack.push(calc.name);
+        let scope = self.expr_scope.clone();
+        let compiled = self.compile_expr_scoped(
+            resource,
+            &resolved,
+            scope.as_deref(),
+            Some(calc.ty),
+            SqlPosition::Value,
+        );
+        self.calc_stack.pop();
         self.current_calc_args = outer_args;
         self.current_calc_arguments = outer_arguments;
         compiled
@@ -175,15 +218,11 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         resource: &ResourceDef,
         qualifier: Option<&str>,
     ) -> Result<String> {
-        let Some(ash_core::Filter::Eq(attribute, tenant)) =
-            resource.tenant_filter(self.tenant.as_deref())
-        else {
+        let Some(filter) = resource.tenant_filter(self.tenant.as_deref()) else {
             return Ok(String::new());
         };
-        let column = ident(self.dialect, &attribute)?;
-        let column = qualifier.map_or(column.clone(), |table| format!("{table}.{column}"));
-        let p = self.push_param(tenant);
-        Ok(format!(" AND {column} = {p}"))
+        let condition = self.compile_filter_scoped(resource, &filter, qualifier)?;
+        Ok(format!(" AND {condition}"))
     }
 
     /// `resource`'s table as this statement reaches it: in the tenant's schema for a
@@ -237,18 +276,6 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         self.dialect.cast_param(ty, &placeholder)
     }
 
-    fn bind_field(&mut self, resource: &ResourceDef, field: &str, val: Value) -> String {
-        let ty = resource
-            .attribute(field)
-            .map(|attr| attr.ty)
-            .or_else(|| resource.aggregate(field).map(|agg| agg.ty))
-            .or_else(|| resource.calculation(field).map(|calc| calc.ty));
-        match ty {
-            Some(ty) => self.bind_typed(ty, val),
-            None => self.push_param(val),
-        }
-    }
-
     /// Pushes a bound list parameter and returns the dialect placeholder.
     pub fn push_list_param(&mut self, vals: Vec<Value>) -> String {
         self.param_counter += 1;
@@ -267,12 +294,14 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         scope_alias: Option<&str>,
     ) -> Result<String> {
         if let Some(calc) = resource.calculation(field) {
-            // Its fields are the scoped table's, as a filter's are.
-            let outer = std::mem::replace(&mut self.expr_scope, scope_alias.map(str::to_string));
-            let compiled = self.compile_calculation(resource, calc);
-            self.expr_scope = outer;
-            let value = compiled?;
-            self.project_operand(resource, field, scope_alias, value)
+            self.project_operand_with(resource, field, scope_alias, |compiler| {
+                // Its fields are the scoped table's, as a filter's are.
+                let outer =
+                    std::mem::replace(&mut compiler.expr_scope, scope_alias.map(str::to_string));
+                let compiled = compiler.compile_calculation(resource, calc);
+                compiler.expr_scope = outer;
+                compiled
+            })
         } else if let Some(agg) = resource.aggregate(field) {
             // An aggregate is its subquery wherever a filter, sort or keyset refers to it,
             // as AshPostgres writes it: there's no column of that name to refer to.
@@ -280,8 +309,9 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 Some(alias) => alias.to_string(),
                 None => ident(self.dialect, resource.table_name())?,
             };
-            let value = self.compile_aggregate_from(resource, agg, &source)?;
-            self.project_operand(resource, field, scope_alias, value)
+            self.project_operand_with(resource, field, scope_alias, |compiler| {
+                compiler.compile_aggregate_from(resource, agg, &source)
+            })
         } else {
             let col = column(self.dialect, resource, field)?;
             if let Some(alias) = scope_alias {
@@ -292,184 +322,125 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         }
     }
 
-    /// `name`'s column, qualified by the calculation's scope if it has one.
-    fn scoped_column(&self, resource: &ResourceDef, name: &str) -> Result<String> {
-        let col = column(self.dialect, resource, name)?;
-        Ok(match &self.expr_scope {
-            Some(alias) => format!("{alias}.{col}"),
-            None => col,
-        })
+    fn field_type(resource: &ResourceDef, field: &str) -> Option<AttrType> {
+        resource
+            .attribute(field)
+            .map(|attr| attr.ty)
+            .or_else(|| resource.aggregate(field).map(|agg| agg.ty))
+            .or_else(|| resource.calculation(field).map(|calc| calc.ty))
     }
 
-    pub fn compile_expr(&mut self, resource: &ResourceDef, expr: &Expr) -> Result<String> {
+    fn lit_type(expr: &Expr) -> Option<AttrType> {
         match expr {
-            Expr::Fragment(fragment) => {
-                let args = self.current_calc_args.clone().unwrap_or_default();
-                let scope = self.expr_scope.clone();
-                self.compile_fragment(resource, fragment, &args, scope.as_deref())
-            }
-            Expr::Field(name) => self.scoped_column(resource, name),
-            Expr::Arg(name) => {
-                let val = self
-                    .current_calc_args
-                    .as_ref()
-                    .and_then(|args| args.get(*name))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                // Bind with the declared type, so a missing argument is a typed NULL that
-                // Postgres can use in `COALESCE` or arithmetic.
-                match self
-                    .current_calc_arguments
-                    .iter()
-                    .find(|arg| arg.name == *name)
-                {
-                    Some(arg) => Ok(self.bind_typed(arg.ty, val)),
-                    None => Ok(self.push_param(val)),
-                }
-            }
-            Expr::LitInt(n) => Ok(n.to_string()),
-            Expr::LitString(s) => {
-                let p = self.push_param(Value::String((*s).to_string()));
-                Ok(p)
-            }
-            Expr::LitBool(b) => Ok(self.dialect.boolean_literal(*b).to_string()),
-            Expr::Null => Ok("NULL".to_string()),
-            Expr::StringLength(name) => {
-                let col = self.scoped_column(resource, name)?;
-                Ok(format!("length({col})"))
-            }
-            Expr::Length(inner) => {
-                let e = self.compile_expr(resource, inner)?;
-                Ok(format!("length({e})"))
-            }
-            Expr::Lower(inner) => {
-                let e = self.compile_expr(resource, inner)?;
-                Ok(format!("lower({e})"))
-            }
-            Expr::Upper(inner) => {
-                let e = self.compile_expr(resource, inner)?;
-                Ok(format!("upper({e})"))
-            }
-            Expr::Concat(parts) => {
-                let mut compiled = Vec::new();
-                for part in (*parts).iter() {
-                    compiled.push(self.compile_expr(resource, part)?);
-                }
-                Ok(format!("({})", compiled.join(" || ")))
-            }
-            Expr::Coalesce(parts) => {
-                let mut compiled = Vec::new();
-                for part in (*parts).iter() {
-                    compiled.push(self.compile_expr(resource, part)?);
-                }
-                Ok(format!("COALESCE({})", compiled.join(", ")))
-            }
-            Expr::Add(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} + {right})"))
-            }
-            Expr::Sub(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} - {right})"))
-            }
-            Expr::Mul(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} * {right})"))
-            }
-            Expr::Div(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} / {right})"))
-            }
-            Expr::Eq(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} = {right})"))
-            }
-            Expr::Ne(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} <> {right})"))
-            }
-            Expr::Gt(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} > {right})"))
-            }
-            Expr::Gte(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} >= {right})"))
-            }
-            Expr::Lt(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} < {right})"))
-            }
-            Expr::Lte(l, r) => {
-                let left = self.compile_expr(resource, l)?;
-                let right = self.compile_expr(resource, r)?;
-                Ok(format!("({left} <= {right})"))
-            }
-            Expr::IfElse {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                let c = self.compile_expr(resource, cond)?;
-                let t = self.compile_expr(resource, then_expr)?;
-                let e = self.compile_expr(resource, else_expr)?;
-                Ok(format!("(CASE WHEN {c} THEN {t} ELSE {e} END)"))
-            }
-            Expr::Custom(_) => Err(Error::Invalid(
-                "custom code calculations cannot be directly compiled into SQL".into(),
-            )),
+            Expr::Lit(Value::Int(_)) => Some(AttrType::Integer),
+            Expr::Lit(Value::Float(_)) => Some(AttrType::Float),
+            Expr::Lit(Value::Bool(_)) => Some(AttrType::Boolean),
+            Expr::Lit(Value::String(_)) => Some(AttrType::String),
+            Expr::Lit(Value::Uuid(_)) => Some(AttrType::Uuid),
+            _ => None,
         }
     }
 
-    fn compile_text_match(
-        &mut self,
-        resource: &ResourceDef,
-        field: &str,
-        kind: TextMatch,
-        needle: &str,
-        scope_alias: Option<&str>,
-    ) -> Result<String> {
-        self.compile_text_match_with(resource, field, kind, needle, scope_alias, false)
+    fn expr_type(&self, resource: &ResourceDef, expr: &Expr) -> Option<AttrType> {
+        match expr {
+            Expr::Ref(ExprRef { path, field }) if path.is_empty() => {
+                Self::field_type(resource, field)
+            }
+            Expr::Cast { ty, .. } => Some(*ty),
+            Expr::Template(Template::Arg(name)) => self
+                .current_calc_arguments
+                .iter()
+                .find(|arg| arg.name == name)
+                .map(|arg| arg.ty),
+            Expr::Call {
+                func: BuiltinFn::StringLength | BuiltinFn::Length,
+                ..
+            } => Some(AttrType::Integer),
+            Expr::Call {
+                func: BuiltinFn::Lower | BuiltinFn::Upper | BuiltinFn::Trim,
+                args,
+            } => args
+                .first()
+                .and_then(|a| self.expr_type(resource, a))
+                .map(|t| {
+                    if t == AttrType::CiString {
+                        AttrType::CiString
+                    } else {
+                        AttrType::String
+                    }
+                })
+                .or(Some(AttrType::String)),
+            Expr::Call {
+                func: BuiltinFn::Concat | BuiltinFn::StringJoin,
+                ..
+            } => Some(AttrType::String),
+            Expr::Call {
+                func: BuiltinFn::Coalesce,
+                args,
+            } => args.iter().find_map(|a| self.expr_type(resource, a)),
+            Expr::Call {
+                func: BuiltinFn::Now,
+                ..
+            } => Some(AttrType::UTC_DATETIME_USEC),
+            Expr::Call {
+                func: BuiltinFn::Today,
+                ..
+            } => Some(AttrType::Date),
+            Expr::Call {
+                func:
+                    BuiltinFn::Contains
+                    | BuiltinFn::StartsWith
+                    | BuiltinFn::EndsWith
+                    | BuiltinFn::Like
+                    | BuiltinFn::ILike,
+                ..
+            } => Some(AttrType::Boolean),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => self.expr_type(resource, expr),
+            Expr::Unary {
+                op: UnaryOp::Not | UnaryOp::IsNil,
+                ..
+            } => Some(AttrType::Boolean),
+            Expr::Binary {
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
+                left,
+                right,
+            } => self
+                .expr_type(resource, left)
+                .or_else(|| self.expr_type(resource, right)),
+            Expr::Binary {
+                op: BinaryOp::Concat,
+                ..
+            } => Some(AttrType::String),
+            Expr::Binary { .. } | Expr::And(_) | Expr::Or(_) | Expr::Exists { .. } => {
+                Some(AttrType::Boolean)
+            }
+            Expr::If {
+                then_expr,
+                else_expr,
+                ..
+            } => self
+                .expr_type(resource, then_expr)
+                .or_else(|| self.expr_type(resource, else_expr)),
+            Expr::Plan(node) => match node.as_ref() {
+                PlanNode::Projected(p) => self.expr_type(resource, p.inner()),
+                PlanNode::Keyset(_) | PlanNode::Traversal(_) => Some(AttrType::Boolean),
+                PlanNode::Client(_) => None,
+            },
+            _ => None,
+        }
     }
 
-    /// A text filter; `ignore_case` makes it case-insensitive whatever the field's type.
-    fn compile_text_match_with(
-        &mut self,
-        resource: &ResourceDef,
-        field: &str,
-        kind: TextMatch,
-        needle: &str,
-        scope_alias: Option<&str>,
-        ignore_case: bool,
-    ) -> Result<String> {
-        let ty = resource
-            .attribute(field)
-            .map(|attr| attr.ty)
-            .or_else(|| resource.calculation(field).map(|calc| calc.ty));
-        let case_insensitive = match ty {
-            Some(AttrType::CiString) => true,
-            Some(AttrType::String | AttrType::Atom { .. }) | None => false,
-            Some(other) => {
-                return Err(Error::Invalid(format!(
-                    "text filters need a string field, but `{field}` on {} is {other:?}",
-                    resource.name
-                )));
-            }
-        };
-        let case_insensitive = case_insensitive || ignore_case;
-        let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-        let pattern = self.dialect.text_pattern(kind, needle, case_insensitive);
-        let p = self.bind_field(resource, field, Value::String(pattern));
-        Ok(self.dialect.render_text_match(&op, &p, case_insensitive))
+    pub fn compile_expr(&mut self, resource: &ResourceDef, expr: &Expr) -> Result<String> {
+        let scope = self.expr_scope.clone();
+        let sql =
+            self.compile_expr_scoped(resource, expr, scope.as_deref(), None, SqlPosition::Value)?;
+        match self.invalid_param.take() {
+            Some(err) => Err(err),
+            None => Ok(sql),
+        }
     }
 
     pub fn compile_filter(&mut self, resource: &ResourceDef, filter: &Filter) -> Result<String> {
@@ -482,247 +453,808 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         filter: &Filter,
         scope_alias: Option<&str>,
     ) -> Result<String> {
-        let sql = self.compile_filter_node(resource, filter, scope_alias)?;
+        let sql = self.compile_expr_scoped(
+            resource,
+            filter.as_expr(),
+            scope_alias,
+            None,
+            SqlPosition::Predicate,
+        )?;
         match self.invalid_param.take() {
             Some(err) => Err(err),
             None => Ok(sql),
         }
     }
 
-    fn compile_filter_node(
+    /// Single unified expression compiler for filters, calculations, aggregates, policies,
+    /// and atomic updates.
+    pub fn compile_expr_scoped(
         &mut self,
         resource: &ResourceDef,
-        filter: &Filter,
+        expr: &Expr,
         scope_alias: Option<&str>,
+        expected_ty: Option<AttrType>,
+        pos: SqlPosition,
     ) -> Result<String> {
-        match filter {
-            Filter::DataLayer(node) => {
-                self.compile_fragment(resource, node.fragment(), node.parameters(), scope_alias)
-            }
-            Filter::Keyset(inner) => self.compile_filter_node(resource, inner, scope_alias),
-            Filter::True => Ok("1=1".to_string()),
-            Filter::False => Ok("0=1".to_string()),
-            Filter::Eq(field, val) if val.is_null() => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                Ok(format!("{op} IS NULL"))
-            }
-            Filter::Eq(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.bind_field(resource, field, val.clone());
-                Ok(format!("{op} = {p}"))
-            }
-            Filter::Ne(field, val) if val.is_null() => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                Ok(format!("{op} IS NOT NULL"))
-            }
-            Filter::Ne(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.bind_field(resource, field, val.clone());
-                Ok(format!("{op} <> {p}"))
-            }
-            Filter::Gt(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.bind_field(resource, field, val.clone());
-                Ok(format!("{op} > {p}"))
-            }
-            Filter::Gte(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.bind_field(resource, field, val.clone());
-                Ok(format!("{op} >= {p}"))
-            }
-            Filter::Lt(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.bind_field(resource, field, val.clone());
-                Ok(format!("{op} < {p}"))
-            }
-            Filter::Lte(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.bind_field(resource, field, val.clone());
-                Ok(format!("{op} <= {p}"))
-            }
-            Filter::IsNil(field) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                Ok(format!("{op} IS NULL"))
-            }
-            Filter::Has(field, val) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let p = self.push_param(self.dialect.has_param(val.clone()));
-                Ok(self.dialect.render_has(&op, &p))
-            }
-            Filter::Contains(field, needle) => {
-                self.compile_text_match(resource, field, TextMatch::Contains, needle, scope_alias)
-            }
-            Filter::StartsWith(field, needle) => {
-                self.compile_text_match(resource, field, TextMatch::StartsWith, needle, scope_alias)
-            }
-            Filter::EndsWith(field, needle) => {
-                self.compile_text_match(resource, field, TextMatch::EndsWith, needle, scope_alias)
-            }
-            Filter::Like(field, pattern) => {
-                self.compile_text_match(resource, field, TextMatch::Like, pattern, scope_alias)
-            }
-            Filter::ILike(field, pattern) => self.compile_text_match_with(
-                resource,
-                field,
-                TextMatch::Like,
-                pattern,
-                scope_alias,
-                true,
-            ),
-            Filter::In(_field, vals) if vals.is_empty() => Ok("0=1".to_string()),
-            Filter::In(field, vals) => {
-                let op = self.compile_operand_scoped(resource, field, scope_alias)?;
-                let ty = resource
-                    .attribute(field)
-                    .map(|attr| attr.ty)
-                    .or_else(|| resource.aggregate(field).map(|agg| agg.ty))
-                    .or_else(|| resource.calculation(field).map(|calc| calc.ty));
-                if ty == Some(AttrType::Binary) {
-                    // Each value needs decoding, so compare one bound value at a time.
-                    let parts: Vec<String> = vals
-                        .iter()
-                        .map(|val| {
-                            let p = self.bind_field(resource, field, val.clone());
-                            format!("{op} = {p}")
-                        })
-                        .collect();
-                    return Ok(format!("({})", parts.join(" OR ")));
+        match expr {
+            Expr::Lit(val) => match val {
+                Value::Null => match expected_ty {
+                    Some(ty) => Ok(self.bind_typed(ty, Value::Null)),
+                    None => Ok("NULL".to_string()),
+                },
+                Value::Bool(b) => {
+                    if pos == SqlPosition::Predicate {
+                        Ok(if *b { "1=1" } else { "0=1" }.to_string())
+                    } else if let Some(ty) = expected_ty {
+                        Ok(self.bind_typed(ty, Value::Bool(*b)))
+                    } else {
+                        Ok(self.dialect.boolean_literal(*b).to_string())
+                    }
                 }
-                let param = self.push_list_param(vals.clone());
-                let param = match ty {
-                    Some(ty) => self.dialect.cast_list_param(ty, &param),
-                    None => param,
-                };
-                Ok(self.dialect.render_in_list(&op, &param))
+                other => match expected_ty {
+                    Some(ty) => Ok(self.bind_typed(ty, other.clone())),
+                    None => Ok(self.push_param(other.clone())),
+                },
+            },
+            Expr::Ref(ExprRef { path, field }) => {
+                if !path.is_empty() {
+                    return Err(Error::UnsupportedPlanNode {
+                        node: "relationship_path",
+                        data_layer: self.data_layer_kind(),
+                    });
+                }
+                self.compile_operand_scoped(resource, field, scope_alias)
             }
-            Filter::And(parts) => {
-                let mut compiled = Vec::new();
+            Expr::Template(Template::Arg(name)) => {
+                let val = self
+                    .current_calc_args
+                    .as_ref()
+                    .and_then(|args| args.get(name.as_str()))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let ty = self
+                    .current_calc_arguments
+                    .iter()
+                    .find(|arg| arg.name == name)
+                    .map(|arg| arg.ty)
+                    .or(expected_ty);
+                match ty {
+                    Some(ty) => Ok(self.bind_typed(ty, val)),
+                    None => Ok(self.push_param(val)),
+                }
+            }
+            Expr::Template(_) => Err(Error::Invalid(
+                "unfilled expression template reached SQL compiler".into(),
+            )),
+            Expr::Fragment(bound) => {
+                let mut params = self.current_calc_args.clone().unwrap_or_default();
+                for (k, v) in bound.parameters() {
+                    params.insert(k.clone(), v.clone());
+                }
+                self.compile_fragment(resource, bound.fragment(), &params, scope_alias)
+            }
+            Expr::Parent(_) => Err(Error::UnsupportedPlanNode {
+                node: "parent_expr",
+                data_layer: self.data_layer_kind(),
+            }),
+            Expr::Cast { expr, ty } => {
+                if let Expr::Lit(val) = expr.as_ref() {
+                    if val.is_null() {
+                        return Ok(self.dialect.cast_expression(*ty, "NULL"));
+                    }
+                    return Ok(self.bind_typed(*ty, val.clone()));
+                }
+                let inner = self.compile_expr_scoped(
+                    resource,
+                    expr,
+                    scope_alias,
+                    None,
+                    SqlPosition::Value,
+                )?;
+                Ok(self.dialect.cast_expression(*ty, &inner))
+            }
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::IsNil => {
+                    let inner = self.compile_expr_scoped(
+                        resource,
+                        expr,
+                        scope_alias,
+                        None,
+                        SqlPosition::Value,
+                    )?;
+                    if pos == SqlPosition::Predicate {
+                        Ok(format!("{inner} IS NULL"))
+                    } else {
+                        Ok(format!("({inner} IS NULL)"))
+                    }
+                }
+                UnaryOp::Not => {
+                    let inner = self.compile_expr_scoped(
+                        resource,
+                        expr,
+                        scope_alias,
+                        None,
+                        SqlPosition::Predicate,
+                    )?;
+                    Ok(format!("NOT ({inner})"))
+                }
+                UnaryOp::Neg => {
+                    let ty = self.expr_type(resource, expr).or(expected_ty);
+                    let inner = self.compile_expr_scoped(
+                        resource,
+                        expr,
+                        scope_alias,
+                        ty,
+                        SqlPosition::Value,
+                    )?;
+                    Ok(format!("(-({inner}))"))
+                }
+            },
+            Expr::And(parts) => {
+                if parts.is_empty() {
+                    return Ok(if pos == SqlPosition::Predicate {
+                        "1=1".to_string()
+                    } else {
+                        self.dialect.boolean_literal(true).to_string()
+                    });
+                }
+                let mut compiled = Vec::with_capacity(parts.len());
                 for part in parts {
-                    compiled.push(self.compile_filter_scoped(resource, part, scope_alias)?);
+                    compiled.push(self.compile_expr_scoped(
+                        resource,
+                        part,
+                        scope_alias,
+                        None,
+                        SqlPosition::Predicate,
+                    )?);
                 }
                 Ok(format!("({})", compiled.join(" AND ")))
             }
-            Filter::Or(parts) => {
-                let mut compiled = Vec::new();
+            Expr::Or(parts) => {
+                if parts.is_empty() {
+                    return Ok(if pos == SqlPosition::Predicate {
+                        "0=1".to_string()
+                    } else {
+                        self.dialect.boolean_literal(false).to_string()
+                    });
+                }
+                let mut compiled = Vec::with_capacity(parts.len());
                 for part in parts {
-                    compiled.push(self.compile_filter_scoped(resource, part, scope_alias)?);
+                    compiled.push(self.compile_expr_scoped(
+                        resource,
+                        part,
+                        scope_alias,
+                        None,
+                        SqlPosition::Predicate,
+                    )?);
                 }
                 Ok(format!("({})", compiled.join(" OR ")))
             }
-            Filter::Not(part) => {
-                let inner = self.compile_filter_scoped(resource, part, scope_alias)?;
-                Ok(format!("NOT ({inner})"))
+            Expr::Binary { op, left, right } => {
+                self.compile_binary_expr(resource, *op, left, right, scope_alias, expected_ty, pos)
             }
-            Filter::Projected(inner) => {
-                let outer = std::mem::replace(&mut self.project_values, true);
-                let result = self.compile_filter_scoped(resource, inner, scope_alias);
-                self.project_values = outer;
-                result
+            Expr::Call { func, args } => {
+                self.compile_call_expr(resource, *func, args, scope_alias, expected_ty)
             }
-            Filter::Client(_) => Err(Error::Invalid(
-                "client expression requires read planning".into(),
-            )),
-            Filter::Related { .. } => {
+            Expr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.compile_expr_scoped(
+                    resource,
+                    cond,
+                    scope_alias,
+                    None,
+                    SqlPosition::Predicate,
+                )?;
+                let branch_ty = self
+                    .expr_type(resource, then_expr)
+                    .or_else(|| self.expr_type(resource, else_expr))
+                    .or(expected_ty)
+                    .or_else(|| Self::lit_type(then_expr))
+                    .or_else(|| Self::lit_type(else_expr));
+                let t = self.compile_expr_scoped(
+                    resource,
+                    then_expr,
+                    scope_alias,
+                    branch_ty,
+                    SqlPosition::Value,
+                )?;
+                let e = self.compile_expr_scoped(
+                    resource,
+                    else_expr,
+                    scope_alias,
+                    branch_ty,
+                    SqlPosition::Value,
+                )?;
+                if c.starts_with('(') {
+                    Ok(format!("(CASE WHEN {c} THEN {t} ELSE {e} END)"))
+                } else {
+                    Ok(format!("(CASE WHEN ({c}) THEN {t} ELSE {e} END)"))
+                }
+            }
+            Expr::Exists { path, predicate } => {
+                if path.is_empty() {
+                    return Err(Error::Invalid(
+                        "exists requires a non-empty relationship path".into(),
+                    ));
+                }
+                if path.len() > 1 {
+                    return Err(Error::UnsupportedPlanNode {
+                        node: "multi_hop_exists",
+                        data_layer: self.data_layer_kind(),
+                    });
+                }
+                let filter = Filter::related(&path[0], Filter::from_expr((**predicate).clone()));
                 let planned = ash_core::plan_filter(
                     resource,
                     self.actor.as_ref(),
                     self.tenant.as_deref(),
-                    ash_core::TrustedExpr::Filter(filter.clone()),
+                    ash_core::TrustedExpr::Filter(filter),
                 )?;
                 self.compile_filter_scoped(resource, &planned, scope_alias)
             }
-            Filter::Traversal(node) => {
-                let relationship = node.relationship();
-                let filter = node.filter();
-                let rel = resource.relationship(relationship).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "unknown relationship `{relationship}` on {}",
-                        resource.name
-                    ))
-                })?;
-                let dest_res = (rel.destination)();
-                self.alias_counter += 1;
-                let dest_alias = format!("rel_{}_{}", dest_res.table_name(), self.alias_counter);
-                let dest_table = self.table(dest_res)?;
-                let outer_scope = scope_alias
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| ident(self.dialect, resource.table_name()).unwrap());
-                let join_sql = relationship_equalities(
-                    self.dialect,
-                    &dest_alias,
-                    dest_res,
-                    &outer_scope,
+            Expr::Plan(node) => match node.as_ref() {
+                PlanNode::Client(_) => Err(Error::Invalid(
+                    "client expression requires read planning".into(),
+                )),
+                PlanNode::Keyset(inner) => self.compile_expr_scoped(
                     resource,
-                    rel,
-                )?;
-                let mut inner_sql =
-                    self.compile_filter_scoped(dest_res, filter, Some(&dest_alias))?;
+                    inner.inner(),
+                    scope_alias,
+                    None,
+                    SqlPosition::Predicate,
+                ),
+                PlanNode::Projected(inner) => {
+                    let outer = std::mem::replace(&mut self.project_values, true);
+                    let result = self.compile_expr_scoped(
+                        resource,
+                        inner.inner(),
+                        scope_alias,
+                        expected_ty,
+                        pos,
+                    );
+                    self.project_values = outer;
+                    result
+                }
+                PlanNode::Traversal(node) => self.compile_traversal(resource, node, scope_alias),
+            },
+            _ => Err(Error::Invalid(format!(
+                "unsupported expression node in SQL compiler: {expr:?}"
+            ))),
+        }
+    }
 
-                match rel.kind {
-                    RelKind::ManyToMany => {
-                        let through_fn = rel.through.ok_or_else(|| {
-                            Error::Invalid(format!(
-                                "many_to_many relationship `{}` on `{}` requires through join resource",
-                                rel.name, resource.name
-                            ))
-                        })?;
-                        let through_res = through_fn();
-                        self.alias_counter += 1;
-                        let join_alias = format!(
-                            "rel_join_{}_{}",
-                            through_res.table_name(),
-                            self.alias_counter
-                        );
-                        let through_table = self.table(through_res)?;
-                        let outer_col = column(self.dialect, resource, rel.source_attribute)?;
-                        let dest_col = column(self.dialect, dest_res, rel.destination_attribute)?;
-                        let source_on_join = column(
-                            self.dialect,
-                            through_res,
-                            rel.source_attribute_on_join_resource
-                                .unwrap_or(rel.source_attribute),
-                        )?;
-                        let dest_on_join = column(
-                            self.dialect,
-                            through_res,
-                            rel.destination_attribute_on_join_resource
-                                .unwrap_or(rel.destination_attribute),
-                        )?;
-                        if let Some(join) = node.join_filter() {
-                            let join_sql =
-                                self.compile_filter_scoped(through_res, join, Some(&join_alias))?;
-                            inner_sql = format!("{inner_sql} AND {join_sql}");
-                        }
-                        Ok(format!(
-                            "EXISTS (SELECT 1 FROM {dest_table} AS {dest_alias} INNER JOIN {through_table} AS {join_alias} ON {dest_alias}.{dest_col} = {join_alias}.{dest_on_join} WHERE {join_alias}.{source_on_join} = {outer_scope}.{outer_col} AND {inner_sql})"
-                        ))
+    #[allow(clippy::too_many_arguments)]
+    fn compile_binary_expr(
+        &mut self,
+        resource: &ResourceDef,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        scope_alias: Option<&str>,
+        expected_ty: Option<AttrType>,
+        pos: SqlPosition,
+    ) -> Result<String> {
+        match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Lte
+            | BinaryOp::Gt
+            | BinaryOp::Gte => {
+                let ty = self
+                    .expr_type(resource, left)
+                    .or_else(|| self.expr_type(resource, right));
+                let l =
+                    self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
+                let r =
+                    self.compile_expr_scoped(resource, right, scope_alias, ty, SqlPosition::Value)?;
+                let sym = match op {
+                    BinaryOp::Eq => "=",
+                    BinaryOp::Ne => "<>",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Lte => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Gte => ">=",
+                    _ => unreachable!(),
+                };
+                if pos == SqlPosition::Predicate {
+                    Ok(format!("{l} {sym} {r}"))
+                } else {
+                    Ok(format!("({l} {sym} {r})"))
+                }
+            }
+            BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+                let ty = self
+                    .expr_type(resource, left)
+                    .or_else(|| self.expr_type(resource, right));
+                let l =
+                    self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
+                let r =
+                    self.compile_expr_scoped(resource, right, scope_alias, ty, SqlPosition::Value)?;
+                if op == BinaryOp::IsDistinctFrom {
+                    Ok(self.dialect.render_distinct_from(&l, &r))
+                } else {
+                    Ok(self.dialect.render_not_distinct_from(&l, &r))
+                }
+            }
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                let l_ty = self.expr_type(resource, left);
+                let r_ty = self.expr_type(resource, right);
+                for operand_ty in [l_ty, r_ty].into_iter().flatten() {
+                    if matches!(operand_ty, AttrType::String | AttrType::CiString) {
+                        return Err(Error::TypeMismatch {
+                            field: "arithmetic".into(),
+                            expected: "numeric".into(),
+                            got: format!("{operand_ty:?}"),
+                        });
                     }
-                    RelKind::BelongsTo | RelKind::HasMany | RelKind::HasOne => Ok(format!(
-                        "EXISTS (SELECT 1 FROM {dest_table} AS {dest_alias} WHERE {join_sql} AND {inner_sql})"
-                    )),
+                }
+                let ty = l_ty.or(r_ty).or(expected_ty);
+                let l =
+                    self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
+                let r =
+                    self.compile_expr_scoped(resource, right, scope_alias, ty, SqlPosition::Value)?;
+                match op {
+                    BinaryOp::Add => Ok(format!("({l} + {r})")),
+                    BinaryOp::Sub => Ok(format!("({l} - {r})")),
+                    BinaryOp::Mul => Ok(format!("({l} * {r})")),
+                    BinaryOp::Div => Ok(format!("({l} / NULLIF({r}, 0))")),
+                    BinaryOp::Rem => Ok(format!("({l} % NULLIF({r}, 0))")),
+                    _ => unreachable!(),
+                }
+            }
+            BinaryOp::Concat => {
+                let l = self.compile_expr_scoped(
+                    resource,
+                    left,
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                let r = self.compile_expr_scoped(
+                    resource,
+                    right,
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                Ok(format!("({l} || {r})"))
+            }
+            BinaryOp::In => self.compile_in_expr(resource, left, right, scope_alias, pos),
+            BinaryOp::Has => {
+                let op_sql = self.compile_expr_scoped(
+                    resource,
+                    left,
+                    scope_alias,
+                    None,
+                    SqlPosition::Value,
+                )?;
+                match right {
+                    Expr::Lit(Value::Null) => Ok("NULL".to_string()),
+                    Expr::Lit(val) => {
+                        let p = self.push_param(self.dialect.has_param(val.clone()));
+                        Ok(self.dialect.render_has(&op_sql, &p))
+                    }
+                    other => {
+                        let r_sql = self.compile_expr_scoped(
+                            resource,
+                            other,
+                            scope_alias,
+                            None,
+                            SqlPosition::Value,
+                        )?;
+                        if self.dialect.name() == "postgres" {
+                            Ok(format!(
+                                "(SELECT CASE WHEN __a IS NULL OR __b IS NULL THEN NULL ELSE (__a @> jsonb_build_array(__b)) END FROM (SELECT ({op_sql}) AS __a, ({r_sql}) AS __b) AS __t)"
+                            ))
+                        } else {
+                            Ok(format!(
+                                "(SELECT CASE WHEN __a IS NULL OR __b IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(__a) WHERE json_each.value = __b) END FROM (SELECT ({op_sql}) AS __a, ({r_sql}) AS __b))"
+                            ))
+                        }
+                    }
                 }
             }
         }
     }
 
-    pub fn compile_aggregate_filter(
+    fn compile_in_expr(
         &mut self,
-        target_alias: &str,
-        filter: &Option<AggregateFilter>,
+        resource: &ResourceDef,
+        left: &Expr,
+        right: &Expr,
+        scope_alias: Option<&str>,
+        pos: SqlPosition,
     ) -> Result<String> {
-        match filter {
-            None => Ok(String::new()),
-            Some(AggregateFilter::Eq(field, val)) => {
-                let col = ident(self.dialect, field)?;
-                let p = self.push_param(Value::from(*val));
-                Ok(format!(" AND {target_alias}.{col} = {p}"))
+        let vals: Vec<Value> = match right {
+            Expr::Lit(Value::Array(vals)) => vals.clone(),
+            Expr::Lit(Value::Null) => return Ok("NULL".to_string()),
+            other => {
+                return Err(Error::Invalid(format!(
+                    "`in` right-hand side must be a list, got {other:?}"
+                )));
             }
-            Some(AggregateFilter::Ne(field, val)) => {
-                let col = ident(self.dialect, field)?;
-                let p = self.push_param(Value::from(*val));
-                Ok(format!(" AND {target_alias}.{col} <> {p}"))
+        };
+        if vals.is_empty() {
+            return Ok(if pos == SqlPosition::Predicate {
+                "0=1".to_string()
+            } else {
+                self.dialect.boolean_literal(false).to_string()
+            });
+        }
+        let ty = self.expr_type(resource, left);
+        let op_sql =
+            self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
+        let has_null = vals.iter().any(Value::is_null);
+
+        if ty == Some(AttrType::Binary) {
+            let mut parts = Vec::with_capacity(vals.len());
+            for val in &vals {
+                let rhs = if val.is_null() {
+                    "NULL".to_string()
+                } else {
+                    self.bind_typed(AttrType::Binary, val.clone())
+                };
+                parts.push(format!("{op_sql} = {rhs}"));
+            }
+            return Ok(format!("({})", parts.join(" OR ")));
+        }
+
+        if !has_null {
+            let param = self.push_list_param(vals);
+            let param = match ty {
+                Some(ty) => self.dialect.cast_list_param(ty, &param),
+                None => param,
+            };
+            return Ok(self.dialect.render_in_list(&op_sql, &param));
+        }
+
+        // List with NULL elements: emit explicit SQL `IN (a, b, ...)`
+        // so 3VL semantics (e.g. `2 IN (1, NULL) -> NULL`, `NOT (2 IN (1, NULL)) -> NULL`)
+        // match across Postgres, SQLite, and Memory.
+        let mut rendered = Vec::with_capacity(vals.len());
+        for val in &vals {
+            if val.is_null() {
+                rendered.push("NULL".to_string());
+            } else {
+                let p = match ty {
+                    Some(ty) => self.bind_typed(ty, val.clone()),
+                    None => self.push_param(val.clone()),
+                };
+                rendered.push(p);
             }
         }
+        if pos == SqlPosition::Predicate {
+            Ok(format!("{op_sql} IN ({})", rendered.join(", ")))
+        } else {
+            Ok(format!("({op_sql} IN ({}))", rendered.join(", ")))
+        }
+    }
+
+    fn compile_call_expr(
+        &mut self,
+        resource: &ResourceDef,
+        func: BuiltinFn,
+        args: &[Expr],
+        scope_alias: Option<&str>,
+        expected_ty: Option<AttrType>,
+    ) -> Result<String> {
+        let expect_arity = |min: usize, max: usize| -> Result<()> {
+            if args.len() < min || args.len() > max {
+                return Err(Error::Invalid(format!(
+                    "{func:?} expects {min}..={max} argument(s), got {}",
+                    args.len()
+                )));
+            }
+            Ok(())
+        };
+        match func {
+            BuiltinFn::Lower => {
+                expect_arity(1, 1)?;
+                let e = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                Ok(format!("lower({e})"))
+            }
+            BuiltinFn::Upper => {
+                expect_arity(1, 1)?;
+                let e = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                Ok(format!("upper({e})"))
+            }
+            BuiltinFn::Trim => {
+                expect_arity(1, 1)?;
+                let e = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                Ok(self.dialect.render_trim(&e))
+            }
+            BuiltinFn::StringLength => {
+                expect_arity(1, 1)?;
+                let e = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                Ok(self.dialect.render_string_length(&e))
+            }
+            BuiltinFn::Length => {
+                expect_arity(1, 1)?;
+                let is_array = matches!(
+                    self.expr_type(resource, &args[0]),
+                    Some(AttrType::Array { .. })
+                );
+                let e = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    if is_array {
+                        None
+                    } else {
+                        Some(AttrType::String)
+                    },
+                    SqlPosition::Value,
+                )?;
+                if is_array {
+                    Ok(self.dialect.render_array_length(&e))
+                } else {
+                    Ok(self.dialect.render_string_length(&e))
+                }
+            }
+            BuiltinFn::Concat => {
+                expect_arity(1, usize::MAX)?;
+                let mut compiled = Vec::with_capacity(args.len());
+                for part in args {
+                    compiled.push(self.compile_expr_scoped(
+                        resource,
+                        part,
+                        scope_alias,
+                        Some(AttrType::String),
+                        SqlPosition::Value,
+                    )?);
+                }
+                Ok(format!("({})", compiled.join(" || ")))
+            }
+            BuiltinFn::StringJoin => {
+                expect_arity(1, usize::MAX)?;
+                let sep = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    Some(AttrType::String),
+                    SqlPosition::Value,
+                )?;
+                let mut items = Vec::with_capacity(args.len().saturating_sub(1));
+                for item in &args[1..] {
+                    items.push(self.compile_expr_scoped(
+                        resource,
+                        item,
+                        scope_alias,
+                        Some(AttrType::String),
+                        SqlPosition::Value,
+                    )?);
+                }
+                Ok(self.dialect.render_string_join(&sep, &items))
+            }
+            BuiltinFn::Coalesce => {
+                expect_arity(1, usize::MAX)?;
+                let ty = args
+                    .iter()
+                    .find_map(|a| self.expr_type(resource, a))
+                    .or(expected_ty)
+                    .or_else(|| args.iter().find_map(Self::lit_type));
+                let mut compiled = Vec::with_capacity(args.len());
+                for part in args {
+                    compiled.push(self.compile_expr_scoped(
+                        resource,
+                        part,
+                        scope_alias,
+                        ty,
+                        SqlPosition::Value,
+                    )?);
+                }
+                Ok(format!("COALESCE({})", compiled.join(", ")))
+            }
+            BuiltinFn::Contains
+            | BuiltinFn::StartsWith
+            | BuiltinFn::EndsWith
+            | BuiltinFn::Like
+            | BuiltinFn::ILike => {
+                expect_arity(2, 2)?;
+                let ty = self.expr_type(resource, &args[0]);
+                let case_insensitive = match ty {
+                    Some(AttrType::CiString) => true,
+                    Some(AttrType::String | AttrType::Atom { .. }) | None => false,
+                    Some(other) => {
+                        return Err(Error::Invalid(format!(
+                            "text filters need a string field, but operand on {} is {other:?}",
+                            resource.name
+                        )));
+                    }
+                };
+                let case_insensitive = case_insensitive || matches!(func, BuiltinFn::ILike);
+                let kind = match func {
+                    BuiltinFn::Contains => TextMatch::Contains,
+                    BuiltinFn::StartsWith => TextMatch::StartsWith,
+                    BuiltinFn::EndsWith => TextMatch::EndsWith,
+                    BuiltinFn::Like | BuiltinFn::ILike => TextMatch::Like,
+                    _ => unreachable!(),
+                };
+                let op = self.compile_expr_scoped(
+                    resource,
+                    &args[0],
+                    scope_alias,
+                    ty.or(Some(AttrType::String)),
+                    SqlPosition::Value,
+                )?;
+                if let Expr::Lit(Value::String(needle)) = &args[1] {
+                    let pattern = self.dialect.text_pattern(kind, needle, case_insensitive);
+                    let p = match ty {
+                        Some(ty) => self.bind_typed(ty, Value::String(pattern)),
+                        None => self.push_param(Value::String(pattern)),
+                    };
+                    Ok(self.dialect.render_text_match(&op, &p, case_insensitive))
+                } else {
+                    let needle_sql = self.compile_expr_scoped(
+                        resource,
+                        &args[1],
+                        scope_alias,
+                        Some(AttrType::String),
+                        SqlPosition::Value,
+                    )?;
+                    Ok(self.dialect.render_dynamic_text_match(
+                        &op,
+                        &needle_sql,
+                        kind,
+                        case_insensitive,
+                    ))
+                }
+            }
+            BuiltinFn::Now => {
+                expect_arity(0, 0)?;
+                let now = ash_core::AshType::to_value(&ash_core::UtcDateTimeUsec::now());
+                Ok(self.bind_typed(AttrType::UTC_DATETIME_USEC, now))
+            }
+            BuiltinFn::Today => {
+                expect_arity(0, 0)?;
+                let now_str = ash_core::UtcDateTimeUsec::now().to_string();
+                let today = Value::String(now_str[..10].to_string());
+                Ok(self.bind_typed(AttrType::Date, today))
+            }
+            _ => Err(Error::Invalid(format!(
+                "unsupported builtin function in SQL compiler: {func:?}"
+            ))),
+        }
+    }
+
+    fn compile_traversal(
+        &mut self,
+        resource: &ResourceDef,
+        node: &ash_core::Traversal,
+        scope_alias: Option<&str>,
+    ) -> Result<String> {
+        let relationship = node.relationship();
+        let filter = node.filter();
+        let rel = resource.relationship(relationship).ok_or_else(|| {
+            Error::Invalid(format!(
+                "unknown relationship `{relationship}` on {}",
+                resource.name
+            ))
+        })?;
+        let dest_res = (rel.destination)();
+        self.alias_counter += 1;
+        let dest_alias = format!("rel_{}_{}", dest_res.table_name(), self.alias_counter);
+        let dest_table = self.table(dest_res)?;
+        let outer_scope = scope_alias
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| ident(self.dialect, resource.table_name()).unwrap());
+        let join_sql = relationship_equalities(
+            self.dialect,
+            &dest_alias,
+            dest_res,
+            &outer_scope,
+            resource,
+            rel,
+        )?;
+        let mut inner_sql = self.compile_expr_scoped(
+            dest_res,
+            filter,
+            Some(&dest_alias),
+            None,
+            SqlPosition::Predicate,
+        )?;
+
+        match rel.kind {
+            RelKind::ManyToMany => {
+                let through_fn = rel.through.ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "many_to_many relationship `{}` on `{}` requires through join resource",
+                        rel.name, resource.name
+                    ))
+                })?;
+                let through_res = through_fn();
+                self.alias_counter += 1;
+                let join_alias = format!(
+                    "rel_join_{}_{}",
+                    through_res.table_name(),
+                    self.alias_counter
+                );
+                let through_table = self.table(through_res)?;
+                let outer_col = column(self.dialect, resource, rel.source_attribute)?;
+                let dest_col = column(self.dialect, dest_res, rel.destination_attribute)?;
+                let source_on_join = column(
+                    self.dialect,
+                    through_res,
+                    rel.source_attribute_on_join_resource
+                        .unwrap_or(rel.source_attribute),
+                )?;
+                let dest_on_join = column(
+                    self.dialect,
+                    through_res,
+                    rel.destination_attribute_on_join_resource
+                        .unwrap_or(rel.destination_attribute),
+                )?;
+                if let Some(join) = node.join_filter() {
+                    let join_sql = self.compile_expr_scoped(
+                        through_res,
+                        join,
+                        Some(&join_alias),
+                        None,
+                        SqlPosition::Predicate,
+                    )?;
+                    inner_sql = format!("{inner_sql} AND {join_sql}");
+                }
+                Ok(format!(
+                    "EXISTS (SELECT 1 FROM {dest_table} AS {dest_alias} INNER JOIN {through_table} AS {join_alias} ON {dest_alias}.{dest_col} = {join_alias}.{dest_on_join} WHERE {join_alias}.{source_on_join} = {outer_scope}.{outer_col} AND {inner_sql})"
+                ))
+            }
+            RelKind::BelongsTo | RelKind::HasMany | RelKind::HasOne => Ok(format!(
+                "EXISTS (SELECT 1 FROM {dest_table} AS {dest_alias} WHERE {join_sql} AND {inner_sql})"
+            )),
+        }
+    }
+
+    fn compile_agg_filter_expr(
+        &mut self,
+        dest: &ResourceDef,
+        target_alias: &str,
+        filter: Option<ExprSource>,
+    ) -> Result<Option<String>> {
+        let Some(src) = filter else {
+            return Ok(None);
+        };
+        let raw = src.get();
+        ash_core::check_literal_null_eq(&raw.expr)?;
+        let env = TemplateEnv::empty()
+            .with_actor(self.actor.as_ref())
+            .with_tenant(self.tenant.as_deref());
+        let resolved = src.resolve(&env)?;
+        let compiled = self.compile_expr_scoped(
+            dest,
+            &resolved,
+            Some(target_alias),
+            None,
+            SqlPosition::Predicate,
+        )?;
+        Ok(Some(compiled))
     }
 
     /// The aggregate's own filter plus the primary-read filters of the destination and,
@@ -734,7 +1266,10 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         agg: &AggregateDef,
         join: Option<(&'static ResourceDef, &str)>,
     ) -> Result<String> {
-        let mut sql = self.compile_aggregate_filter(dest_alias, &agg.filter)?;
+        let mut sql = match self.compile_agg_filter_expr(dest, dest_alias, agg.filter)? {
+            Some(cond) => format!(" AND {cond}"),
+            None => String::new(),
+        };
         if let Some(compiled) = self.compile_related_read_filter(dest, dest_alias)? {
             sql.push_str(&format!(" AND {compiled}"));
         }
@@ -757,7 +1292,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
     ) -> Result<Option<String>> {
         let filter =
             ash_core::related_read_filter(resource, self.actor.as_ref(), self.tenant.as_deref())?;
-        if filter == Filter::True {
+        if filter.is_true() {
             return Ok(None);
         }
         let outer = std::mem::replace(&mut self.project_values, false);
@@ -768,24 +1303,27 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         compiled
     }
 
-    fn project_operand(
+    fn project_operand_with(
         &mut self,
         resource: &ResourceDef,
         field: &str,
         alias: Option<&str>,
-        value: String,
+        build_value: impl FnOnce(&mut Self) -> Result<String>,
     ) -> Result<String> {
         if self.project_values
             && let Some(condition) =
                 ash_core::field_read_condition(resource, field, self.actor.as_ref())?
         {
-            // Policy conditions inspect intact operands, not projected references.
+            // Policy conditions inspect intact operands, not projected references,
+            // and compile BEFORE `build_value` so positional (`?`) parameters match SQL order.
             let outer = std::mem::replace(&mut self.project_values, false);
             let condition = self.compile_filter_scoped(resource, &condition, alias);
             self.project_values = outer;
-            return Ok(format!("CASE WHEN {} THEN {value} END", condition?));
+            let condition = condition?;
+            let value = build_value(self)?;
+            return Ok(format!("CASE WHEN {condition} THEN {value} END"));
         }
-        Ok(value)
+        build_value(self)
     }
 
     fn projected_source(
@@ -795,14 +1333,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         alias: &str,
     ) -> Result<String> {
         let outer = std::mem::replace(&mut self.project_values, true);
-        let value = self.compile_operand_scoped(resource, field, Some(alias));
-        let result = value.and_then(|value| {
-            if resource.attribute(field).is_some() {
-                self.project_operand(resource, field, Some(alias), value)
-            } else {
-                Ok(value)
-            }
-        });
+        let result = if resource.attribute(field).is_some() {
+            self.project_operand_with(resource, field, Some(alias), |compiler| {
+                compiler.compile_operand_scoped(resource, field, Some(alias))
+            })
+        } else {
+            self.compile_operand_scoped(resource, field, Some(alias))
+        };
         self.project_values = outer;
         result
     }
@@ -988,16 +1525,17 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
 
     /// What `sort` orders by: its field, or null where its guard doesn't hold.
     fn sort_operand(&mut self, resource: &ResourceDef, sort: &Sort) -> Result<String> {
+        let condition = match &sort.guard {
+            None => None,
+            Some(guard) => Some(self.compile_filter(resource, guard)?),
+        };
         let outer = std::mem::replace(&mut self.project_values, sort.projected);
         let compiled = self.compile_operand(resource, &sort.field);
         self.project_values = outer;
         let col = compiled?;
-        match &sort.guard {
+        match condition {
             None => Ok(col),
-            Some(guard) => {
-                let condition = self.compile_filter(resource, guard)?;
-                Ok(format!("CASE WHEN {condition} THEN {col} END"))
-            }
+            Some(condition) => Ok(format!("CASE WHEN {condition} THEN {col} END")),
         }
     }
 
@@ -1144,7 +1682,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 ))
             })?;
             // Only Rust computes this, from the record once it's read.
-            if calc.expr.is_custom() {
+            if calc.is_custom() {
                 continue;
             }
             let expr_sql = self.select_calculation(resource, calc, query)?;
@@ -1270,7 +1808,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 ))
             })?;
             // Only Rust computes this, from the record once it's read.
-            if calc.expr.is_custom() {
+            if calc.is_custom() {
                 continue;
             }
             let expr_sql = self.select_calculation(resource, calc, query)?;
@@ -1395,8 +1933,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         // What each aggregate computes, over the relationship's rows.
         let mut computed = Vec::new();
         for agg in aggs {
-            let filter = self.compile_aggregate_filter(&dest_alias, &agg.filter)?;
-            let filter = match filter.strip_prefix(" AND ") {
+            let filter = match self.compile_agg_filter_expr(dest, &dest_alias, agg.filter)? {
                 Some(condition) => format!(" FILTER (WHERE {condition})"),
                 None => String::new(),
             };
@@ -1685,194 +2222,6 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         Ok(CompiledSql::new(sql, self.params.clone()))
     }
 
-    /// The type a value compared with, or set to the result of, `expr` takes.
-    fn atomic_type(resource: &ResourceDef, expr: &AtomicExpr) -> Option<AttrType> {
-        match expr {
-            AtomicExpr::Field(name) => resource.attribute(name).map(|attr| attr.ty),
-            AtomicExpr::StringLength(_) => Some(AttrType::Integer),
-            AtomicExpr::Trim(inner) => Self::atomic_type(resource, inner),
-            AtomicExpr::Add(a, b)
-            | AtomicExpr::Sub(a, b)
-            | AtomicExpr::Mul(a, b)
-            | AtomicExpr::Div(a, b) => {
-                Self::atomic_type(resource, a).or_else(|| Self::atomic_type(resource, b))
-            }
-            AtomicExpr::Lower(_) | AtomicExpr::Upper(_) | AtomicExpr::Concat(_) => {
-                Some(AttrType::String)
-            }
-            AtomicExpr::Coalesce(items) => {
-                items.iter().find_map(|e| Self::atomic_type(resource, e))
-            }
-            AtomicExpr::If {
-                then, otherwise, ..
-            } => {
-                Self::atomic_type(resource, then).or_else(|| Self::atomic_type(resource, otherwise))
-            }
-            _ => None,
-        }
-    }
-
-    /// SQL for an atomic update's expression, over the resource's table. A value takes
-    /// `ty`, the type of what it's compared with or set to.
-    pub fn compile_atomic_expr(
-        &mut self,
-        resource: &ResourceDef,
-        expr: &AtomicExpr,
-        ty: Option<AttrType>,
-    ) -> Result<String> {
-        let typed = |a: &AtomicExpr, b: &AtomicExpr| {
-            Self::atomic_type(resource, a).or_else(|| Self::atomic_type(resource, b))
-        };
-        Ok(match expr {
-            AtomicExpr::Value(value) => match ty {
-                Some(ty) => self.bind_typed(ty, value.clone()),
-                None => self.push_param(value.clone()),
-            },
-            AtomicExpr::Field(name) => {
-                if resource.attribute(name).is_none() {
-                    return Err(Error::Invalid(format!(
-                        "unknown attribute `{name}` on {}",
-                        resource.name
-                    )));
-                }
-                ident(self.dialect, name)?
-            }
-            AtomicExpr::Add(a, b)
-            | AtomicExpr::Sub(a, b)
-            | AtomicExpr::Mul(a, b)
-            | AtomicExpr::Div(a, b) => {
-                let op = match expr {
-                    AtomicExpr::Add(..) => "+",
-                    AtomicExpr::Sub(..) => "-",
-                    AtomicExpr::Mul(..) => "*",
-                    _ => "/",
-                };
-                let ty = typed(a, b).or(ty);
-                let (left, right) = (
-                    self.compile_atomic_expr(resource, a, ty)?,
-                    self.compile_atomic_expr(resource, b, ty)?,
-                );
-                if op == "/" {
-                    // Nil, not an error, dividing by zero, as memory reads it.
-                    format!("({left} / NULLIF({right}, 0))")
-                } else {
-                    format!("({left} {op} {right})")
-                }
-            }
-            AtomicExpr::Lower(e) => format!(
-                "lower({})",
-                self.compile_atomic_expr(resource, e, Some(AttrType::String))?
-            ),
-            AtomicExpr::Upper(e) => format!(
-                "upper({})",
-                self.compile_atomic_expr(resource, e, Some(AttrType::String))?
-            ),
-            AtomicExpr::Concat(parts) => {
-                let parts = parts
-                    .iter()
-                    .map(|part| self.compile_atomic_expr(resource, part, Some(AttrType::String)))
-                    .collect::<Result<Vec<_>>>()?;
-                format!("({})", parts.join(" || "))
-            }
-            AtomicExpr::StringLength(e) => format!(
-                "char_length({})",
-                self.compile_atomic_expr(resource, e, None)?
-            ),
-            AtomicExpr::Trim(e) => {
-                format!("btrim({})", self.compile_atomic_expr(resource, e, None)?)
-            }
-            AtomicExpr::Coalesce(items) => {
-                let ty = items
-                    .iter()
-                    .find_map(|e| Self::atomic_type(resource, e))
-                    .or(ty);
-                let parts = items
-                    .iter()
-                    .map(|e| self.compile_atomic_expr(resource, e, ty))
-                    .collect::<Result<Vec<_>>>()?;
-                format!("COALESCE({})", parts.join(", "))
-            }
-            AtomicExpr::If {
-                condition,
-                then,
-                otherwise,
-            } => {
-                let condition = self.compile_atomic_expr(resource, condition, None)?;
-                let ty = typed(then, otherwise).or(ty);
-                let then = self.compile_atomic_expr(resource, then, ty)?;
-                let otherwise = self.compile_atomic_expr(resource, otherwise, ty)?;
-                format!("(CASE WHEN {condition} THEN {then} ELSE {otherwise} END)")
-            }
-            AtomicExpr::IsNil(e) => {
-                format!("({} IS NULL)", self.compile_atomic_expr(resource, e, None)?)
-            }
-            AtomicExpr::Eq(a, b)
-            | AtomicExpr::Lt(a, b)
-            | AtomicExpr::Gt(a, b)
-            | AtomicExpr::DistinctFrom(a, b) => {
-                let op = match expr {
-                    AtomicExpr::Eq(..) => "=",
-                    AtomicExpr::Lt(..) => "<",
-                    AtomicExpr::Gt(..) => ">",
-                    _ => "IS DISTINCT FROM",
-                };
-                let ty = typed(a, b);
-                format!(
-                    "({} {op} {})",
-                    self.compile_atomic_expr(resource, a, ty)?,
-                    self.compile_atomic_expr(resource, b, ty)?
-                )
-            }
-            AtomicExpr::In(e, values) => match e.as_ref() {
-                AtomicExpr::Field(name) => format!(
-                    "({})",
-                    self.compile_filter(resource, &Filter::In(name.clone(), values.clone()))?
-                ),
-                other => {
-                    if values.is_empty() {
-                        "FALSE".to_string()
-                    } else {
-                        let ty = Self::atomic_type(resource, other);
-                        let operand = self.compile_atomic_expr(resource, other, ty)?;
-                        let items = values
-                            .iter()
-                            .map(|v| {
-                                self.compile_atomic_expr(
-                                    resource,
-                                    &AtomicExpr::Value(v.clone()),
-                                    ty,
-                                )
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        format!("({operand} IN ({}))", items.join(", "))
-                    }
-                }
-            },
-            AtomicExpr::And(items) | AtomicExpr::Or(items) => {
-                if items.is_empty() {
-                    return Ok(if matches!(expr, AtomicExpr::And(_)) {
-                        "TRUE"
-                    } else {
-                        "FALSE"
-                    }
-                    .to_string());
-                }
-                let joiner = if matches!(expr, AtomicExpr::And(_)) {
-                    " AND "
-                } else {
-                    " OR "
-                };
-                let parts = items
-                    .iter()
-                    .map(|e| self.compile_atomic_expr(resource, e, None))
-                    .collect::<Result<Vec<_>>>()?;
-                format!("({})", parts.join(joiner))
-            }
-            AtomicExpr::Not(e) => format!("(NOT {})", self.compile_atomic_expr(resource, e, None)?),
-            AtomicExpr::Filter(filter) => format!("({})", self.compile_filter(resource, filter)?),
-        })
-    }
-
     /// An update as one statement, as AshPostgres runs an atomic update:
     ///
     /// ```sql
@@ -1907,7 +2256,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             let attr = resource.attribute(field).ok_or_else(|| {
                 Error::Invalid(format!("unknown attribute `{field}` on {}", resource.name))
             })?;
-            let value = self.compile_atomic_expr(resource, expr, Some(attr.ty))?;
+            let value =
+                self.compile_expr_scoped(resource, expr, None, Some(attr.ty), SqlPosition::Value)?;
             items.push(format!(
                 "{} AS \"__ash_set_{i}\"",
                 self.dialect.cast_expression(attr.ty, &value)
@@ -2010,7 +2360,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         }
         let mut check = String::from("CASE");
         for (i, condition) in conditions.iter().enumerate() {
-            let when = self.compile_atomic_expr(resource, &condition.fails_when, None)?;
+            let when = self.compile_expr_scoped(
+                resource,
+                &condition.fails_when,
+                None,
+                None,
+                SqlPosition::Predicate,
+            )?;
             let mut row = Vec::new();
             for name in &condition.reports {
                 let key = self.push_param(Value::String(name.clone()));
@@ -2168,7 +2524,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             }
             if let Some((_, expr)) = protected.set.iter().find(|(name, _)| name == attr.name) {
                 let col = ident(self.dialect, attr.name)?;
-                let value = self.compile_atomic_expr(resource, expr, Some(attr.ty))?;
+                let value = self.compile_expr_scoped(
+                    resource,
+                    expr,
+                    None,
+                    Some(attr.ty),
+                    SqlPosition::Value,
+                )?;
                 set_clauses.push(format!("{col} = {value}"));
             }
         }

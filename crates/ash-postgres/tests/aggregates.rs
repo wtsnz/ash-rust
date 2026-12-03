@@ -7,8 +7,8 @@ mod scoped_fixtures;
 use scoped_fixtures::Fixtures;
 
 use ash_core::{
-    ActionDef, ActionKind, Actor, AggregateDef, AggregateFilter, AttrType, AttributeDef, Check,
-    CompiledQuery, ConstValue, DataLayer, FieldMap, Filter, PolicyDef, PolicyEffect, PolicyWhen,
+    ActionDef, ActionKind, Actor, AggregateDef, AttrType, AttributeDef, Check, CompiledQuery,
+    DataLayer, Expr, ExprSource, FieldMap, Filter, PolicyDef, PolicyEffect, PolicyWhen,
     PreparationDef, RelationshipDef, ResourceDef, Sort, Value,
 };
 use ash_memory::Memory;
@@ -63,7 +63,7 @@ static LIBRARY: ResourceDef = ResourceDef {
         AggregateDef::count_where(
             "long_count",
             "books",
-            AggregateFilter::Eq("kind", ConstValue::Str("long")),
+            ExprSource::Dynamic(|| Expr::field("kind").eq(Expr::lit("long"))),
         ),
         AggregateDef::sum("pages", "books", "pages"),
         AggregateDef::exists("has_books", "books"),

@@ -500,10 +500,10 @@ async fn sqlite_derived_values_inherit_visibility_and_client_comparisons() {
 
 #[tokio::test]
 async fn custom_calculations_require_declared_dependencies() {
-    static CALCS: &[ash_core::CalculationDef] = &[ash_core::CalculationDef::new(
+    static CALCS: &[ash_core::CalculationDef] = &[ash_core::CalculationDef::custom(
         "opaque",
         ash_core::AttrType::String,
-        ash_core::Expr::Custom(last_four),
+        last_four,
     )];
     let resource = ash_core::ResourceDef {
         calculations: CALCS,
@@ -540,10 +540,10 @@ async fn custom_calculations_require_declared_dependencies() {
 
 #[tokio::test]
 async fn handwritten_calculations_require_stored_dependencies() {
-    static CALCULATIONS: &[ash_core::CalculationDef] = &[ash_core::CalculationDef::new(
+    static CALCULATIONS: &[ash_core::CalculationDef] = &[ash_core::CalculationDef::from_expr(
         "copy_total",
         ash_core::AttrType::Integer,
-        ash_core::Expr::Field("total_salary"),
+        || ash_core::Expr::field("total_salary"),
     )];
     let resource = ash_core::ResourceDef {
         calculations: CALCULATIONS,

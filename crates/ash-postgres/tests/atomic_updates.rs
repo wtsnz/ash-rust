@@ -3,11 +3,10 @@
 //! and lock version checked in the statement; and the errors they fail with.
 
 use ash_core::{
-    ActionDef, ActionKind, Actor, Atomic, AtomicCondition, AtomicContext, AtomicExpr, AttrType,
-    AttributeDef, Change, ChangeContext, Check, ConstValue, Context, CustomChange,
-    CustomValidation, DataLayer, Error, FieldMap, PolicyDef, PolicyEffect, PolicyWhen, ResourceDef,
-    Result, Validation, ValidationContext, Value, destroy_dynamic_by_id, update_dynamic,
-    update_existing_dynamic,
+    ActionDef, ActionKind, Actor, Atomic, AtomicCondition, AtomicContext, AttrType, AttributeDef,
+    Change, ChangeContext, Check, Context, CustomChange, CustomValidation, DataLayer, Error, Expr,
+    FieldMap, PolicyDef, PolicyEffect, PolicyWhen, ResourceDef, Result, Validation,
+    ValidationContext, Value, destroy_dynamic_by_id, update_dynamic, update_existing_dynamic,
 };
 use ash_memory::Memory;
 use ash_postgres::Postgres;
@@ -25,13 +24,7 @@ impl CustomChange for Increment {
 
     fn atomic(&self, _ctx: &AtomicContext<'_>) -> Atomic {
         Atomic::Atomic {
-            set: vec![(
-                "count".into(),
-                AtomicExpr::Add(
-                    Box::new(AtomicExpr::field("count")),
-                    Box::new(AtomicExpr::value(1i64)),
-                ),
-            )],
+            set: vec![("count".into(), Expr::field("count").add(Expr::lit(1i64)))],
             conditions: Vec::new(),
         }
     }
@@ -56,10 +49,7 @@ impl CustomValidation for MustBeOpen {
 
     fn atomic(&self, _ctx: &AtomicContext<'_>) -> Atomic {
         Atomic::conditions(vec![AtomicCondition::new(
-            AtomicExpr::DistinctFrom(
-                Box::new(AtomicExpr::field("status")),
-                Box::new(AtomicExpr::value("open")),
-            ),
+            Expr::field("status").is_distinct_from(Expr::lit("open")),
             vec!["status".into()],
             |row| closed_error(row.get("status").and_then(Value::as_str).unwrap_or("")),
         )])
@@ -210,10 +200,9 @@ static SECRET_POLICIES: &[PolicyDef] = &[
         PolicyWhen::ActionType(ActionKind::Read),
         &[
             PolicyEffect::AuthorizeIf(Check::RelatesToActor { field: "owner_id" }),
-            PolicyEffect::AuthorizeIf(Check::Eq {
-                field: "name",
-                value: ConstValue::Str("public"),
-            }),
+            PolicyEffect::AuthorizeIf(Check::Expr(ash_core::ExprSource::Dynamic(|| {
+                ash_core::Expr::field("name").eq(ash_core::Expr::lit("public"))
+            }))),
         ],
     ),
     PolicyDef::when(

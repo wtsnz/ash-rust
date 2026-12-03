@@ -222,6 +222,49 @@ pub trait SqlDialect: Send + Sync + 'static {
     fn null_order(&self, _descending: bool) -> &'static str {
         ""
     }
+
+    /// Render character-count string length (`char_length(x)` on Postgres, `length(x)` on SQLite).
+    fn render_string_length(&self, arg: &str) -> String {
+        format!("length({arg})")
+    }
+
+    /// Render array element count (`jsonb_array_length(x)` on Postgres, `json_array_length(x)` on SQLite).
+    fn render_array_length(&self, arg: &str) -> String {
+        format!("json_array_length({arg})")
+    }
+
+    /// Render whitespace trim stripping all whitespace (spaces, tabs, CR, LF, etc.) on every backend.
+    fn render_trim(&self, arg: &str) -> String {
+        format!("trim({arg})")
+    }
+
+    /// Render null-safe inequality (`IS DISTINCT FROM` on Postgres, `IS NOT` on SQLite).
+    fn render_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS DISTINCT FROM {rhs})")
+    }
+
+    /// Render null-safe equality (`IS NOT DISTINCT FROM` on Postgres, `IS` on SQLite).
+    fn render_not_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS NOT DISTINCT FROM {rhs})")
+    }
+
+    /// Render null-skipping `string_join(sep, items...)`.
+    fn render_string_join(&self, sep: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            format!("concat_ws({sep})")
+        } else {
+            format!("concat_ws({sep}, {})", items.join(", "))
+        }
+    }
+
+    /// Render a text match whose needle is a dynamic expression (not a compile-time string literal).
+    fn render_dynamic_text_match(
+        &self,
+        op: &str,
+        needle: &str,
+        kind: TextMatch,
+        case_insensitive: bool,
+    ) -> String;
 }
 
 /// How a read loads aggregates over a relationship, as ash_sql's `:lateral` and
@@ -261,7 +304,9 @@ impl SqlDialect for SqliteDialect {
     }
 
     fn render_has(&self, op: &str, param: &str) -> String {
-        format!("EXISTS (SELECT 1 FROM json_each({op}) WHERE json_each.value = {param})")
+        format!(
+            "(SELECT CASE WHEN __a IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(__a) WHERE json_each.value = {param}) END FROM (SELECT ({op}) AS __a))"
+        )
     }
 
     // SQLite sorts nulls first ascending.
@@ -358,6 +403,77 @@ impl SqlDialect for SqliteDialect {
             format!("{op} LIKE {pattern} ESCAPE '\\'")
         } else {
             format!("{op} GLOB {pattern}")
+        }
+    }
+
+    fn cast_expression(&self, ty: AttrType, expression: &str) -> String {
+        let target = match ty {
+            AttrType::Integer | AttrType::Boolean => "INTEGER",
+            AttrType::Decimal => "NUMERIC",
+            AttrType::Float => "REAL",
+            AttrType::Binary => "BLOB",
+            _ => "TEXT",
+        };
+        format!("CAST({expression} AS {target})")
+    }
+
+    fn render_string_length(&self, arg: &str) -> String {
+        format!("length({arg})")
+    }
+
+    fn render_array_length(&self, arg: &str) -> String {
+        format!("json_array_length({arg})")
+    }
+
+    fn render_trim(&self, arg: &str) -> String {
+        format!("trim({arg}, ' ' || char(9) || char(10) || char(11) || char(12) || char(13))")
+    }
+
+    fn render_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS NOT {rhs})")
+    }
+
+    fn render_not_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS {rhs})")
+    }
+
+    fn render_string_join(&self, sep: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            return format!(
+                "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE '' END FROM (SELECT ({sep}) AS __s))"
+            );
+        }
+        let prefixed: Vec<String> = items
+            .iter()
+            .map(|item| format!("COALESCE(__s || ({item}), '')"))
+            .collect();
+        format!(
+            "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE substr({}, length(__s) + 1) END FROM (SELECT ({sep}) AS __s))",
+            prefixed.join(" || ")
+        )
+    }
+
+    fn render_dynamic_text_match(
+        &self,
+        op: &str,
+        needle: &str,
+        kind: TextMatch,
+        case_insensitive: bool,
+    ) -> String {
+        let (a, b) = if case_insensitive {
+            (format!("lower({op})"), format!("lower({needle})"))
+        } else {
+            (op.to_string(), needle.to_string())
+        };
+        match kind {
+            TextMatch::Contains => format!("(instr({a}, {b}) > 0)"),
+            TextMatch::StartsWith => format!(
+                "(SELECT substr(__a, 1, length(__b)) = __b FROM (SELECT ({a}) AS __a, ({b}) AS __b))"
+            ),
+            TextMatch::EndsWith => format!(
+                "(SELECT CASE WHEN __a IS NULL OR __b IS NULL THEN NULL WHEN length(__b) = 0 THEN 1 ELSE substr(__a, length(__a) - length(__b) + 1) = __b END FROM (SELECT ({a}) AS __a, ({b}) AS __b))"
+            ),
+            TextMatch::Like => format!("({op} LIKE {needle} ESCAPE '\\')"),
         }
     }
 }
@@ -493,6 +609,64 @@ impl SqlDialect for PostgresDialect {
 
     fn binary_literal(&self, encoded: &str) -> String {
         format!("decode('{}', 'base64')", encoded.replace('\'', "''"))
+    }
+
+    fn render_string_length(&self, arg: &str) -> String {
+        format!("char_length({arg})")
+    }
+
+    fn render_array_length(&self, arg: &str) -> String {
+        format!("jsonb_array_length({arg})")
+    }
+
+    fn render_trim(&self, arg: &str) -> String {
+        format!("REGEXP_REPLACE(REGEXP_REPLACE({arg}, E'\\\\s+$', ''), E'^\\\\s+', '')")
+    }
+
+    fn render_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS DISTINCT FROM {rhs})")
+    }
+
+    fn render_not_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS NOT DISTINCT FROM {rhs})")
+    }
+
+    fn render_string_join(&self, sep: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            format!("concat_ws({sep})")
+        } else {
+            format!("concat_ws({sep}, {})", items.join(", "))
+        }
+    }
+
+    fn render_dynamic_text_match(
+        &self,
+        op: &str,
+        needle: &str,
+        kind: TextMatch,
+        case_insensitive: bool,
+    ) -> String {
+        let (a, b) = if case_insensitive {
+            (format!("lower({op})"), format!("lower({needle})"))
+        } else {
+            (op.to_string(), needle.to_string())
+        };
+        match kind {
+            TextMatch::Contains => format!("(strpos({a}, {b}) > 0)"),
+            TextMatch::StartsWith => format!(
+                "(SELECT left(__a, char_length(__b)) = __b FROM (SELECT ({a}) AS __a, ({b}) AS __b) AS __t)"
+            ),
+            TextMatch::EndsWith => format!(
+                "(SELECT right(__a, char_length(__b)) = __b FROM (SELECT ({a}) AS __a, ({b}) AS __b) AS __t)"
+            ),
+            TextMatch::Like => {
+                if case_insensitive {
+                    format!("({op} ILIKE {needle})")
+                } else {
+                    format!("({op} LIKE {needle})")
+                }
+            }
+        }
     }
 }
 

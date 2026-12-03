@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ash_archival::archival;
 use ash_core::{
-    Actor, Atomic, AtomicContext, AtomicExpr, BulkDestroyOptions, BulkTransaction,
-    BulkUpdateOptions, ChangeContext, CustomChange, DataLayer, Error, FieldMap, Filter,
-    NoDataLayer, Resource, Result, Runtime, StoreRegistry, StoreTag, SyncFnNotifier,
-    TransactionSupport, ValidationContext, Value, destroy_dynamic_by_id, resource, update_dynamic,
-    update_existing, update_existing_dynamic,
+    Actor, Atomic, AtomicContext, BulkDestroyOptions, BulkTransaction, BulkUpdateOptions,
+    ChangeContext, CustomChange, DataLayer, Error, Expr, FieldMap, Filter, NoDataLayer, Resource,
+    Result, Runtime, StoreRegistry, StoreTag, SyncFnNotifier, TransactionSupport,
+    ValidationContext, Value, destroy_dynamic_by_id, resource, update_dynamic, update_existing,
+    update_existing_dynamic,
 };
 use ash_memory::Memory;
 use ash_postgres::Postgres;
@@ -105,7 +105,7 @@ impl CustomChange for AtomicCustomChange {
     fn atomic(&self, _ctx: &AtomicContext<'_>) -> Atomic {
         ATOMIC_CUSTOM_CALLS.fetch_add(1, Ordering::SeqCst);
         Atomic::Atomic {
-            set: vec![("name".into(), AtomicExpr::value("atomic_custom"))],
+            set: vec![("name".into(), Expr::lit("atomic_custom"))],
             conditions: Vec::new(),
         }
     }

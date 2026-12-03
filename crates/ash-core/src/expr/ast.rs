@@ -553,9 +553,7 @@ impl Expr {
     pub fn validate_data_layer(&self, resource: &ResourceDef, layer: DataLayerKind) -> Result<()> {
         match self {
             Self::Fragment(bf) => bf.fragment().validate(resource, layer)?,
-            Self::Template(_) => {
-                return Err(Error::Invalid("unfilled expression template".into()));
-            }
+            Self::Template(_) => {}
             Self::Ref(r) => {
                 if !r.path.is_empty() {
                     return Err(Error::UnsupportedPlanNode {
