@@ -2,26 +2,31 @@
 //! GraphQL calls, bulk actions and cascades all prepare, persist and finish their writes
 //! here, so they run the same steps in the same order.
 
-
 use crate::action::{
     ActionDef, ActionKind, DynamicAfterActionHook, DynamicAfterTransactionHook, ManagedRelType,
     PersistKind,
 };
-use crate::context::Context;
+use std::sync::Arc;
+
+use crate::context::{Context, Scope};
 use crate::data_layer::DataLayer;
 use crate::engine::Cascade;
 use crate::error::{Error, Result};
 use crate::pipeline::{
-    action_named, apply_changes_with_context, apply_tenant_to_fields, expect_kind,
-    expect_persist, generate_pk, pk_name, prepare_create_fields, prepare_update_fields,
-    run_validations, run_validations_with_context, split_input, validate,
+    action_named, apply_changes_with_context, apply_tenant_to_fields, expect_kind, expect_persist,
+    pk_name, prepare_create_fields, prepare_update_fields, run_validations,
+    run_validations_with_context, split_input, validate,
 };
-use crate::policy::authorize_write;
+use crate::policy::authorize_write_with_env;
 use crate::resource::ResourceDef;
 use crate::value::{FieldMap, Value, required_pk};
+use crate::{RawRecord, View};
 
 use super::managed::{ManagedRelationshipSpec, extract_managed_relationships};
-use crate::engine::atomic::{AtomicPlan, PlanInput, plan_update, run_atomic_destroy, run_atomic_update};
+use crate::engine::atomic::{
+    AtomicDecision, AtomicPlan, AtomicScope, PlanInput, decide_atomic, expected_versions_of,
+    requires_atomic, run_atomic_destroy, run_atomic_update,
+};
 
 /// Hook running before persistence with mutable access to the changeset.
 pub type DynamicChangesetHook =
@@ -35,8 +40,11 @@ pub struct DynamicChangeset {
     resource: &'static ResourceDef,
     action: &'static ActionDef,
     fields: FieldMap,
+    /// Caller-supplied accepted/forced attributes, kept so `atomic_plan` can validate
+    /// unchanged accepted fields upfront without writing them back over newer stored rows.
+    accepted: FieldMap,
     arguments: FieldMap,
-    pub tenant: Option<String>,
+    scope: Arc<Scope>,
     pub metadata: FieldMap,
     existing: Option<FieldMap>,
     upsert: Option<(&'static str, Vec<String>)>,
@@ -48,6 +56,7 @@ pub struct DynamicChangeset {
 
 impl DynamicChangeset {
     fn new(
+        scope: Arc<Scope>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
         fields: FieldMap,
@@ -58,8 +67,9 @@ impl DynamicChangeset {
             resource,
             action,
             fields,
+            accepted: FieldMap::new(),
             arguments,
-            tenant: None,
+            scope,
             metadata: FieldMap::new(),
             existing,
             upsert: None,
@@ -70,13 +80,28 @@ impl DynamicChangeset {
         }
     }
 
+    pub fn tenant(&self) -> Option<&str> {
+        self.scope.tenant()
+    }
+
+    fn require_scope<D>(&self, ctx: &Context<D>) -> Result<()> {
+        if Arc::ptr_eq(&self.scope, &ctx.scope) {
+            Ok(())
+        } else {
+            Err(Error::Invalid(
+                "changeset belongs to a different request scope".into(),
+            ))
+        }
+    }
+
     /// Runs the action's changes, keeping the hooks they register.
     fn apply_changes<D>(&mut self, ctx: &Context<D>) -> Result<()> {
         let mut before_actions = Vec::new();
         apply_changes_with_context(
+            self.resource,
             &mut self.fields,
             self.action,
-            ctx.actor.as_ref(),
+            ctx.actor(),
             ctx.tenant(),
             ctx.metadata(),
             &self.arguments,
@@ -86,7 +111,9 @@ impl DynamicChangeset {
         )?;
         for hook in before_actions {
             self.before_actions
-                .push(Box::new(move |cs: &mut DynamicChangeset| hook(&mut cs.fields)));
+                .push(Box::new(move |cs: &mut DynamicChangeset| {
+                    hook(&mut cs.fields)
+                }));
         }
         Ok(())
     }
@@ -97,7 +124,7 @@ impl DynamicChangeset {
             self.action,
             self.existing.as_ref(),
             &self.fields,
-            ctx.actor.as_ref(),
+            ctx.actor(),
             ctx.tenant(),
             ctx.metadata(),
             &self.arguments,
@@ -105,9 +132,9 @@ impl DynamicChangeset {
     }
 
     fn with_context<D>(mut self, ctx: &Context<D>) -> Self {
-        self.tenant = ctx.tenant.clone();
-        self.metadata = ctx.metadata.clone();
-        self.managed_relationships = extract_managed_relationships(self.resource, self.action, &self.arguments);
+        self.metadata = ctx.metadata().clone();
+        self.managed_relationships =
+            extract_managed_relationships(self.resource, self.action, &self.arguments);
         self
     }
 
@@ -136,7 +163,14 @@ impl DynamicChangeset {
         let (mut fields, arguments) = split_input(resource, action, input)?;
         fields.extend(forced);
         prepare_create_fields(resource, &mut fields);
-        let mut changeset = Self::new(resource, action, fields, arguments, None);
+        let mut changeset = Self::new(
+            Arc::clone(&ctx.scope),
+            resource,
+            action,
+            fields,
+            arguments,
+            None,
+        );
         changeset.apply_changes(ctx)?;
         apply_tenant_to_fields(resource, &mut changeset.fields, ctx.tenant(), true)?;
         changeset.run_validations(ctx)?;
@@ -175,7 +209,9 @@ impl DynamicChangeset {
             .arguments
             .iter()
             .filter(|arg| !arg.allow_nil && arguments.get(arg.name).is_none_or(Value::is_null))
-            .map(|arg| Error::Missing { field: arg.name.to_string() })
+            .map(|arg| Error::Missing {
+                field: arg.name.to_string(),
+            })
             .collect();
         let creating = existing.is_none();
         let fields = match &existing {
@@ -191,7 +227,14 @@ impl DynamicChangeset {
                 fields
             }
         };
-        let mut changeset = Self::new(resource, action, fields, arguments, existing);
+        let mut changeset = Self::new(
+            Arc::clone(&ctx.scope),
+            resource,
+            action,
+            fields,
+            arguments,
+            existing,
+        );
         if let Err(error) = changeset.apply_changes(ctx) {
             problems.push(error);
             return problems;
@@ -207,7 +250,9 @@ impl DynamicChangeset {
                         if attribute.allow_nil
                             || attribute.assigned_on_insert()
                             || !(creating || accepted.contains_key(attribute.name)) => {}
-                    None | Some(Value::Null) => problems.push(Error::Missing { field: attribute.name.to_string() }),
+                    None | Some(Value::Null) => problems.push(Error::Missing {
+                        field: attribute.name.to_string(),
+                    }),
                     Some(value) => {
                         if let Err(error) = crate::pipeline::check_type(attribute, value) {
                             problems.push(error);
@@ -220,7 +265,7 @@ impl DynamicChangeset {
     }
 
     /// An update of `existing` through `action`.
-    pub fn for_update<D>(
+    pub fn for_update<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -232,7 +277,7 @@ impl DynamicChangeset {
 
     /// [`for_update`](Self::for_update) with `forced` attributes set whether or not the
     /// action accepts them. See [`for_create_forcing`](Self::for_create_forcing).
-    pub(crate) fn for_update_forcing<D>(
+    pub(crate) fn for_update_forcing<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -242,11 +287,31 @@ impl DynamicChangeset {
     ) -> Result<Self> {
         expect_kind(action, ActionKind::Update)?;
         let (accepted, arguments) = split_input(resource, action, input)?;
+        let mut given = accepted.clone();
+        given.extend(forced);
+        if requires_atomic(action) {
+            let expected_versions = expected_versions_of(resource, action, &existing)?;
+            decide_atomic(
+                ctx,
+                resource,
+                action,
+                AtomicScope::preflight(false),
+                PlanInput::for_ctx(ctx, resource, given.clone(), &arguments)
+                    .with_expected_versions(expected_versions),
+            )?;
+        }
         let mut fields = existing.clone();
-        fields.extend(accepted.clone());
-        fields.extend(forced);
+        fields.extend(given.clone());
         prepare_update_fields(resource, action, &existing, &mut fields);
-        let mut changeset = Self::new(resource, action, fields, arguments, Some(existing));
+        let mut changeset = Self::new(
+            Arc::clone(&ctx.scope),
+            resource,
+            action,
+            fields,
+            arguments,
+            Some(existing),
+        );
+        changeset.accepted = given;
         changeset.apply_changes(ctx)?;
         apply_tenant_to_fields(resource, &mut changeset.fields, ctx.tenant(), false)?;
         changeset.run_validations(ctx)?;
@@ -258,9 +323,12 @@ impl DynamicChangeset {
         // back, though: a typed record read by that actor holds a redacted null there, not
         // the stored value.
         let existing = changeset.existing.as_ref();
+        let fp_env = ctx.template_env();
         for fp in resource.field_policies {
             if !accepted.contains_key(fp.field)
-                && !crate::policy::eval_policy_effects(fp.checks, ctx.actor.as_ref(), existing)?
+                && !crate::policy::eval_policy_effects_with_env(
+                    resource, fp.checks, &fp_env, existing,
+                )?
             {
                 changeset.fields.remove(fp.field);
             }
@@ -269,7 +337,7 @@ impl DynamicChangeset {
     }
 
     /// A destroy of `existing` through `action`.
-    pub fn for_destroy<D>(
+    pub fn for_destroy<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -280,7 +348,7 @@ impl DynamicChangeset {
 
     /// [`for_destroy`](Self::for_destroy) with `input`: the action's arguments, and the
     /// attributes it accepts, which a soft destroy writes.
-    pub fn for_destroy_with<D>(
+    pub fn for_destroy_with<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -289,9 +357,28 @@ impl DynamicChangeset {
     ) -> Result<Self> {
         expect_kind(action, ActionKind::Destroy)?;
         let (accepted, arguments) = crate::pipeline::split_input(resource, action, input)?;
+        if requires_atomic(action) {
+            let expected_versions = expected_versions_of(resource, action, &existing)?;
+            decide_atomic(
+                ctx,
+                resource,
+                action,
+                AtomicScope::preflight(false),
+                PlanInput::for_ctx(ctx, resource, accepted.clone(), &arguments)
+                    .with_expected_versions(expected_versions),
+            )?;
+        }
         let mut fields = existing.clone();
-        fields.extend(accepted);
-        let mut changeset = Self::new(resource, action, fields, arguments, Some(existing));
+        fields.extend(accepted.clone());
+        let mut changeset = Self::new(
+            Arc::clone(&ctx.scope),
+            resource,
+            action,
+            fields,
+            arguments,
+            Some(existing),
+        );
+        changeset.accepted = accepted;
         changeset.apply_changes(ctx)?;
         changeset.run_validations(ctx)?;
         Ok(changeset.with_context(ctx))
@@ -318,7 +405,7 @@ impl DynamicChangeset {
         expect_kind(action, ActionKind::Create)?;
         let (mut fields, arguments) = split_input(resource, action, input)?;
         prepare_create_fields(resource, &mut fields);
-        crate::pipeline::apply_changes(&mut fields, action, None, &arguments)?;
+        crate::pipeline::apply_changes(resource, &mut fields, action, None, &arguments)?;
         validate(resource, &mut fields)?;
         run_validations(resource, action, None, &fields, &arguments)?;
         Ok(fields)
@@ -337,7 +424,7 @@ impl DynamicChangeset {
         let mut fields = existing.clone();
         fields.extend(accepted);
         prepare_update_fields(resource, action, &existing, &mut fields);
-        crate::pipeline::apply_changes(&mut fields, action, None, &arguments)?;
+        crate::pipeline::apply_changes(resource, &mut fields, action, None, &arguments)?;
         validate(resource, &mut fields)?;
         run_validations(resource, action, Some(&existing), &fields, &arguments)?;
         Ok(fields)
@@ -393,7 +480,7 @@ impl DynamicChangeset {
     /// Runs `hook` on the stored record immediately after persistence.
     pub fn after_action<F>(mut self, hook: F) -> Self
     where
-        F: FnOnce(&mut FieldMap) -> Result<()> + Send + 'static,
+        F: FnOnce(&mut RawRecord) -> Result<()> + Send + 'static,
     {
         self.after_actions.push(Box::new(hook));
         self
@@ -402,7 +489,7 @@ impl DynamicChangeset {
     /// Runs `hook` with the write's outcome once it has finished.
     pub fn after_transaction<F>(mut self, hook: F) -> Self
     where
-        F: FnOnce(std::result::Result<&FieldMap, &Error>) + Send + 'static,
+        F: FnOnce(std::result::Result<&View, &Error>) + Send + 'static,
     {
         self.after_transactions.push(Box::new(hook));
         self
@@ -425,7 +512,14 @@ impl DynamicChangeset {
 
     /// An empty changeset in this one's place, so a hook can take it by value.
     pub(crate) fn take(&mut self) -> Self {
-        let empty = Self::new(self.resource, self.action, FieldMap::new(), FieldMap::new(), None);
+        let empty = Self::new(
+            Arc::clone(&self.scope),
+            self.resource,
+            self.action,
+            FieldMap::new(),
+            FieldMap::new(),
+            None,
+        );
         std::mem::replace(self, empty)
     }
 
@@ -433,12 +527,32 @@ impl DynamicChangeset {
     /// update or destroy, as in Ash, or the new record for a create.
     pub(crate) fn authorize<D>(&self, ctx: &Context<D>) -> Result<()> {
         let record = self.existing.as_ref().unwrap_or(&self.fields);
-        authorize_write(self.resource, self.action, ctx.actor.as_ref(), Some(record))
+        let env = ctx
+            .template_env()
+            .with_arguments(&self.arguments)
+            .with_argument_defs(self.action.arguments);
+        authorize_write_with_env(self.resource, self.action, &env, Some(record))
     }
 
     /// Persists the write and finishes it.
-    pub async fn commit<D: DataLayer>(self, ctx: &Context<D>) -> Result<FieldMap> {
+    pub async fn commit<D: DataLayer>(self, ctx: &Context<D>) -> Result<View> {
         self.commit_within(ctx, &Cascade::new(true)).await
+    }
+
+    /// Internal relationship keys must survive reader-specific field projection.
+    pub(crate) async fn commit_related<D: DataLayer>(
+        mut self,
+        ctx: &Context<D>,
+    ) -> Result<FieldMap> {
+        let stored = Arc::new(std::sync::Mutex::new(FieldMap::new()));
+        let capture = Arc::clone(&stored);
+        self.after_actions.push(Box::new(move |raw| {
+            *capture.lock().unwrap() = raw.fields().clone();
+            Ok(())
+        }));
+        self.commit(ctx).await?;
+        let fields = std::mem::take(&mut *stored.lock().unwrap());
+        Ok(fields)
     }
 
     /// [`commit`](Self::commit) inside a destroy `cascade`, which decides whether it
@@ -450,12 +564,26 @@ impl DynamicChangeset {
         mut self,
         ctx: &'a Context<D>,
         cascade: &'a Cascade,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FieldMap>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<View>> + Send + 'a>> {
         Box::pin(async move {
+            self.require_scope(ctx)?;
+            // Decide atomicity before taking or running any hooks or opening a
+            // transaction: a MustBeAtomic failure must have zero side effects, and other
+            // planning errors (validation/authorization) avoid opening an empty transaction.
+            let plan = match self.atomic_plan(ctx) {
+                Ok(plan) => plan,
+                Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
+                Err(err) => {
+                    for hook in std::mem::take(&mut self.after_transactions) {
+                        hook(Err(&err));
+                    }
+                    return Err(err);
+                }
+            };
             let after_transactions = std::mem::take(&mut self.after_transactions);
             let beyond = self.writes_beyond_record();
             let work = move |ctx: Context<D>| async move {
-                if let Some(plan) = self.atomic_plan(&ctx)? {
+                if let Some(plan) = plan {
                     return self.persist_atomically(&ctx, plan, cascade).await;
                 }
                 let id = self.prepare(&ctx).await?;
@@ -465,7 +593,11 @@ impl DynamicChangeset {
             // An action writing more than its own row writes in one transaction, as Ash runs
             // an action in one: a managed relationship that fails takes the record and every
             // related write before it with it. A lone statement is atomic as it is.
-            let result = if beyond { ctx.atomically(work).await } else { work(ctx.clone()).await };
+            let result = if beyond {
+                ctx.atomically(work).await
+            } else {
+                work(ctx.clone()).await
+            };
             for hook in after_transactions {
                 hook(result.as_ref());
             }
@@ -478,70 +610,74 @@ impl DynamicChangeset {
     fn writes_beyond_record(&self) -> bool {
         !self.managed_relationships.is_empty()
             || (self.action.kind == ActionKind::Destroy
-                && self.resource.relationships.iter().any(|rel| rel.kind != crate::resource::RelKind::BelongsTo))
+                && crate::engine::cascades(self.resource, self.action))
     }
 
     /// The update of the record in hand as one statement, as Ash upgrades an update of a
     /// record to an atomic one: what this changeset changes, with the action's changes as
     /// expressions and its validations, policies and lock version as conditions. A soft
     /// destroy is an update here, as in Ash; a hard destroy of a record in hand isn't
-    /// upgraded, as in Ash. `None` when it runs record by record: it isn't an update, its
-    /// data layer can't, or it can't and doesn't have to (`require_atomic`, else an error).
-    fn atomic_plan<D: DataLayer>(&self, ctx: &Context<D>) -> Result<Option<AtomicPlan>> {
+    /// upgraded, as in Ash. `None` when it runs record by record (`require_atomic false`,
+    /// non-atomic data layer, create, or hard destroy); `Err(Error::MustBeAtomic)` when
+    /// it requires atomic execution on an atomic-capable data layer and cannot run
+    /// atomically.
+    pub(crate) fn atomic_plan<D: DataLayer>(&self, ctx: &Context<D>) -> Result<Option<AtomicPlan>> {
+        self.atomic_plan_with(ctx, false)
+    }
+
+    /// [`atomic_plan`](Self::atomic_plan) for `bulk_update`, enforcing optimistic locks
+    /// via `WHERE` guards so stale rows do not raise and abort a Postgres batch transaction.
+    pub(crate) fn atomic_plan_for_bulk<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+    ) -> Result<Option<AtomicPlan>> {
+        self.atomic_plan_with(ctx, true)
+    }
+
+    fn atomic_plan_with<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+        filter_optimistic_locks: bool,
+    ) -> Result<Option<AtomicPlan>> {
         let Some(existing) = self.existing.as_ref() else {
             return Ok(None);
         };
-        let updates = match self.action.kind {
-            ActionKind::Update => true,
-            ActionKind::Destroy => self.action.soft,
-            _ => false,
-        };
-        if !updates || !ctx.data.can_update_atomically(self.resource) {
-            return Ok(None);
+        let expected_versions = expected_versions_of(self.resource, self.action, existing)?;
+        let mut input = PlanInput::for_ctx(
+            ctx,
+            self.resource,
+            self.changes(self.fields.clone()),
+            &self.arguments,
+        )
+        .with_unchanged(&self.accepted)
+        .with_expected_versions(expected_versions);
+        if filter_optimistic_locks {
+            input = input.filter_optimistic_locks();
         }
-        let planned = if !self.before_actions.is_empty() {
-            Err("it has a before_action hook".to_string())
-        } else if !self.managed_relationships.is_empty() {
-            Err("it manages relationships".to_string())
-        } else {
-            let id = required_pk(existing, pk_name(self.resource)?)?;
-            // Each lock version as read. One that isn't a number (a null version) can't be
-            // added to in the statement; the guarded write checks it as it was read.
-            let versions: Option<Vec<(&'static str, i64)>> =
-                self.action.optimistic_locks().map(|version| existing.get(version).and_then(Value::as_int).map(|n| (version, n))).collect();
-            let Some(versions) = versions else {
-                return Ok(None);
-            };
-            let expected_versions = self.action.has_optimistic_lock().then_some((id, versions));
-            plan_update(
-                self.resource,
-                self.action,
-                PlanInput {
-                    actor: ctx.actor.as_ref(),
-                    tenant: ctx.tenant(),
-                    sets: self.changes(self.fields.clone()),
-                    arguments: &self.arguments,
-                    expected_versions,
-                    collect_hooks: false,
-                    can_raise: ctx.data.can_raise_atomically(self.resource),
-                },
-            )?
-        };
-        match planned {
-            Ok(plan) => Ok(Some(plan)),
-            Err(reason) if self.action.require_atomic => Err(Error::MustBeAtomic {
-                resource: self.resource.name,
-                action: self.action.name,
-                reason,
-            }),
-            Err(_) => Ok(None),
+        match decide_atomic(
+            ctx,
+            self.resource,
+            self.action,
+            AtomicScope::ByRecord {
+                has_before_actions: !self.before_actions.is_empty(),
+                has_managed_relationships: !self.managed_relationships.is_empty(),
+            },
+            input,
+        )? {
+            AtomicDecision::RunAtomic(plan) => Ok(Some(*plan)),
+            AtomicDecision::Fallback => Ok(None),
         }
     }
 
     /// Runs `plan` against the record in hand. No row means it changed (or went) since it
     /// was read: [`Error::StaleRecord`], as in Ash. A soft destroy archives its children
     /// after, as one run record by record does.
-    async fn persist_atomically<D: DataLayer>(&mut self, ctx: &Context<D>, plan: AtomicPlan, cascade: &Cascade) -> Result<FieldMap> {
+    async fn persist_atomically<D: DataLayer>(
+        &mut self,
+        ctx: &Context<D>,
+        plan: AtomicPlan,
+        cascade: &Cascade,
+    ) -> Result<View> {
         let existing = self.existing.as_ref().ok_or(Error::NotFound)?;
         let id = required_pk(existing, pk_name(self.resource)?)?;
         let destroy = self.action.kind == ActionKind::Destroy;
@@ -550,13 +686,35 @@ impl DynamicChangeset {
             existing.clone()
         } else {
             let guards = plan.guards.filter();
-            let stored = match run_atomic_update(ctx, self.resource, self.action, id.clone(), &plan.update, guards.as_ref(), None).await? {
+            let stored = match run_atomic_update(
+                ctx,
+                self.resource,
+                self.action,
+                id.clone(),
+                &plan.update,
+                guards.as_ref(),
+                None,
+            )
+            .await?
+            {
                 Some(stored) => stored,
-                None if guards.is_some() => return Err(plan.guards.unchanged(ctx, self.resource, id).await),
-                None => return Err(Error::StaleRecord { resource: self.resource.name, id }),
+                None => {
+                    return Err(plan
+                        .guards
+                        .unchanged(ctx, self.resource, self.action, id, None, true)
+                        .await);
+                }
             };
             if destroy {
-                crate::engine::cascade_destroy_related(ctx, self.resource, self.action, id.clone(), &stored, cascade).await?;
+                crate::engine::cascade_destroy_related(
+                    ctx,
+                    self.resource,
+                    self.action,
+                    id.clone(),
+                    &stored,
+                    cascade,
+                )
+                .await?;
             }
             stored
         };
@@ -576,17 +734,31 @@ impl DynamicChangeset {
         arguments: FieldMap,
         mut plan: AtomicPlan,
         scope: Option<crate::filter::Filter>,
-    ) -> Result<FieldMap> {
-        let mut changeset = Self::new(resource, action, FieldMap::new(), arguments, None);
+    ) -> Result<View> {
+        let mut changeset = Self::new(
+            Arc::clone(&ctx.scope),
+            resource,
+            action,
+            FieldMap::new(),
+            arguments,
+            None,
+        );
         changeset.after_actions = std::mem::take(&mut plan.after_actions);
         let guards = plan.guards.filter();
         let guarding = plan.guards.clone();
         let result = async {
             let stored = match action.kind {
                 ActionKind::Destroy if !action.soft => {
-                    let destroyed = run_atomic_destroy(ctx, resource, action, id.clone(), &plan.update.conditions, scope.as_ref())
-                        .await?
-                        .ok_or(Error::NotFound)?;
+                    let destroyed = run_atomic_destroy(
+                        ctx,
+                        resource,
+                        action,
+                        id.clone(),
+                        &plan.update.conditions,
+                        scope.as_ref(),
+                    )
+                    .await?
+                    .ok_or(Error::NotFound)?;
                     // The record a destroy's notification carries, as one read first does.
                     changeset.existing = Some(destroyed.clone());
                     destroyed
@@ -594,16 +766,52 @@ impl DynamicChangeset {
                 ActionKind::Destroy => {
                     let cascade = Cascade::new(true);
                     cascade.enter(resource, id.clone());
-                    let stored = match run_atomic_update(ctx, resource, action, id.clone(), &plan.update, guards.as_ref(), scope.as_ref()).await? {
+                    let stored = match run_atomic_update(
+                        ctx,
+                        resource,
+                        action,
+                        id.clone(),
+                        &plan.update,
+                        guards.as_ref(),
+                        scope.as_ref(),
+                    )
+                    .await?
+                    {
                         Some(stored) => stored,
-                        None => return Err(guarding.unchanged(ctx, resource, id).await),
+                        None => {
+                            return Err(guarding
+                                .unchanged(ctx, resource, action, id, scope.as_ref(), false)
+                                .await);
+                        }
                     };
-                    crate::engine::cascade_destroy_related(ctx, resource, action, id.clone(), &stored, &cascade).await?;
+                    crate::engine::cascade_destroy_related(
+                        ctx,
+                        resource,
+                        action,
+                        id.clone(),
+                        &stored,
+                        &cascade,
+                    )
+                    .await?;
                     stored
                 }
-                _ => match run_atomic_update(ctx, resource, action, id.clone(), &plan.update, guards.as_ref(), scope.as_ref()).await? {
+                _ => match run_atomic_update(
+                    ctx,
+                    resource,
+                    action,
+                    id.clone(),
+                    &plan.update,
+                    guards.as_ref(),
+                    scope.as_ref(),
+                )
+                .await?
+                {
                     Some(stored) => stored,
-                    None => return Err(guarding.unchanged(ctx, resource, id).await),
+                    None => {
+                        return Err(guarding
+                            .unchanged(ctx, resource, action, id, scope.as_ref(), false)
+                            .await);
+                    }
                 },
             };
             changeset.finish(ctx, id, stored, true).await
@@ -624,6 +832,7 @@ impl DynamicChangeset {
     /// write policy, managed `belongs_to` records, and the tenant. Returns the record's
     /// primary key.
     pub(crate) async fn prepare<D: DataLayer>(&mut self, ctx: &Context<D>) -> Result<Value> {
+        self.require_scope(ctx)?;
         for hook in std::mem::take(&mut self.before_actions) {
             hook(self)?;
         }
@@ -658,10 +867,29 @@ impl DynamicChangeset {
             };
             let dest_def = (rel.destination)();
             let child_pk = pk_name(dest_def)?;
+            if rel.kind == crate::resource::RelKind::BelongsTo && managed.inputs.len() > 1 {
+                return Err(Error::Invalid(
+                    "belongs_to accepts one related record".into(),
+                ));
+            }
             for child_fields in &managed.inputs {
+                // A supplied destination id reads a record; it runs no create/update action.
+                if child_fields.contains_key(child_pk)
+                    && matches!(
+                        rel.kind,
+                        crate::resource::RelKind::BelongsTo | crate::resource::RelKind::ManyToMany
+                    )
+                {
+                    continue;
+                }
+
                 let is_update = child_fields.contains_key(child_pk)
                     && managed.rel_type == ManagedRelType::DirectControl;
-                let kind = if is_update { ActionKind::Update } else { ActionKind::Create };
+                let kind = if is_update {
+                    ActionKind::Update
+                } else {
+                    ActionKind::Create
+                };
                 if let Some(act) = primary_action(dest_def, kind) {
                     run_validations(dest_def, act, None, child_fields, &FieldMap::new())?;
                 }
@@ -682,35 +910,21 @@ impl DynamicChangeset {
             }
             let dest_def = (rel.destination)();
             let dest_pk = pk_name(dest_def)?;
-            let Some(mut child_fields) = managed.inputs.pop() else {
+            let Some(child_fields) = managed.inputs.pop() else {
                 continue;
             };
-            // The related row, so every key column can be copied from it.
-            let related: FieldMap = if let Ok(cid) = required_pk(&child_fields, dest_pk) {
-                if rel.destination_columns() == [dest_pk] {
-                    child_fields
-                } else {
-                    ctx.data
-                        .run_query(
-                            dest_def,
-                            &crate::data_layer::CompiledQuery {
-                                filter: Some(crate::filter::Filter::eq(dest_pk, cid)),
-                                tenant: ctx.tenant.clone(),
-                                ..crate::data_layer::CompiledQuery::default()
-                            },
-                        )
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or(Error::NotFound)?
-                }
-            } else if let Some(create_act) = primary_action(dest_def, ActionKind::Create) {
-                Box::pin(Self::for_create(ctx, dest_def, create_act, child_fields)?.commit(ctx))
-                    .await?
+            let related = if child_fields.contains_key(dest_pk) {
+                let id = required_pk(&child_fields, dest_pk).map_err(|_| Error::NotFound)?;
+                ctx.access().resolve_related(dest_def, id).await?
             } else {
-                generate_pk(dest_def, &mut child_fields);
-                let cid = required_pk(&child_fields, dest_pk)?;
-                ctx.data.create(dest_def, ctx.tenant.as_deref(), cid, child_fields).await?
+                let action = primary_action(dest_def, ActionKind::Create).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "managed relationship needs a create action on {}",
+                        dest_def.name
+                    ))
+                })?;
+                Box::pin(Self::for_create(ctx, dest_def, action, child_fields)?.commit_related(ctx))
+                    .await?
             };
             for (source, destination) in rel.key_pairs() {
                 let value = related.get(destination).cloned().unwrap_or(Value::Null);
@@ -752,15 +966,29 @@ impl DynamicChangeset {
             ActionKind::Create => match &self.upsert {
                 Some((identity_name, update_fields)) => {
                     let identity = upsert_identity(self.resource, identity_name)?;
-                    ctx.data
-                        .upsert(self.resource, ctx.tenant.as_deref(), id, fields, identity, update_fields)
+                    let plan = crate::UpsertPlan::build(
+                        ctx,
+                        self.resource,
+                        self.action,
+                        identity,
+                        fields,
+                        update_fields,
+                        &self.arguments,
+                    )?;
+                    ctx.raw_data().upsert(&plan).await
+                }
+                None => {
+                    ctx.raw_data()
+                        .create(&crate::CreatePlan::new(ctx, self.resource, id, fields))
                         .await
                 }
-                None => ctx.data.create(self.resource, ctx.tenant.as_deref(), id, fields).await,
             },
             ActionKind::Update => {
                 let changes = self.changes(fields);
-                let lock = self.existing.as_ref().and_then(|existing| crate::engine::lock_of(self.action, existing));
+                let lock = self
+                    .existing
+                    .as_ref()
+                    .and_then(|existing| crate::engine::lock_of(self.action, existing));
                 crate::engine::update_guarded(ctx, self.resource, id, changes, lock).await
             }
             ActionKind::Destroy => {
@@ -772,6 +1000,7 @@ impl DynamicChangeset {
                     id,
                     &existing,
                     fields,
+                    &self.arguments,
                     cascade,
                 )
                 .await
@@ -790,48 +1019,47 @@ impl DynamicChangeset {
         &mut self,
         ctx: &Context<D>,
         id: Value,
-        mut stored: FieldMap,
+        stored: FieldMap,
         notify: bool,
-    ) -> Result<FieldMap> {
+    ) -> Result<View> {
         // A key the data layer assigned, as the record it stored holds it.
-        let id = if id.is_null() { required_pk(&stored, pk_name(self.resource)?)? } else { id };
+        let id = if id.is_null() {
+            required_pk(&stored, pk_name(self.resource)?)?
+        } else {
+            id
+        };
         let managed = std::mem::take(&mut self.managed_relationships);
-        if let Err(err) =
-            crate::engine::handle_managed_relationships(ctx, self.resource, id.clone(), &stored, managed)
-                .await
-        {
-            if self.action.kind == ActionKind::Create {
-                let _ = ctx.data.destroy(self.resource, ctx.tenant.as_deref(), id).await;
-            }
-            return Err(err);
-        }
+        crate::engine::handle_managed_relationships(
+            ctx,
+            self.resource,
+            id.clone(),
+            &stored,
+            managed,
+        )
+        .await?;
 
+        let mut raw = RawRecord::from(stored);
         for hook in std::mem::take(&mut self.after_actions) {
-            hook(&mut stored)?;
+            hook(&mut raw)?;
         }
+        let stored = raw.into_fields();
 
-        // The notification carries the record as committed, as Ash's does: each
-        // subscriber reads it through its own field policies. Only what the writer gets
-        // back is redacted for the writer.
         if notify {
-            let mut metadata = ctx.metadata.clone();
+            let mut metadata = ctx.metadata().clone();
             metadata.extend(self.metadata.clone());
-            metadata.extend(self.arguments.clone());
-            let notification = crate::notifier::Notification::new(
-                self.resource.name,
+            let event = crate::CommittedEvent::new(
+                ctx,
+                self.resource,
                 self.action.name,
                 self.action.kind,
                 id,
                 stored.clone(),
                 self.existing.clone(),
-                ctx.actor.clone(),
                 metadata,
-            )
-            .with_tenant(self.tenant.clone().or_else(|| ctx.tenant.clone()));
-            crate::notifier::dispatch_notification(ctx, self.resource, notification).await?;
+            );
+            crate::notifier::dispatch_notification(ctx, self.resource, event).await?;
         }
-        crate::policy::redact_fields(self.resource, ctx.actor.as_ref(), &mut stored)?;
-        Ok(stored)
+        ctx.present(self.resource, RawRecord::from(stored), None)
     }
 }
 

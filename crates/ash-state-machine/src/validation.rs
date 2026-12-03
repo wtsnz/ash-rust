@@ -1,5 +1,5 @@
 use ash_core::{
-    Atomic, AtomicCondition, AtomicContext, AtomicExpr, CustomValidation, Error, Result,
+    Atomic, AtomicCondition, AtomicContext, CustomValidation, Error, Expr, Result,
     ValidationContext, Value,
 };
 
@@ -51,14 +51,20 @@ impl CustomValidation for TransitionValidation {
     /// atomic `transition_state` does: the condition reads the state as stored, and the
     /// error says which it was.
     fn atomic(&self, _ctx: &AtomicContext<'_>) -> Atomic {
-        let state = || Box::new(AtomicExpr::field(self.state_attribute));
-        let allowed = self.allowed_from.iter().map(|s| Value::String((*s).to_string())).collect();
+        let state = || Expr::field(self.state_attribute);
+        let allowed = self.allowed_from.iter().copied();
         let this = *self;
         Atomic::conditions(vec![AtomicCondition::new(
-            AtomicExpr::Or(vec![AtomicExpr::IsNil(state()), AtomicExpr::Not(Box::new(AtomicExpr::In(state(), allowed)))]),
+            Expr::or(vec![
+                Expr::is_nil(state()),
+                !Expr::in_list(state(), allowed),
+            ]),
             vec![self.state_attribute.to_string()],
             move |row| {
-                let current = row.get(this.state_attribute).and_then(Value::as_str).unwrap_or("");
+                let current = row
+                    .get(this.state_attribute)
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 this.invalid(current)
             },
         )])

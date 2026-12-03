@@ -381,7 +381,15 @@ macro_rules! display_as_str {
     )*};
 }
 
-display_as_str!(UtcDateTime, UtcDateTimeUsec, Decimal, Float, CiString, Inet, Date);
+display_as_str!(
+    UtcDateTime,
+    UtcDateTimeUsec,
+    Decimal,
+    Float,
+    CiString,
+    Inet,
+    Date
+);
 
 impl AshType for Binary {
     const ATTR_TYPE: AttrType = AttrType::Binary;
@@ -756,7 +764,9 @@ pub fn canonical_text(ty: AttrType, raw: &str) -> Option<String> {
         AttrType::UtcDatetime { precision } => precision.normalize(raw).ok(),
         AttrType::Inet => Inet::parse(raw).ok().map(|inet| inet.as_str().to_string()),
         AttrType::Vector { .. } => parse_vector(raw).ok().map(|values| format_vector(&values)),
-        AttrType::Float => Float::parse(raw).ok().map(|float| float.as_str().to_string()),
+        AttrType::Float => Float::parse(raw)
+            .ok()
+            .map(|float| float.as_str().to_string()),
         _ => None,
     }
 }
@@ -764,8 +774,11 @@ pub fn canonical_text(ty: AttrType, raw: &str) -> Option<String> {
 pub fn compare_typed(ty: Option<AttrType>, a: &Value, b: &Value) -> std::cmp::Ordering {
     if let (Value::String(x), Value::String(y)) = (a, b) {
         match ty {
-            Some(ty @ (AttrType::Inet | AttrType::Vector { .. } | AttrType::UtcDatetime { .. })) => {
-                let canonical = |raw: &str| canonical_text(ty, raw).unwrap_or_else(|| raw.to_string());
+            Some(
+                ty @ (AttrType::Inet | AttrType::Vector { .. } | AttrType::UtcDatetime { .. }),
+            ) => {
+                let canonical =
+                    |raw: &str| canonical_text(ty, raw).unwrap_or_else(|| raw.to_string());
                 return canonical(x).cmp(&canonical(y));
             }
             Some(AttrType::Float) => {
@@ -871,7 +884,14 @@ mod network_and_vector_tests {
             "2001:db8::1/64"
         );
         assert_eq!(Inet::parse("::1/128").unwrap().as_str(), "::1");
-        for bad in ["10.0.0", "10.0.0.1/33", "::1/129", "10.0.0.1/", "10.0.0.1/+8", "host"] {
+        for bad in [
+            "10.0.0",
+            "10.0.0.1/33",
+            "::1/129",
+            "10.0.0.1/",
+            "10.0.0.1/+8",
+            "host",
+        ] {
             assert!(Inet::parse(bad).is_err(), "{bad} should be rejected");
         }
     }
@@ -881,8 +901,14 @@ mod network_and_vector_tests {
         let v = Vector::<3>::new(vec![1.0, 2.5, -3.0]).unwrap();
         assert_eq!(super::format_vector(v.as_slice()), "[1,2.5,-3]");
         let extremes = [3.4e38, 1e-45, 0.1, 1e20, -0.0];
-        assert_eq!(super::format_vector(&extremes), "[3.4e38,1e-45,0.1,1e20,-0]");
-        assert_eq!(super::parse_vector("[3.4e38,1e-45,0.1,1e20,-0]").unwrap(), extremes);
+        assert_eq!(
+            super::format_vector(&extremes),
+            "[3.4e38,1e-45,0.1,1e20,-0]"
+        );
+        assert_eq!(
+            super::parse_vector("[3.4e38,1e-45,0.1,1e20,-0]").unwrap(),
+            extremes
+        );
         assert_eq!(Vector::<3>::parse("[1, 2.5, -3]").unwrap(), v);
         assert!(Vector::<3>::new(vec![1.0, 2.0]).is_err());
         assert!(Vector::<2>::new(vec![1.0, f32::NAN]).is_err());
@@ -907,12 +933,17 @@ mod tests {
 
     #[test]
     fn stored_datetimes_are_written_as_chrono_writes_them() {
-        let chrono_form = |precision: TimePrecision, instant: chrono::DateTime<chrono::Utc>| match precision {
-            TimePrecision::Second => instant.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            TimePrecision::Microsecond => {
-                format!("{}.{:06}Z", instant.format("%Y-%m-%dT%H:%M:%S"), instant.timestamp_subsec_micros())
-            }
-        };
+        let chrono_form =
+            |precision: TimePrecision, instant: chrono::DateTime<chrono::Utc>| match precision {
+                TimePrecision::Second => instant.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                TimePrecision::Microsecond => {
+                    format!(
+                        "{}.{:06}Z",
+                        instant.format("%Y-%m-%dT%H:%M:%S"),
+                        instant.timestamp_subsec_micros()
+                    )
+                }
+            };
         let instants = [
             "0000-01-01T00:00:00Z",
             "0999-12-31T23:59:59.000001Z",
@@ -921,11 +952,22 @@ mod tests {
             "9999-12-31T23:59:59.999999Z",
         ]
         .into_iter()
-        .map(|raw| chrono::DateTime::parse_from_rfc3339(raw).unwrap().with_timezone(&chrono::Utc))
-        .chain((0..1000).map(|i| chrono::DateTime::from_timestamp_micros(i * 7_919_237_123_457 - 3_000_000_000_000_000).unwrap()));
+        .map(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        })
+        .chain((0..1000).map(|i| {
+            chrono::DateTime::from_timestamp_micros(i * 7_919_237_123_457 - 3_000_000_000_000_000)
+                .unwrap()
+        }));
         for instant in instants {
             for precision in [TimePrecision::Second, TimePrecision::Microsecond] {
-                assert_eq!(precision.format(instant), chrono_form(precision, instant), "{instant:?}");
+                assert_eq!(
+                    precision.format(instant),
+                    chrono_form(precision, instant),
+                    "{instant:?}"
+                );
             }
         }
     }
@@ -939,12 +981,25 @@ mod tests {
         assert_eq!(at("2187-02-11T20:00:00-05:00"), "2187-02-12T01:00:00Z");
         // Seconds truncate; microseconds keep six digits, padded or truncated.
         assert_eq!(at("2187-02-12T08:00:00.987Z"), "2187-02-12T08:00:00Z");
-        assert_eq!(at_usec("2187-02-12T08:00:00.5Z"), "2187-02-12T08:00:00.500000Z");
-        assert_eq!(at_usec("2187-02-12T08:00:00Z"), "2187-02-12T08:00:00.000000Z");
-        assert_eq!(at_usec("2187-02-12T08:00:00.1234567Z"), "2187-02-12T08:00:00.123456Z");
+        assert_eq!(
+            at_usec("2187-02-12T08:00:00.5Z"),
+            "2187-02-12T08:00:00.500000Z"
+        );
+        assert_eq!(
+            at_usec("2187-02-12T08:00:00Z"),
+            "2187-02-12T08:00:00.000000Z"
+        );
+        assert_eq!(
+            at_usec("2187-02-12T08:00:00.1234567Z"),
+            "2187-02-12T08:00:00.123456Z"
+        );
         // The stored form sorts as time does.
-        let mut instants = ["2187-02-12T08:00:00.5Z", "2187-02-12T09:00:00+02:00", "2187-02-12T08:00:00Z"]
-            .map(|raw| UtcDateTimeUsec::parse(raw).unwrap());
+        let mut instants = [
+            "2187-02-12T08:00:00.5Z",
+            "2187-02-12T09:00:00+02:00",
+            "2187-02-12T08:00:00Z",
+        ]
+        .map(|raw| UtcDateTimeUsec::parse(raw).unwrap());
         instants.sort();
         assert_eq!(
             instants.map(|instant| instant.as_str().to_string()),
@@ -984,9 +1039,15 @@ mod tests {
         use std::cmp::Ordering;
 
         let s = |v: &str| Value::String(v.to_string());
-        assert_eq!(compare_typed(Some(AttrType::Float), &s("10"), &s("9.5")), Ordering::Greater);
+        assert_eq!(
+            compare_typed(Some(AttrType::Float), &s("10"), &s("9.5")),
+            Ordering::Greater
+        );
         assert_eq!(compare_typed(None, &s("10"), &s("9.5")), Ordering::Less);
-        assert_eq!(compare_typed(Some(AttrType::Float), &s("1.50"), &s("1.5")), Ordering::Equal);
+        assert_eq!(
+            compare_typed(Some(AttrType::Float), &s("1.50"), &s("1.5")),
+            Ordering::Equal
+        );
         assert_eq!(
             compare_typed(Some(AttrType::CiString), &s("Ada"), &s("ada")),
             Ordering::Equal
@@ -998,7 +1059,11 @@ mod tests {
             ("-0", "0.000", Ordering::Equal),
             ("007.5", "7.50", Ordering::Equal),
             ("-1", "1", Ordering::Less),
-            ("123456789012345678901234567890.1", "123456789012345678901234567890.09", Ordering::Greater),
+            (
+                "123456789012345678901234567890.1",
+                "123456789012345678901234567890.09",
+                Ordering::Greater,
+            ),
         ] {
             assert_eq!(compare_decimal(a, b), Some(order), "{a} vs {b}");
         }

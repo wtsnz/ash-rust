@@ -53,7 +53,8 @@ impl<D: DataLayer, R: Resource> Step<D> for CreateStep<R> {
 #[allow(clippy::type_complexity)]
 pub(crate) struct CreateFromStep<D, R: Resource> {
     pub(crate) name: String,
-    pub(crate) func: Option<Box<dyn FnOnce(&Context<D>, &MultiResult) -> Result<Changeset<R>> + Send>>,
+    pub(crate) func:
+        Option<Box<dyn FnOnce(&Context<D>, &MultiResult) -> Result<Changeset<R>> + Send>>,
     pub(crate) _phantom: PhantomData<fn(&Context<D>) -> R>,
 }
 
@@ -109,7 +110,8 @@ impl<D: DataLayer, R: Resource> Step<D> for UpdateStep<R> {
 #[allow(clippy::type_complexity)]
 pub(crate) struct UpdateFromStep<D, R: Resource> {
     pub(crate) name: String,
-    pub(crate) func: Option<Box<dyn FnOnce(&Context<D>, &MultiResult) -> Result<Changeset<R>> + Send>>,
+    pub(crate) func:
+        Option<Box<dyn FnOnce(&Context<D>, &MultiResult) -> Result<Changeset<R>> + Send>>,
     pub(crate) _phantom: PhantomData<fn(&Context<D>) -> R>,
 }
 
@@ -155,7 +157,8 @@ impl<D: DataLayer, R: Resource> Step<D> for DestroyStep<R> {
             let record = self.record.take().ok_or_else(|| {
                 Error::Invalid(format!("step `{}` has already been executed", self.name))
             })?;
-            let stored = crate::engine::destroy_existing_returning(ctx, self.action, record).await?;
+            let stored =
+                crate::engine::destroy_existing_returning(ctx, self.action, record).await?;
             results.insert(self.name.clone(), stored);
             Ok(())
         })
@@ -187,7 +190,8 @@ where
                 Error::Invalid(format!("step `{}` has already been executed", self.name))
             })?;
             let record = f(ctx, results)?;
-            let stored = crate::engine::destroy_existing_returning(ctx, self.action, record).await?;
+            let stored =
+                crate::engine::destroy_existing_returning(ctx, self.action, record).await?;
             results.insert(self.name.clone(), stored);
             Ok(())
         })
@@ -257,9 +261,9 @@ pub(crate) struct RunAsyncStep<D> {
             dyn FnOnce(
                     Context<D>,
                     MultiResult,
-                ) -> Pin<
-                    Box<dyn Future<Output = Result<Arc<dyn Any + Send + Sync>>> + Send>,
-                > + Send,
+                )
+                    -> Pin<Box<dyn Future<Output = Result<Arc<dyn Any + Send + Sync>>> + Send>>
+                + Send,
         >,
     >,
     pub(crate) _phantom: PhantomData<fn(&Context<D>)>,
@@ -306,7 +310,9 @@ impl<D: TransactionSupport + 'static, R: Resource> Step<D> for BulkCreateStep<R>
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let inputs = std::mem::take(&mut self.inputs);
-            let res = crate::bulk::bulk_create::<R, D, _, _>(ctx, self.action, inputs, self.opts.clone()).await?;
+            let res =
+                crate::bulk::bulk_create::<R, D, _, _>(ctx, self.action, inputs, self.opts.clone())
+                    .await?;
             results.insert(self.name.clone(), res);
             Ok(())
         })
@@ -333,7 +339,9 @@ impl<D: TransactionSupport + 'static, R: Resource> Step<D> for BulkDestroyStep<R
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let ids = std::mem::take(&mut self.ids);
-            let res = crate::bulk::bulk_destroy::<R, D, Value>(ctx, self.action, &ids, self.opts.clone()).await?;
+            let res =
+                crate::bulk::bulk_destroy::<R, D, Value>(ctx, self.action, &ids, self.opts.clone())
+                    .await?;
             results.insert(self.name.clone(), res);
             Ok(())
         })
