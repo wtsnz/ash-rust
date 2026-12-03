@@ -165,6 +165,10 @@ pub fn build_resource_object<D: DataLayer + Clone + 'static>(
         // were in `nullable_fields`: a related record behind read policies may not load.
         let required = rel.kind == RelKind::BelongsTo
             && dest_res.policies.is_empty()
+            && !resource
+                .field_policies
+                .iter()
+                .any(|fp| fp.field == rel_name)
             && rel
                 .source_columns()
                 .iter()
