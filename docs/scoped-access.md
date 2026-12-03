@@ -74,6 +74,15 @@ rolls back their writes and drops their queued notifications. A context never ch
 tenant in a transaction. Changesets prepared outside the closure must retain their
 original scope and cannot be transferred to a new binding inside it.
 
+## Policy evaluation
+
+Row policies and field policies follow Elixir Ash's evaluation semantics, with the SQL filter compiler and the record-by-record evaluator agreeing on every decision:
+
+- **Within one policy** (resource policy, bypass, or field policy): clauses evaluate in declaration order and the first deciding clause wins (`authorize_if` true or `authorize_unless` false authorizes; `forbid_if` true or `forbid_unless` false forbids; otherwise move on). If no clause decides—including a forbid-only policy—the policy denies (or hides the field). Add `authorize_if always;` at the end of deny-list policies. A check that cannot be evaluated for the actor and field fails closed: in `authorize_*` it does not decide and evaluation moves on; in `forbid_*` it decides forbidden.
+- **Across policies**: applicable policies run in declaration order. Every applicable normal policy must authorize. A `bypass` whose clauses authorize ends evaluation as allowed and skips only policies declared **after** it (policies before it must still have passed). A `bypass` that does not authorize is ignored. If only bypasses apply and none authorize, the request is denied. System scopes still bypass row and field policies while enforcing tenancy.
+
+> **Upgrade note (breaking behavior change):** Earlier versions evaluated all `forbid_*` clauses before `authorize_*`, allowed policies with no `authorize_*` clauses when no forbid fired, and lifted all `bypass` blocks ahead of normal policies. When upgrading, add `authorize_if always;` after forbid-only policies that should allow by default, order `forbid_*` before `authorize_*` when the forbid should win, and place `bypass` policies before every policy they are meant to skip.
+
 ## Ordinary reads
 
 ```rust,ignore

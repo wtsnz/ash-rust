@@ -112,36 +112,9 @@ pub fn compile_read_filter(
         return Err(Error::Forbidden);
     }
 
-    let (bypass_policies, normal_policies): (Vec<_>, Vec<_>) =
-        applicable.into_iter().partition(|p| p.bypass);
-
-    let mut bypass_filters = Vec::new();
-    for bp in bypass_policies {
-        let f = policy_to_filter(resource, bp, actor)?;
-        if f == Filter::True {
-            return Ok(None);
-        }
-        bypass_filters.push(f);
-    }
-
-    if normal_policies.is_empty() {
-        if bypass_filters.is_empty() {
-            return Err(Error::Forbidden);
-        }
-        return Ok(Some(Filter::or(bypass_filters)));
-    }
-
-    let mut parts = Vec::new();
-    for policy in normal_policies {
-        parts.push(policy_to_filter(resource, policy, actor)?);
-    }
-    let normal_filter = Filter::and(parts);
-
-    if bypass_filters.is_empty() {
-        Ok(Some(normal_filter))
-    } else {
-        let combined_bypass = Filter::or(bypass_filters);
-        Ok(Some(Filter::or([combined_bypass, normal_filter])))
+    match combine_policy_filters(resource, &applicable, actor)? {
+        Filter::True => Ok(None),
+        filter => Ok(Some(filter)),
     }
 }
 
@@ -164,25 +137,53 @@ pub fn authorize_write(
         return Err(Error::Forbidden);
     }
 
-    let (bypass_policies, normal_policies): (Vec<_>, Vec<_>) =
-        applicable.into_iter().partition(|p| p.bypass);
-
-    for bypass in bypass_policies {
-        if eval_policy(resource, bypass, actor, record)? {
-            return Ok(());
+    // Policies run in declaration order, matching Ash's `fold_policies/2`:
+    // every normal policy before a deciding bypass must pass, a bypass that
+    // authorizes skips the policies after it, a bypass that doesn't is ignored,
+    // and at least one normal policy (or a passing bypass) must apply.
+    let mut normal_policy_applied = false;
+    for policy in applicable {
+        let allowed = eval_policy(resource, policy, actor, record)?;
+        if policy.bypass {
+            if allowed {
+                return Ok(());
+            }
+        } else {
+            normal_policy_applied = true;
+            if !allowed {
+                return Err(Error::Forbidden);
+            }
         }
     }
 
-    if normal_policies.is_empty() {
-        return Err(Error::Forbidden);
+    if normal_policy_applied {
+        Ok(())
+    } else {
+        Err(Error::Forbidden)
     }
+}
 
-    for policy in normal_policies {
-        if !eval_policy(resource, policy, actor, record)? {
-            return Err(Error::Forbidden);
+/// Combines applicable policies in declaration order, matching Ash's
+/// `Ash.Policy.Policy.fold_policies/2` + `close_policy_fold/1`:
+/// folding right-to-left over `(one_matched, all_match)` starting at `(false, true)`.
+fn combine_policy_filters(
+    resource: &ResourceDef,
+    applicable: &[&PolicyDef],
+    actor: Option<&Actor>,
+) -> Result<Filter> {
+    let mut one_matched = Filter::False;
+    let mut all_match = Filter::True;
+    for policy in applicable.iter().rev() {
+        let filter = policy_to_filter(resource, policy, actor)?;
+        if policy.bypass {
+            one_matched = Filter::or([filter.clone(), one_matched]);
+            all_match = Filter::or([filter, all_match]);
+        } else {
+            one_matched = Filter::True;
+            all_match = Filter::and([filter, all_match]);
         }
     }
-    Ok(())
+    Ok(Filter::and([one_matched, all_match]))
 }
 
 fn policy_to_filter(
@@ -191,6 +192,25 @@ fn policy_to_filter(
     actor: Option<&Actor>,
 ) -> Result<Filter> {
     effects_to_filter(resource, policy.checks, actor)
+}
+
+/// The filter that matches precisely the records where `filter` (compiled from a [`Check`])
+/// does not hold, including rows where a compared field is null.
+fn negate_check_filter(filter: Filter) -> Filter {
+    match filter {
+        Filter::True => Filter::False,
+        Filter::False => Filter::True,
+        Filter::IsNil(field) => !Filter::IsNil(field),
+        Filter::Eq(field, value) if value.is_null() => !Filter::Eq(field, value),
+        // In SQL `NOT (field = val)` is unknown when `field IS NULL`, whereas `eval_check`
+        // treats a null comparison as false (the check does not hold).
+        Filter::Eq(field, value) => {
+            Filter::or([Filter::is_nil(field.clone()), !Filter::Eq(field, value)])
+        }
+        Filter::And(parts) => Filter::or(parts.into_iter().map(negate_check_filter)),
+        Filter::Or(parts) => Filter::and(parts.into_iter().map(negate_check_filter)),
+        other => !other,
+    }
 }
 
 /// A check as a filter, or a check that can't be evaluated for this actor and resource.
@@ -204,48 +224,42 @@ enum CheckOutcome {
 
 /// The records `effects` allow `actor`, as a filter: what [`eval_policy_effects`] decides
 /// record by record.
+///
+/// Clauses apply in declaration order (Ash's `Ash.Policy.Policy.policies_expression/1`):
+/// the first clause that decides wins, and if no clause decides, the policy denies
+/// (`Filter::False`).
 pub fn effects_to_filter(
     resource: &ResourceDef,
     effects: &[PolicyEffect],
     actor: Option<&Actor>,
 ) -> Result<Filter> {
-    let mut forbids = Vec::new();
-    let mut authorizes = Vec::new();
+    if actor.is_some_and(Actor::is_system) {
+        return Ok(Filter::True);
+    }
 
-    for effect in effects {
-        match effect {
-            PolicyEffect::ForbidIf(check) => match check_outcome(resource, check, actor)? {
-                CheckOutcome::Filter(f) => forbids.push(!f),
-                CheckOutcome::Unsupported => forbids.push(Filter::False),
-            },
-            PolicyEffect::ForbidUnless(check) => match check_outcome(resource, check, actor)? {
-                CheckOutcome::Filter(f) => forbids.push(f),
-                CheckOutcome::Unsupported => forbids.push(Filter::False),
-            },
+    let mut acc = Filter::False;
+    for effect in effects.iter().rev() {
+        acc = match effect {
             PolicyEffect::AuthorizeIf(check) => match check_outcome(resource, check, actor)? {
-                CheckOutcome::Filter(f) => authorizes.push(f),
-                CheckOutcome::Unsupported => authorizes.push(Filter::False),
+                CheckOutcome::Filter(f) => Filter::or([f, acc]),
+                CheckOutcome::Unsupported => acc,
             },
             PolicyEffect::AuthorizeUnless(check) => match check_outcome(resource, check, actor)? {
-                CheckOutcome::Filter(f) => authorizes.push(!f),
-                CheckOutcome::Unsupported => authorizes.push(Filter::False),
+                CheckOutcome::Filter(f) => Filter::or([negate_check_filter(f), acc]),
+                CheckOutcome::Unsupported => acc,
             },
-        }
+            PolicyEffect::ForbidIf(check) => match check_outcome(resource, check, actor)? {
+                CheckOutcome::Filter(f) => Filter::and([negate_check_filter(f), acc]),
+                CheckOutcome::Unsupported => Filter::False,
+            },
+            PolicyEffect::ForbidUnless(check) => match check_outcome(resource, check, actor)? {
+                CheckOutcome::Filter(f) => Filter::and([f, acc]),
+                CheckOutcome::Unsupported => Filter::False,
+            },
+        };
     }
 
-    let auth_filter = if authorizes.is_empty() {
-        Filter::True
-    } else {
-        Filter::or(authorizes)
-    };
-
-    if forbids.is_empty() {
-        Ok(auth_filter)
-    } else {
-        let mut all = forbids;
-        all.push(auth_filter);
-        Ok(Filter::and(all))
-    }
+    Ok(acc)
 }
 
 /// Whether a check holds for `actor` on `record`: true, false, or unknown where the
@@ -265,8 +279,19 @@ pub fn eval_policy_effects(
     if actor.is_some_and(Actor::is_system) {
         return Ok(true);
     }
+
     for effect in effects {
         match effect {
+            PolicyEffect::AuthorizeIf(check) => match eval_check(resource, check, actor, record)? {
+                CheckEval::True => return Ok(true),
+                CheckEval::False | CheckEval::Unsupported => {}
+            },
+            PolicyEffect::AuthorizeUnless(check) => {
+                match eval_check(resource, check, actor, record)? {
+                    CheckEval::False => return Ok(true),
+                    CheckEval::True | CheckEval::Unsupported => {}
+                }
+            }
             PolicyEffect::ForbidIf(check) => match eval_check(resource, check, actor, record)? {
                 // Unknown fails closed: a deny check it can't evaluate denies.
                 CheckEval::True | CheckEval::Unsupported => return Ok(false),
@@ -278,34 +303,7 @@ pub fn eval_policy_effects(
                     CheckEval::False | CheckEval::Unsupported => return Ok(false),
                 }
             }
-            _ => {}
         }
-    }
-
-    let mut has_authorizes = false;
-    for effect in effects {
-        match effect {
-            PolicyEffect::AuthorizeIf(check) => {
-                has_authorizes = true;
-                if matches!(eval_check(resource, check, actor, record)?, CheckEval::True) {
-                    return Ok(true);
-                }
-            }
-            PolicyEffect::AuthorizeUnless(check) => {
-                has_authorizes = true;
-                if matches!(
-                    eval_check(resource, check, actor, record)?,
-                    CheckEval::False
-                ) {
-                    return Ok(true);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_authorizes {
-        return Ok(true);
     }
 
     Ok(false)
@@ -603,27 +601,7 @@ pub fn write_filter(
     if applicable.is_empty() {
         return Ok(Filter::False);
     }
-    let (bypass_policies, normal_policies): (Vec<_>, Vec<_>) =
-        applicable.into_iter().partition(|p| p.bypass);
-    let bypass: Vec<Filter> = bypass_policies
-        .into_iter()
-        .map(|policy| policy_to_filter(resource, policy, actor))
-        .collect::<Result<_>>()?;
-    let normal = if normal_policies.is_empty() {
-        Filter::False
-    } else {
-        Filter::and(
-            normal_policies
-                .into_iter()
-                .map(|policy| policy_to_filter(resource, policy, actor))
-                .collect::<Result<Vec<_>>>()?,
-        )
-    };
-    Ok(if bypass.is_empty() {
-        normal
-    } else {
-        Filter::or(bypass.into_iter().chain([normal]))
-    })
+    combine_policy_filters(resource, &applicable, actor)
 }
 
 /// `check` as a filter on `resource`'s records, for `actor`. A check that can't be
@@ -878,5 +856,608 @@ mod tests {
         assert!(as_rep.matches(&unassigned));
         assert!(!as_rep.matches(&assigned));
         assert!(!as_customer.matches(&unassigned));
+    }
+
+    const SEMANTICS_ATTRS: &[AttributeDef] = &[
+        AttributeDef::uuid_pk("id"),
+        AttributeDef::required("owner_id", AttrType::Uuid),
+        AttributeDef::optional("flag_a", AttrType::Boolean),
+        AttributeDef::optional("flag_b", AttrType::Boolean),
+        AttributeDef::optional("flag_c", AttrType::Boolean),
+        AttributeDef::optional("ci_owner", AttrType::CiString),
+        AttributeDef::optional("secret", AttrType::String),
+    ];
+
+    const SEMANTICS_ACTIONS: &[ActionDef] = &[
+        ActionDef::read("read").primary(),
+        ActionDef::update("update").primary(),
+    ];
+
+    fn semantics_resource(
+        policies: &'static [PolicyDef],
+        field_policies: &'static [FieldPolicyDef],
+    ) -> ResourceDef {
+        ResourceDef {
+            name: "Item",
+            table: "items",
+            attributes: SEMANTICS_ATTRS,
+            relationships: &[],
+            actions: SEMANTICS_ACTIONS,
+            policies,
+            field_policies,
+            calculations: &[],
+            aggregates: &[],
+            extensions: &[],
+            notifiers: &[],
+            identities: &[],
+            indexes: &[],
+            checks: &[],
+            statements: &[],
+            embedded: false,
+            data_layer: DataLayerKind::Memory,
+            timestamps: None,
+            store_type_id: crate::store::default_store_type_id,
+            store_name: "DefaultStore",
+            multitenancy: None,
+        }
+    }
+
+    fn assert_effects_agree(
+        resource: &ResourceDef,
+        effects: &[PolicyEffect],
+        actor: Option<&Actor>,
+        record: &FieldMap,
+        expected: bool,
+    ) {
+        let eval = eval_policy_effects(resource, effects, actor, Some(record)).unwrap();
+        let filter = effects_to_filter(resource, effects, actor).unwrap();
+        let matched = filter.matches(record);
+        assert_eq!(
+            eval, expected,
+            "eval_policy_effects mismatch for record {record:?}"
+        );
+        assert_eq!(
+            matched, expected,
+            "effects_to_filter mismatch for record {record:?}, filter={filter:?}"
+        );
+    }
+
+    fn assert_policies_agree(
+        resource: &ResourceDef,
+        actor: Option<&Actor>,
+        record: &FieldMap,
+        expected: bool,
+    ) {
+        let read_action = &resource.actions[0];
+        let write_action = &resource.actions[1];
+
+        let read_filter = compile_read_filter(resource, read_action, actor).unwrap();
+        let read_allowed = read_filter.as_ref().is_none_or(|f| f.matches(record));
+        let write_f = write_filter(resource, write_action, actor).unwrap();
+        let write_f_allowed = write_f.matches(record);
+        let write_eval = authorize_write(resource, write_action, actor, Some(record)).is_ok();
+
+        assert_eq!(
+            read_allowed, expected,
+            "compile_read_filter mismatch for record {record:?}, filter={read_filter:?}"
+        );
+        assert_eq!(
+            write_f_allowed, expected,
+            "write_filter mismatch for record {record:?}, filter={write_f:?}"
+        );
+        assert_eq!(
+            write_eval, expected,
+            "authorize_write mismatch for record {record:?}"
+        );
+    }
+
+    #[test]
+    fn empty_and_forbid_only_policies_deny() {
+        let resource = semantics_resource(&[], &[]);
+        let actor = Actor::new(Uuid::new_v4());
+        let open = fields! { "flag_a" => false };
+        let blocked = fields! { "flag_a" => true };
+        let null_flag = fields! { "flag_a" => crate::Value::Null };
+
+        // No clauses -> default deny.
+        assert_eq!(
+            effects_to_filter(&resource, &[], Some(&actor)).unwrap(),
+            Filter::False
+        );
+        assert_effects_agree(&resource, &[], Some(&actor), &open, false);
+
+        // forbid_if alone -> denies even when check is false or null.
+        let forbid_if_only = [PolicyEffect::ForbidIf(Check::Eq {
+            field: "flag_a",
+            value: ConstValue::Bool(true),
+        })];
+        assert_eq!(
+            effects_to_filter(&resource, &forbid_if_only, Some(&actor)).unwrap(),
+            Filter::False
+        );
+        for rec in [&open, &blocked, &null_flag] {
+            assert_effects_agree(&resource, &forbid_if_only, Some(&actor), rec, false);
+        }
+
+        // forbid_unless alone -> denies even when check is true.
+        let forbid_unless_only = [PolicyEffect::ForbidUnless(Check::ActorPresent)];
+        assert_eq!(
+            effects_to_filter(&resource, &forbid_unless_only, Some(&actor)).unwrap(),
+            Filter::False
+        );
+        assert_effects_agree(&resource, &forbid_unless_only, Some(&actor), &open, false);
+    }
+
+    #[test]
+    fn clause_order_first_deciding_clause_wins() {
+        let resource = semantics_resource(&[], &[]);
+        let actor = Actor::new(Uuid::new_v4());
+        let check_a = Check::Eq {
+            field: "flag_a",
+            value: ConstValue::Bool(true),
+        };
+        let check_b = Check::Eq {
+            field: "flag_b",
+            value: ConstValue::Bool(true),
+        };
+        let check_c = Check::Eq {
+            field: "flag_c",
+            value: ConstValue::Bool(true),
+        };
+
+        let auth_then_forbid = [
+            PolicyEffect::AuthorizeIf(check_a),
+            PolicyEffect::ForbidIf(check_b),
+        ];
+        let forbid_then_auth = [
+            PolicyEffect::ForbidIf(check_b),
+            PolicyEffect::AuthorizeIf(check_a),
+        ];
+        let three_clause = [
+            PolicyEffect::AuthorizeIf(check_a),
+            PolicyEffect::ForbidIf(check_b),
+            PolicyEffect::AuthorizeIf(check_c),
+        ];
+
+        // Test every combination of true, false, and null for flag_a, flag_b, flag_c.
+        let vals = [
+            crate::Value::Bool(true),
+            crate::Value::Bool(false),
+            crate::Value::Null,
+        ];
+        for a in &vals {
+            for b in &vals {
+                let rec = fields! { "flag_a" => a.clone(), "flag_b" => b.clone() };
+                let a_holds = *a == crate::Value::Bool(true);
+                let b_holds = *b == crate::Value::Bool(true);
+
+                // `authorize_if a; forbid_if b`: a true wins even when b true; otherwise deny.
+                assert_effects_agree(&resource, &auth_then_forbid, Some(&actor), &rec, a_holds);
+                // `forbid_if b; authorize_if a`: b true forbids even when a true.
+                assert_effects_agree(
+                    &resource,
+                    &forbid_then_auth,
+                    Some(&actor),
+                    &rec,
+                    !b_holds && a_holds,
+                );
+
+                for c in &vals {
+                    let rec3 = fields! {
+                        "flag_a" => a.clone(),
+                        "flag_b" => b.clone(),
+                        "flag_c" => c.clone(),
+                    };
+                    let c_holds = *c == crate::Value::Bool(true);
+                    let expected = a_holds || (!b_holds && c_holds);
+                    assert_effects_agree(&resource, &three_clause, Some(&actor), &rec3, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unless_forms_and_compound_checks_respect_order_and_nulls() {
+        let resource = semantics_resource(&[], &[]);
+        let actor = Actor::new(Uuid::new_v4());
+        let check_a = Check::Eq {
+            field: "flag_a",
+            value: ConstValue::Bool(true),
+        };
+        let check_b = Check::Eq {
+            field: "flag_b",
+            value: ConstValue::Bool(true),
+        };
+        let check_c = Check::Eq {
+            field: "flag_c",
+            value: ConstValue::Bool(true),
+        };
+
+        let auth_unless_chain = [
+            PolicyEffect::AuthorizeUnless(check_a),
+            PolicyEffect::ForbidIf(check_b),
+            PolicyEffect::AuthorizeIf(check_c),
+        ];
+        let forbid_unless_then_auth = [
+            PolicyEffect::ForbidUnless(check_a),
+            PolicyEffect::AuthorizeIf(check_b),
+        ];
+        let auth_then_forbid_unless = [
+            PolicyEffect::AuthorizeIf(check_a),
+            PolicyEffect::ForbidUnless(check_b),
+            PolicyEffect::AuthorizeIf(check_c),
+        ];
+        let forbid_then_auth_unless = [
+            PolicyEffect::ForbidIf(check_a),
+            PolicyEffect::AuthorizeUnless(check_b),
+        ];
+
+        let vals = [
+            crate::Value::Bool(true),
+            crate::Value::Bool(false),
+            crate::Value::Null,
+        ];
+        for a in &vals {
+            for b in &vals {
+                let a_holds = *a == crate::Value::Bool(true);
+                let b_holds = *b == crate::Value::Bool(true);
+                let rec = fields! { "flag_a" => a.clone(), "flag_b" => b.clone() };
+
+                assert_effects_agree(
+                    &resource,
+                    &forbid_unless_then_auth,
+                    Some(&actor),
+                    &rec,
+                    a_holds && b_holds,
+                );
+                assert_effects_agree(
+                    &resource,
+                    &forbid_then_auth_unless,
+                    Some(&actor),
+                    &rec,
+                    !a_holds && !b_holds,
+                );
+
+                for c in &vals {
+                    let c_holds = *c == crate::Value::Bool(true);
+                    let rec3 = fields! {
+                        "flag_a" => a.clone(),
+                        "flag_b" => b.clone(),
+                        "flag_c" => c.clone(),
+                    };
+                    assert_effects_agree(
+                        &resource,
+                        &auth_unless_chain,
+                        Some(&actor),
+                        &rec3,
+                        !a_holds || (!b_holds && c_holds),
+                    );
+                    assert_effects_agree(
+                        &resource,
+                        &auth_then_forbid_unless,
+                        Some(&actor),
+                        &rec3,
+                        a_holds || (b_holds && c_holds),
+                    );
+                }
+            }
+        }
+
+        // Compound And/Or inside ForbidIf/AuthorizeUnless with nulls.
+        const AND_AB: &[Check] = &[
+            Check::Eq {
+                field: "flag_a",
+                value: ConstValue::Bool(true),
+            },
+            Check::Eq {
+                field: "flag_b",
+                value: ConstValue::Bool(true),
+            },
+        ];
+        const OR_AB: &[Check] = &[
+            Check::Eq {
+                field: "flag_a",
+                value: ConstValue::Bool(true),
+            },
+            Check::Eq {
+                field: "flag_b",
+                value: ConstValue::Bool(true),
+            },
+        ];
+        let forbid_and = [
+            PolicyEffect::ForbidIf(Check::And(AND_AB)),
+            PolicyEffect::AuthorizeIf(Check::Always),
+        ];
+        let auth_unless_or = [PolicyEffect::AuthorizeUnless(Check::Or(OR_AB))];
+        for a in &vals {
+            for b in &vals {
+                let a_holds = *a == crate::Value::Bool(true);
+                let b_holds = *b == crate::Value::Bool(true);
+                let rec = fields! { "flag_a" => a.clone(), "flag_b" => b.clone() };
+                assert_effects_agree(
+                    &resource,
+                    &forbid_and,
+                    Some(&actor),
+                    &rec,
+                    !(a_holds && b_holds),
+                );
+                assert_effects_agree(
+                    &resource,
+                    &auth_unless_or,
+                    Some(&actor),
+                    &rec,
+                    !(a_holds || b_holds),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_check_fails_closed_in_each_clause_kind() {
+        let resource = semantics_resource(&[], &[]);
+        let actor = Actor::new("alice");
+        let rec = fields! { "ci_owner" => "alice", "flag_a" => true };
+        let unsupported = Check::RelatesToActor { field: "ci_owner" };
+
+        // AuthorizeIf(Unsupported): does not decide -> moves on to next clause.
+        assert_effects_agree(
+            &resource,
+            &[PolicyEffect::AuthorizeIf(unsupported)],
+            Some(&actor),
+            &rec,
+            false,
+        );
+        assert_effects_agree(
+            &resource,
+            &[
+                PolicyEffect::AuthorizeIf(unsupported),
+                PolicyEffect::AuthorizeIf(Check::Always),
+            ],
+            Some(&actor),
+            &rec,
+            true,
+        );
+
+        // AuthorizeUnless(Unsupported): does not decide -> moves on to next clause.
+        assert_effects_agree(
+            &resource,
+            &[PolicyEffect::AuthorizeUnless(unsupported)],
+            Some(&actor),
+            &rec,
+            false,
+        );
+        assert_effects_agree(
+            &resource,
+            &[
+                PolicyEffect::AuthorizeUnless(unsupported),
+                PolicyEffect::AuthorizeIf(Check::Always),
+            ],
+            Some(&actor),
+            &rec,
+            true,
+        );
+
+        // ForbidIf(Unsupported): decides forbidden, unless an earlier clause already authorized.
+        assert_effects_agree(
+            &resource,
+            &[
+                PolicyEffect::ForbidIf(unsupported),
+                PolicyEffect::AuthorizeIf(Check::Always),
+            ],
+            Some(&actor),
+            &rec,
+            false,
+        );
+        assert_effects_agree(
+            &resource,
+            &[
+                PolicyEffect::AuthorizeIf(Check::Always),
+                PolicyEffect::ForbidIf(unsupported),
+            ],
+            Some(&actor),
+            &rec,
+            true,
+        );
+
+        // ForbidUnless(Unsupported): decides forbidden, unless an earlier clause already authorized.
+        assert_effects_agree(
+            &resource,
+            &[
+                PolicyEffect::ForbidUnless(unsupported),
+                PolicyEffect::AuthorizeIf(Check::Always),
+            ],
+            Some(&actor),
+            &rec,
+            false,
+        );
+        assert_effects_agree(
+            &resource,
+            &[
+                PolicyEffect::AuthorizeIf(Check::Always),
+                PolicyEffect::ForbidUnless(unsupported),
+            ],
+            Some(&actor),
+            &rec,
+            true,
+        );
+    }
+
+    #[test]
+    fn bypass_position_follows_ash_semantics() {
+        // [policy P1, bypass B1, policy P2]: P1 must pass; B1 skips only P2.
+        static MIDDLE_BYPASS: &[PolicyDef] = &[
+            PolicyDef::when(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_a",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+            PolicyDef::bypass(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_b",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+            PolicyDef::when(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_c",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+        ];
+        let resource = semantics_resource(MIDDLE_BYPASS, &[]);
+        let actor = Actor::new(Uuid::new_v4());
+
+        for a in [false, true] {
+            for b in [false, true] {
+                for c in [false, true] {
+                    let rec = fields! { "flag_a" => a, "flag_b" => b, "flag_c" => c };
+                    let expected = a && (b || c);
+                    assert_policies_agree(&resource, Some(&actor), &rec, expected);
+                }
+            }
+        }
+
+        // [bypass B1] alone: allows iff B1 authorizes.
+        static BYPASS_ONLY: &[PolicyDef] = &[PolicyDef::bypass(
+            PolicyWhen::Always,
+            &[PolicyEffect::AuthorizeIf(Check::Eq {
+                field: "flag_a",
+                value: ConstValue::Bool(true),
+            })],
+        )];
+        let bypass_only = semantics_resource(BYPASS_ONLY, &[]);
+        assert_policies_agree(
+            &bypass_only,
+            Some(&actor),
+            &fields! { "flag_a" => true },
+            true,
+        );
+        assert_policies_agree(
+            &bypass_only,
+            Some(&actor),
+            &fields! { "flag_a" => false },
+            false,
+        );
+
+        // [policy P1, bypass B1] (bypass at end): P1 still required; failing B1 is ignored.
+        static TRAILING_BYPASS: &[PolicyDef] = &[
+            PolicyDef::when(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_a",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+            PolicyDef::bypass(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_b",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+        ];
+        let trailing = semantics_resource(TRAILING_BYPASS, &[]);
+        for a in [false, true] {
+            for b in [false, true] {
+                let rec = fields! { "flag_a" => a, "flag_b" => b };
+                assert_policies_agree(&trailing, Some(&actor), &rec, a);
+            }
+        }
+
+        // Interleaved: [bypass B1, policy P1, bypass B2, policy P2].
+        static INTERLEAVED: &[PolicyDef] = &[
+            PolicyDef::bypass(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::ActorAttributeEquals {
+                    attr: "role",
+                    value: ConstValue::Str("super"),
+                })],
+            ),
+            PolicyDef::when(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_a",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+            PolicyDef::bypass(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_b",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+            PolicyDef::when(
+                PolicyWhen::Always,
+                &[PolicyEffect::AuthorizeIf(Check::Eq {
+                    field: "flag_c",
+                    value: ConstValue::Bool(true),
+                })],
+            ),
+        ];
+        let interleaved = semantics_resource(INTERLEAVED, &[]);
+        let super_actor = Actor::new(Uuid::new_v4()).with("role", "super");
+        let regular_actor = Actor::new(Uuid::new_v4()).with("role", "user");
+
+        for a in [false, true] {
+            for b in [false, true] {
+                for c in [false, true] {
+                    let rec = fields! { "flag_a" => a, "flag_b" => b, "flag_c" => c };
+                    assert_policies_agree(&interleaved, Some(&super_actor), &rec, true);
+                    assert_policies_agree(&interleaved, Some(&regular_actor), &rec, a && (b || c));
+                }
+            }
+        }
+
+        // System actor bypasses even a failing leading policy.
+        let system = Actor::system();
+        assert_policies_agree(
+            &resource,
+            Some(&system),
+            &fields! { "flag_a" => false, "flag_b" => false, "flag_c" => false },
+            true,
+        );
+    }
+
+    #[test]
+    fn field_policy_forbid_only_and_ordered_clauses_agree() {
+        static FIELD_POLICIES: &[FieldPolicyDef] = &[FieldPolicyDef::new(
+            "secret",
+            &[PolicyEffect::ForbidIf(Check::Eq {
+                field: "flag_a",
+                value: ConstValue::Bool(true),
+            })],
+        )];
+        let resource = semantics_resource(&[], FIELD_POLICIES);
+        let actor = Actor::new(Uuid::new_v4());
+
+        // Forbid-only field policy denies even when flag_a is false.
+        let cond = field_read_condition(&resource, "secret", Some(&actor)).unwrap();
+        assert_eq!(cond, Some(Filter::False));
+        for flag in [false, true] {
+            let rec = fields! { "flag_a" => flag, "secret" => "top" };
+            let hidden = hidden_fields(&resource, Some(&actor), &rec).unwrap();
+            assert!(hidden.contains(&"secret"));
+        }
+
+        // System actor still sees the field.
+        let system = Actor::system();
+        assert_eq!(
+            field_read_condition(&resource, "secret", Some(&system)).unwrap(),
+            None
+        );
+        assert!(
+            hidden_fields(
+                &resource,
+                Some(&system),
+                &fields! { "flag_a" => true, "secret" => "top" },
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 }
