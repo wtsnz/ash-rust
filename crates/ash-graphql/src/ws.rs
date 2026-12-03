@@ -3,16 +3,16 @@
 //! Absinthe, which serves AshGraphql's subscriptions, deduplicates them: subscribers to the
 //! same document in the same context share one execution, so each event is resolved once
 //! and the result pushed to all of them. This does the same for `graphql-transport-ws`.
-//! Subscribers to the same document with the same operation name and variables, running as
-//! the same actor in the same tenant, share one stream: each event is resolved and
-//! serialized once, and every subscriber receives the same text. Who a connection runs as
-//! comes from its upgrade request's headers, through the router's
-//! [`RequestData`](crate::axum::RequestData), as Absinthe gives each socket its own
-//! context.
+//! Authenticated subscribers use their own bound scopes. An explicit group runs
+//! the subscription as its retained generic context. The key contains the complete
+//! bound scope and backend identity; an app string cannot authorize sharing.
+//! Anonymous readers share within their Runtime and tenant. Both protocols validate
+//! connection-init parameters through the server binder before acknowledging.
 //!
 //! Queries and mutations sent over the socket run for their sender alone. Every frame
 //! matches async-graphql's own handler: `next` for each response, errors included, then
-//! `complete`. The older `graphql-ws` protocol is still served by that handler.
+//! `complete`. The older `graphql-ws` protocol uses `data` frames and unshared streams,
+//! with the same application context binder.
 //!
 //! Buffers are bounded. A subscriber that falls more than [`SHARED_BUFFER`] events behind
 //! its stream, because its connection is slow, is told how many it missed
@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, Weak};
 use async_graphql::dynamic::Schema;
 use async_graphql::parser::types::{DocumentOperations, OperationType};
 use async_graphql::{Request, Variables};
-use async_graphql_axum::{GraphQLProtocol, GraphQLWebSocket};
+use async_graphql_axum::GraphQLProtocol;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -42,9 +42,9 @@ pub const SHARED_BUFFER: usize = 4096;
 const CONNECTION_BUFFER: usize = 1024;
 
 /// Upgrades a request to `/graphql/ws`: `graphql-transport-ws` with shared subscriptions
-/// when the client offers it, otherwise async-graphql's handler for `graphql-ws`.
+/// when the client offers it, otherwise unshared streams for `graphql-ws`.
 pub(crate) fn upgrade(
-    protocol: GraphQLProtocol,
+    _protocol: GraphQLProtocol,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
     schema: Schema,
@@ -60,11 +60,11 @@ pub(crate) fn upgrade(
     if transport_ws {
         upgrade
             .protocols(["graphql-transport-ws"])
-            .on_upgrade(move |socket| serve(socket, schema, hub, headers, request_data))
+            .on_upgrade(move |socket| serve(socket, schema, hub, headers, request_data, false))
     } else {
         upgrade
             .protocols(["graphql-ws"])
-            .on_upgrade(move |socket| GraphQLWebSocket::new(socket, schema, protocol).serve())
+            .on_upgrade(move |socket| serve(socket, schema, hub, headers, request_data, true))
     }
 }
 
@@ -97,7 +97,7 @@ impl SubscribePayload {
     }
 
     /// The stream this subscription can share, if it's a subscription.
-    fn key(&self, scope: &str) -> Option<Key> {
+    fn key(&self, scope: ash_core::SubscriptionScope) -> Option<Key> {
         let document = async_graphql::parser::parse_query(&self.query).ok()?;
         let operation = match (&document.operations, &self.operation_name) {
             (DocumentOperations::Single(operation), _) => operation,
@@ -107,7 +107,7 @@ impl SubscribePayload {
             (DocumentOperations::Multiple(_), None) => return None,
         };
         (operation.node.ty == OperationType::Subscription).then(|| Key {
-            scope: scope.to_string(),
+            scope,
             query: self.query.clone(),
             operation_name: self.operation_name.clone(),
             variables: self
@@ -119,12 +119,24 @@ impl SubscribePayload {
     }
 }
 
+fn is_subscription(payload: &SubscribePayload) -> bool {
+    let Ok(document) = async_graphql::parser::parse_query(&payload.query) else {
+        return false;
+    };
+    let operation = match (&document.operations, &payload.operation_name) {
+        (DocumentOperations::Single(operation), _) => Some(operation),
+        (DocumentOperations::Multiple(operations), Some(name)) => operations.get(name.as_str()),
+        _ => None,
+    };
+    operation.is_some_and(|operation| operation.node.ty == OperationType::Subscription)
+}
+
 /// What makes two subscriptions the same, so they can share a stream.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
     /// Who the subscription runs as (see [`RequestData`](crate::axum::RequestData)):
     /// subscribers in different scopes never share a stream.
-    scope: String,
+    scope: ash_core::SubscriptionScope,
     query: String,
     operation_name: Option<String>,
     variables: String,
@@ -208,7 +220,10 @@ impl Hub {
     /// Forgets the stream for `key` that's ending, unless it's been replaced already.
     fn ended(&self, key: &Key, generation: u64) {
         let mut streams = self.streams.lock().expect("hub lock");
-        if streams.get(key).is_some_and(|shared| shared.generation == generation) {
+        if streams
+            .get(key)
+            .is_some_and(|shared| shared.generation == generation)
+        {
             streams.remove(key);
         }
     }
@@ -247,7 +262,11 @@ struct Member {
 
 impl Member {
     async fn recv(&mut self) -> Result<Frame, broadcast::error::RecvError> {
-        self.receiver.as_mut().expect("a receiver until dropped").recv().await
+        self.receiver
+            .as_mut()
+            .expect("a receiver until dropped")
+            .recv()
+            .await
     }
 }
 
@@ -280,29 +299,42 @@ fn missed(count: u64) -> String {
     .to_string()
 }
 
+enum SubscriptionProtocol {
+    Transport {
+        scope: Option<ash_core::SubscriptionScope>,
+    },
+    Legacy,
+}
+
 /// Runs one subscription for a connection until it completes or is cancelled.
 async fn subscribe(
     id: String,
     payload: SubscribePayload,
     request: Request,
-    scope: String,
+    protocol: SubscriptionProtocol,
     schema: Schema,
     hub: Arc<Hub>,
     out: mpsc::Sender<Message>,
 ) {
-    match payload.key(&scope) {
+    let (next_kind, key) = match protocol {
+        SubscriptionProtocol::Transport { scope } => {
+            ("next", scope.and_then(|scope| payload.key(scope)))
+        }
+        SubscriptionProtocol::Legacy => ("data", None),
+    };
+    match key {
         Some(key) => {
             let mut member = hub.join(&schema, key, request);
             loop {
                 match member.recv().await {
                     Ok(Frame::Next(json)) => {
-                        if out.send(frame(&id, "next", Some(&json))).await.is_err() {
+                        if out.send(frame(&id, next_kind, Some(&json))).await.is_err() {
                             return;
                         }
                     }
                     Ok(Frame::Complete) | Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(count)) => {
-                        let _ = out.send(frame(&id, "next", Some(&missed(count)))).await;
+                        let _ = out.send(frame(&id, next_kind, Some(&missed(count)))).await;
                         break;
                     }
                 }
@@ -313,7 +345,7 @@ async fn subscribe(
             let mut stream = schema.execute_stream(request);
             while let Some(response) = stream.next().await {
                 let json = serde_json::to_string(&response).expect("a response serializes");
-                if out.send(frame(&id, "next", Some(&json))).await.is_err() {
+                if out.send(frame(&id, next_kind, Some(&json))).await.is_err() {
                     return;
                 }
             }
@@ -322,13 +354,14 @@ async fn subscribe(
     let _ = out.send(frame(&id, "complete", None)).await;
 }
 
-/// Speaks `graphql-transport-ws` on one connection.
+/// Speaks either supported protocol through the same application binder.
 async fn serve(
     socket: WebSocket,
     schema: Schema,
     hub: Arc<Hub>,
     headers: HeaderMap,
     request_data: Arc<dyn crate::axum::RequestData>,
+    legacy: bool,
 ) {
     let (mut sink, mut incoming) = socket.split();
     let (out, mut queued) = mpsc::channel::<Message>(CONNECTION_BUFFER);
@@ -349,6 +382,7 @@ async fn serve(
 
     let mut subscriptions: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut acknowledged = false;
+    let mut bound_headers = headers.clone();
     while let Some(Ok(message)) = incoming.next().await {
         let text = match message {
             Message::Text(text) => text,
@@ -362,9 +396,23 @@ async fn serve(
         match message.kind.as_str() {
             "connection_init" => {
                 if acknowledged {
-                    let _ = out.send(close(4429, "Too many initialisation requests")).await;
+                    let _ = out
+                        .send(close(4429, "Too many initialisation requests"))
+                        .await;
                     break;
                 }
+                bound_headers = match request_data
+                    .connection_init_async(&headers, message.payload.as_ref())
+                    .await
+                {
+                    Ok(headers) => headers,
+                    Err(_) => {
+                        let _ = out
+                            .send(close(4403, "Connection credentials rejected"))
+                            .await;
+                        break;
+                    }
+                };
                 acknowledged = true;
                 let ack = Message::Text(r#"{"type":"connection_ack"}"#.into());
                 if out.send(ack).await.is_err() {
@@ -378,7 +426,7 @@ async fn serve(
                 };
                 let _ = out.send(Message::Text(pong.into())).await;
             }
-            "subscribe" => {
+            "subscribe" | "start" if (message.kind == "start") == legacy => {
                 if !acknowledged {
                     let _ = out.send(close(4401, "Unauthorized")).await;
                     break;
@@ -395,23 +443,38 @@ async fn serve(
                 if let Some(previous) = subscriptions.remove(&id) {
                     previous.abort();
                 }
-                let (request, scope) = request_data.apply(&headers, payload.request());
+                let bound = request_data
+                    .apply_async(&bound_headers, payload.request())
+                    .await;
+                // Queries and mutations always use their member's binding. Both
+                // subscription protocols resolve explicit groups as the generic actor.
+                let (request, scope) = if is_subscription(&payload) {
+                    bound.subscription()
+                } else {
+                    (bound.into_request(), None)
+                };
+                let request = request.data(crate::request::RequireBoundContext);
                 let task = tokio::spawn(subscribe(
                     id.clone(),
                     payload,
                     request,
-                    scope,
+                    if legacy {
+                        SubscriptionProtocol::Legacy
+                    } else {
+                        SubscriptionProtocol::Transport { scope }
+                    },
                     schema.clone(),
                     Arc::clone(&hub),
                     out.clone(),
                 ));
                 subscriptions.insert(id, task);
             }
-            "complete" => {
+            "complete" | "stop" if (message.kind == "stop") == legacy => {
                 if let Some(task) = message.id.and_then(|id| subscriptions.remove(&id)) {
                     task.abort();
                 }
             }
+            "connection_terminate" if legacy => break,
             _ => {}
         }
     }

@@ -1,9 +1,7 @@
-
-
 use crate::error::{Error, Result};
 use crate::filter::Filter;
-use crate::resource::{IdentityDef, ResourceDef};
-use crate::value::{FieldMap, Value};
+use crate::resource::ResourceDef;
+use crate::value::FieldMap;
 
 #[derive(Clone, Debug, Default)]
 pub struct Sort {
@@ -16,6 +14,9 @@ pub struct Sort {
     /// Where nulls go: first, or last. `None`: as Ash places them, last ascending and
     /// first descending.
     pub nulls_first: Option<bool>,
+    /// Use projected aggregate operands, as client sorts do. Trusted preparations
+    /// leave this false and may order by stored derived values.
+    pub projected: bool,
 }
 
 impl Sort {
@@ -34,8 +35,12 @@ impl Sort {
     }
 }
 
+/// Inert compiler input, also available to migration tooling. It cannot execute on
+/// a data layer without an opaque core-built plan.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledQuery {
+    pub lock: Option<crate::ReadLock>,
+    pub distinct_on: Option<crate::DistinctOn>,
     pub filter: Option<Filter>,
     pub sort: Vec<Sort>,
     /// The attributes to read, as Ash's `select`: `None` reads every one. The primary key
@@ -50,6 +55,9 @@ pub struct CompiledQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub tenant: Option<String>,
+    /// Request context metadata (`ctx.metadata()`), available to `^context(...)` in policies,
+    /// calculations, and aggregate filters.
+    pub context: FieldMap,
 }
 
 /// How a row of a relationship's destination relates to the key it's read for.
@@ -70,25 +78,66 @@ pub enum PerKey<'a> {
 }
 
 impl CompiledQuery {
+    /// Builds a [`TemplateEnv`](crate::TemplateEnv) carrying this query's actor, tenant,
+    /// and request context metadata.
+    pub fn template_env(&self) -> crate::TemplateEnv<'_> {
+        crate::TemplateEnv::from_parts(self.actor.as_ref(), self.tenant.as_deref(), &self.context)
+    }
+
+    /// Only explicit server predicates and sorts may require an unprojected value.
+    pub fn needs_trusted_value(&self, field: &str) -> bool {
+        let mut fields = Vec::new();
+        if let Some(filter) = &self.filter {
+            filter.collect_trusted_fields(&mut fields);
+        }
+        fields.contains(&field)
+            || self
+                .sort
+                .iter()
+                .any(|sort| !sort.projected && sort.field == field)
+    }
+
+    /// Validate opaque calculation contracts before execution, even for an empty table.
+    pub fn validate_calculations(&self, resource: &ResourceDef) -> Result<()> {
+        let mut names: Vec<&str> = self.calculations.iter().map(String::as_str).collect();
+        names.extend(self.sort.iter().map(|sort| sort.field.as_str()));
+        if let Some(filter) = &self.filter {
+            filter.collect_fields(&mut names);
+        }
+        for name in names {
+            if let Some(calc) = resource.calculation(name) {
+                calc.validate_dependencies(resource)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the query reads `attribute` of `resource`: it's selected, or the primary
-    /// key, or the query selects everything, or it asks for a calculation only Rust can
-    /// compute, which reads whatever of the record it likes.
+    /// key, or the query selects everything, or a Rust calculation declares it as an
+    /// input.
     pub fn reads(&self, resource: &ResourceDef, attribute: &crate::resource::AttributeDef) -> bool {
         attribute.primary_key
             || self
                 .select
                 .as_ref()
                 .is_none_or(|select| select.iter().any(|name| name == attribute.name))
-            || self.custom_calculations(resource).next().is_some()
+            || self.custom_calculations(resource).any(|calc| {
+                calc.dependency_fields()
+                    .is_ok_and(|fields| fields.iter().any(|field| field == attribute.name))
+                    || crate::field_policy_fields(resource).contains(&attribute.name)
+            })
     }
 
     /// The calculations the query asks for that only Rust can compute: a SQL data layer
     /// computes them from the record it reads, after reading it.
-    pub fn custom_calculations<'a>(&'a self, resource: &'a ResourceDef) -> impl Iterator<Item = &'a crate::expr::CalculationDef> + 'a {
+    pub fn custom_calculations<'a>(
+        &'a self,
+        resource: &'a ResourceDef,
+    ) -> impl Iterator<Item = &'a crate::expr::CalculationDef> + 'a {
         self.calculations
             .iter()
             .filter_map(|name| resource.calculation(name))
-            .filter(|calc| calc.expr.is_custom())
+            .filter(|calc| calc.is_custom())
     }
 }
 
@@ -97,42 +146,37 @@ impl CompiledQuery {
     label = "not a DataLayer",
     note = "use Memory, Sqlite, Postgres, or implement DataLayer"
 )]
+/// Backend execution requires core-built plans, even when the app owns the backend.
+///
+/// ```compile_fail,E0308
+/// async fn raw<D: ash_core::DataLayer>(data: &D, query: &ash_core::CompiledQuery) {
+///     data.run_query(query).await;
+/// }
+/// ```
+///
+/// ```compile_fail,E0432
+/// use ash_core::insert;
+/// ```
 pub trait DataLayer: Send + Sync {
-    /// Writes a new record. `tenant` is the context's: a data layer that keeps
-    /// context-tenant resources apart (a Postgres schema, a memory table per tenant) writes
-    /// it there, as Ash's data layers do with a changeset's tenant.
-    fn create(
-        &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-        fields: FieldMap,
-    ) -> impl Future<Output = Result<FieldMap>> + Send;
+    /// Write the prepared fields in the plan's bound tenant. Context tenancy selects
+    /// the tenant namespace; attribute tenancy has already stamped the fields.
+    fn create(&self, plan: &crate::CreatePlan<'_>)
+    -> impl Future<Output = Result<FieldMap>> + Send;
 
-    fn update(
-        &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-        fields: FieldMap,
-    ) -> impl Future<Output = Result<FieldMap>> + Send;
+    fn update(&self, plan: &crate::UpdatePlan<'_>)
+    -> impl Future<Output = Result<FieldMap>> + Send;
 
-    fn destroy(
-        &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-    ) -> impl Future<Output = Result<()>> + Send;
+    fn destroy(&self, plan: &crate::DestroyPlan<'_>) -> impl Future<Output = Result<()>> + Send;
 
     fn run_query(
         &self,
-        resource: &ResourceDef,
-        query: &CompiledQuery,
+        plan: &crate::QueryPlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send;
 
-    /// Whether this data layer runs updates as one statement, checking conditions and
-    /// raising their errors within it, as Ash's data layers that can `update_query` and
-    /// `expr_error`. One that can't has updates read their record first.
+    /// Whether this data layer runs updates as one statement, as Ash's data layers that can
+    /// `update_query`. One that can't falls back to reading the record first, matching
+    /// Elixir Ash (`Ash.Actions.Update` only enforces `require_atomic?` on atomic-capable
+    /// data layers).
     fn can_update_atomically(&self, _resource: &ResourceDef) -> bool {
         false
     }
@@ -146,8 +190,8 @@ pub trait DataLayer: Send + Sync {
 
     /// Runs `work` in one of this data layer's transactions, given the data layer that
     /// writes within it, as Ash runs an action in a transaction (`transaction?: true`)
-    /// where its data layer can transact. One that can't, as Ash's ETS layer can't, gives
-    /// `None` and `work` runs as it is: the default.
+    /// where its data layer can transact. Unsupported backends pass `None`; the core
+    /// rejects multi-record actions before invoking their work.
     fn in_transaction<T, F, Fut>(&self, work: F) -> impl Future<Output = Result<T>> + Send
     where
         Self: Sized,
@@ -164,13 +208,11 @@ pub trait DataLayer: Send + Sync {
     /// it was. Returns the updated records.
     fn update_atomic(
         &self,
-        resource: &ResourceDef,
-        _query: &CompiledQuery,
-        _update: &crate::atomic::AtomicUpdate,
+        plan: &crate::AtomicUpdatePlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
         std::future::ready(Err(Error::Invalid(format!(
             "this data layer can't update {} atomically",
-            resource.name
+            plan.resource().name
         ))))
     }
 
@@ -186,13 +228,11 @@ pub trait DataLayer: Send + Sync {
     /// Returns the deleted records.
     fn destroy_atomic(
         &self,
-        resource: &ResourceDef,
-        _query: &CompiledQuery,
-        _conditions: &[crate::atomic::AtomicCondition],
+        plan: &crate::AtomicDestroyPlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
         std::future::ready(Err(Error::Invalid(format!(
             "this data layer can't destroy {} atomically",
-            resource.name
+            plan.resource().name
         ))))
     }
 
@@ -211,26 +251,19 @@ pub trait DataLayer: Send + Sync {
     /// rows, in the order of `keys`, a key given twice getting its rows twice.
     fn run_query_per_key(
         &self,
-        resource: &ResourceDef,
-        _query: &CompiledQuery,
-        _by: &PerKey<'_>,
-        _keys: &[crate::value::Value],
+        plan: &crate::PerKeyPlan<'_>,
     ) -> impl Future<Output = Result<Vec<Vec<FieldMap>>>> + Send {
         std::future::ready(Err(Error::Invalid(format!(
             "this data layer can't read {} once per key",
-            resource.name
+            plan.resource().name
         ))))
     }
 
     /// How many records `query` would return, as Ash's data layers count with an
     /// aggregate query. A data layer that can count without reading the records (a SQL
     /// `COUNT(*)`) should; by default it reads them.
-    fn count(
-        &self,
-        resource: &ResourceDef,
-        query: &CompiledQuery,
-    ) -> impl Future<Output = Result<usize>> + Send {
-        async move { Ok(self.run_query(resource, query).await?.len()) }
+    fn count(&self, plan: &crate::CountPlan<'_>) -> impl Future<Output = Result<usize>> + Send {
+        async move { Ok(self.run_query(plan.read()).await?.len()) }
     }
 
     /// A page of records, `page`, and how many records `count` matches, read at once, as
@@ -239,38 +272,29 @@ pub trait DataLayer: Send + Sync {
     /// should.
     fn run_query_with_count(
         &self,
-        resource: &ResourceDef,
-        page: &CompiledQuery,
-        count: &CompiledQuery,
+        plan: &crate::QueryWithCountPlan<'_>,
     ) -> impl Future<Output = Result<(Vec<FieldMap>, usize)>> + Send {
-        futures_util::future::try_join(self.run_query(resource, page), self.count(resource, count))
+        futures_util::future::try_join(self.run_query(plan.page()), self.count(plan.count()))
     }
 
     fn upsert(
         &self,
-        resource: &ResourceDef,
-        _tenant: Option<&str>,
-        _id: Value,
-        _fields: FieldMap,
-        _identity: &IdentityDef,
-        _update_fields: &[String],
+        plan: &crate::UpsertPlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
         std::future::ready(Err(Error::Invalid(format!(
             "upsert is not supported for resource `{}` by this data layer",
-            resource.name
+            plan.resource().name
         ))))
     }
 
     fn bulk_create(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        rows: Vec<(Value, FieldMap)>,
+        plan: &crate::BulkCreatePlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
         async move {
-            let mut results = Vec::with_capacity(rows.len());
-            for (id, fields) in rows {
-                results.push(self.create(resource, tenant, id, fields).await?);
+            let mut results = Vec::with_capacity(plan.rows().len());
+            for row in plan.rows() {
+                results.push(self.create(row).await?);
             }
             Ok(results)
         }
@@ -278,13 +302,11 @@ pub trait DataLayer: Send + Sync {
 
     fn bulk_destroy(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        ids: &[Value],
+        plan: &crate::BulkDestroyPlan<'_>,
     ) -> impl Future<Output = Result<()>> + Send {
         async move {
-            for id in ids {
-                self.destroy(resource, tenant, id.clone()).await?;
+            for row in plan.rows() {
+                self.destroy(row).await?;
             }
             Ok(())
         }
@@ -296,14 +318,12 @@ pub trait DataLayer: Send + Sync {
     /// layer that can write the batch at once (one statement, one round trip) should.
     fn bulk_update(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        rows: Vec<(Value, FieldMap)>,
+        plan: &crate::BulkUpdatePlan<'_>,
     ) -> impl Future<Output = Result<Vec<Result<FieldMap>>>> + Send {
         async move {
-            let mut results = Vec::with_capacity(rows.len());
-            for (id, fields) in rows {
-                results.push(self.update(resource, tenant, id, fields).await);
+            let mut results = Vec::with_capacity(plan.rows().len());
+            for row in plan.rows() {
+                results.push(self.update(row).await);
             }
             Ok(results)
         }
@@ -327,51 +347,48 @@ fn no_data_layer<T>(resource: &ResourceDef) -> std::future::Ready<Result<T>> {
 impl DataLayer for NoDataLayer {
     fn create(
         &self,
-        resource: &ResourceDef,
-        _tenant: Option<&str>,
-        _id: Value,
-        _fields: FieldMap,
+        plan: &crate::CreatePlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
-        no_data_layer(resource)
+        no_data_layer(plan.resource())
     }
 
     fn update(
         &self,
-        resource: &ResourceDef,
-        _tenant: Option<&str>,
-        _id: Value,
-        _fields: FieldMap,
+        plan: &crate::UpdatePlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
-        no_data_layer(resource)
+        no_data_layer(plan.resource())
     }
 
-    fn destroy(
-        &self,
-        resource: &ResourceDef,
-        _tenant: Option<&str>,
-        _id: Value,
-    ) -> impl Future<Output = Result<()>> + Send {
-        no_data_layer(resource)
+    fn destroy(&self, plan: &crate::DestroyPlan<'_>) -> impl Future<Output = Result<()>> + Send {
+        no_data_layer(plan.resource())
     }
 
     fn run_query(
         &self,
-        resource: &ResourceDef,
-        _query: &CompiledQuery,
+        plan: &crate::QueryPlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
-        no_data_layer(resource)
+        no_data_layer(plan.resource())
     }
 
     fn upsert(
         &self,
-        resource: &ResourceDef,
-        _tenant: Option<&str>,
-        _id: Value,
-        _fields: FieldMap,
-        _identity: &IdentityDef,
-        _update_fields: &[String],
+        plan: &crate::UpsertPlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
-        no_data_layer(resource)
+        no_data_layer(plan.resource())
+    }
+
+    fn update_atomic(
+        &self,
+        plan: &crate::AtomicUpdatePlan<'_>,
+    ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        no_data_layer(plan.resource())
+    }
+
+    fn destroy_atomic(
+        &self,
+        plan: &crate::AtomicDestroyPlan<'_>,
+    ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        no_data_layer(plan.resource())
     }
 }
 

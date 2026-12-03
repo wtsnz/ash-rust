@@ -29,14 +29,19 @@ impl MultiResult {
         self.values.insert(name.into(), Arc::new(value));
     }
 
-    pub(crate) fn insert_arc(&mut self, name: impl Into<String>, value: Arc<dyn Any + Send + Sync>) {
+    pub(crate) fn insert_arc(
+        &mut self,
+        name: impl Into<String>,
+        value: Arc<dyn Any + Send + Sync>,
+    ) {
         self.values.insert(name.into(), value);
     }
 
     pub fn get<T: 'static>(&self, name: &str) -> Result<&T> {
-        let arc = self.values.get(name).ok_or_else(|| {
-            Error::Invalid(format!("step `{name}` not found in MultiResult"))
-        })?;
+        let arc = self
+            .values
+            .get(name)
+            .ok_or_else(|| Error::Invalid(format!("step `{name}` not found in MultiResult")))?;
         arc.downcast_ref::<T>().ok_or_else(|| {
             Error::Invalid(format!(
                 "step `{name}` result type mismatch: expected {}",
@@ -46,9 +51,10 @@ impl MultiResult {
     }
 
     pub fn get_arc<T: Send + Sync + 'static>(&self, name: &str) -> Result<Arc<T>> {
-        let arc = self.values.get(name).ok_or_else(|| {
-            Error::Invalid(format!("step `{name}` not found in MultiResult"))
-        })?;
+        let arc = self
+            .values
+            .get(name)
+            .ok_or_else(|| Error::Invalid(format!("step `{name}` not found in MultiResult")))?;
         arc.clone().downcast::<T>().map_err(|_| {
             Error::Invalid(format!(
                 "step `{name}` result type mismatch: expected {}",

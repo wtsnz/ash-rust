@@ -1,6 +1,4 @@
-use ash_core::{
-    resource, Context, DataLayerKind, DataLayerRegistry, Resource, SchemaSupport,
-};
+use ash_core::{DataLayerKind, DataLayerRegistry, Error, Resource, SchemaSupport, resource};
 use ash_memory::Memory;
 use ash_sqlite::Sqlite;
 use uuid::Uuid;
@@ -76,7 +74,7 @@ async fn test_resource_bound_data_layer_registry() {
         .register_kind(DataLayerKind::Memory, memory.clone())
         .with_schema_support(sqlite);
 
-    let ctx = Context::new(registry);
+    let ctx = ash_core::Runtime::new(registry).bootstrap();
 
     // Invariant 1: Resource metadata correctly reflects declared data_layer
     assert_eq!(User::DEF.data_layer, DataLayerKind::Sqlite);
@@ -113,29 +111,27 @@ async fn test_resource_bound_data_layer_registry() {
     assert_eq!(loaded_sessions[0].id, session.id);
 
     // Invariant 4: Direct query to Memory reveals Session exists there, but User does not
-    let mem_ctx = Context::new(memory);
+    let mem_ctx = ash_core::Runtime::new(memory).bootstrap();
     let mem_sessions = Session::query(&mem_ctx).all().await.unwrap();
     assert_eq!(mem_sessions.len(), 1);
 
-    // Invariant 5: Multi pipeline combining steps across both data layers seamlessly
-    let multi_res = ctx
+    // Invariant 5: Independent stores reject atomic pipelines before either write.
+    let result = ctx
         .multi()
-        .create("create_bob", User::create(&ctx).email("bob@example.com").name("Bob"))
+        .create(
+            "create_bob",
+            User::create(&ctx).email("bob@example.com").name("Bob"),
+        )
         .create_from("create_bob_session", |ctx_arg, res| {
             let bob: &User = res.get("create_bob").unwrap();
-            Session::create(ctx_arg).token("tok_bob_999").user_id(bob.id).changeset()
+            Session::create(ctx_arg)
+                .token("tok_bob_999")
+                .user_id(bob.id)
+                .changeset()
         })
         .commit()
-        .await
-        .unwrap();
-
-    let bob: &User = multi_res.get("create_bob").unwrap();
-    let bob_session: &Session = multi_res.get("create_bob_session").unwrap();
-
-    assert_eq!(bob.email, "bob@example.com");
-    assert_eq!(bob_session.user_id, bob.id);
-
-    // Verify both stores have the updated counts
-    assert_eq!(User::query(&ctx).count().await.unwrap(), 2);
-    assert_eq!(Session::query(&ctx).count().await.unwrap(), 2);
+        .await;
+    assert!(matches!(result, Err(Error::AtomicityUnsupported)));
+    assert_eq!(User::query(&ctx).count().await.unwrap(), 1);
+    assert_eq!(Session::query(&ctx).count().await.unwrap(), 1);
 }

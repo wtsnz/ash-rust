@@ -1,3 +1,6 @@
+#[path = "support/upsert.rs"]
+mod planned_upsert;
+
 use ash_core::{
     ActionDef, AttrType, AttributeDef, CalculationDef, CompiledQuery, Expr, Filter, IdentityDef,
     ResourceDef, Sort, Value,
@@ -19,10 +22,10 @@ static TICKET_ATTRS: &[AttributeDef] = &[
     AttributeDef::optional("priority", AttrType::Integer),
 ];
 
-static TICKET_CALCS: &[CalculationDef] = &[CalculationDef::new(
+static TICKET_CALCS: &[CalculationDef] = &[CalculationDef::from_expr(
     "subject_length",
     AttrType::Integer,
-    Expr::StringLength("subject"),
+    || Expr::field("subject").string_length(),
 )];
 
 static TICKET_IDENTS: &[IdentityDef] = &[IdentityDef::new("unique_subject", &["subject"])];
@@ -116,13 +119,13 @@ fn test_postgres_query_compilation() {
 
     let CompiledSql { sql, params } = compiler.compile_select(&TICKET_DEF, &query).unwrap();
 
-    assert!(sql.contains("WHERE (\"status\" = $1 AND length(\"subject\") > $2)"));
+    assert!(sql.contains("WHERE (\"status\" = $1 AND char_length(\"subject\") > $2)"));
     assert!(sql.contains("LIMIT $3"));
     assert_eq!(params.len(), 3);
 }
 
-#[test]
-fn test_postgres_insert_update_upsert_returning() {
+#[tokio::test]
+async fn test_postgres_insert_update_upsert_returning() {
     let dialect = PostgresDialect;
 
     // 1. Insert
@@ -146,22 +149,23 @@ fn test_postgres_insert_update_upsert_returning() {
     let compiled_up = compiler2
         .compile_update(&TICKET_DEF, id.into(), &update_fields)
         .unwrap();
-    assert!(compiled_up
-        .sql
-        .contains("UPDATE \"tickets\" SET \"status\" = $1 WHERE \"id\" = $2 RETURNING *"));
+    assert!(
+        compiled_up
+            .sql
+            .contains("UPDATE \"tickets\" SET \"status\" = $1 WHERE \"id\" = $2 RETURNING *")
+    );
 
     // 3. Upsert
-    let mut compiler3 = QueryCompiler::new(&dialect);
-    let compiled_upsert = compiler3
-        .compile_upsert(
-            &TICKET_DEF,
-            &fields,
-            &TICKET_IDENTS[0],
-            &["status".to_string()],
-        )
-        .unwrap();
+    let compiled_upsert = planned_upsert::compile(
+        &TICKET_DEF,
+        None,
+        &fields,
+        TICKET_IDENTS[0].name,
+        &["status"],
+    )
+    .await;
     assert!(compiled_upsert.sql.contains(
-        "ON CONFLICT (\"subject\") DO UPDATE SET \"status\" = EXCLUDED.\"status\" RETURNING *"
+        "ON CONFLICT (\"subject\") DO UPDATE SET \"status\" = EXCLUDED.\"status\" WHERE 1=1 RETURNING *"
     ));
 }
 
@@ -178,17 +182,35 @@ fn test_postgres_bulk_update_is_one_statement_for_rows_that_differ() {
     triages.insert("priority".into(), Value::Int(2));
 
     let compiled = QueryCompiler::new(&dialect)
-        .compile_bulk_update(&TICKET_DEF, &["status", "priority"], &[(Value::Uuid(closed), &closes), (Value::Uuid(triaged), &triages)])
+        .compile_bulk_update(
+            &TICKET_DEF,
+            &["status", "priority"],
+            &[
+                (Value::Uuid(closed), &closes),
+                (Value::Uuid(triaged), &triages),
+            ],
+        )
         .unwrap();
     assert!(compiled.sql.starts_with("UPDATE \"tickets\" SET \"status\" = \"v\".\"status\", \"priority\" = CASE WHEN \"v\".\"__ash_set_1\" THEN \"v\".\"priority\" ELSE \"tickets\".\"priority\" END FROM (VALUES "), "{}", compiled.sql);
     assert!(compiled.sql.ends_with(") AS \"v\" (\"id\", \"status\", \"__ash_set_1\", \"priority\") WHERE \"tickets\".\"id\" = \"v\".\"id\" RETURNING \"tickets\".*"), "{}", compiled.sql);
-    assert!(compiled.sql.contains(", FALSE, ") && compiled.sql.contains(", TRUE, "), "{}", compiled.sql);
+    assert!(
+        compiled.sql.contains(", FALSE, ") && compiled.sql.contains(", TRUE, "),
+        "{}",
+        compiled.sql
+    );
     // Each row binds its key and a value per column, set or not.
     assert_eq!(compiled.params.len(), 6);
 
     // Rows that all set the same columns need no flags.
     let compiled = QueryCompiler::new(&dialect)
-        .compile_bulk_update(&TICKET_DEF, &["status"], &[(Value::Uuid(closed), &closes), (Value::Uuid(triaged), &closes)])
+        .compile_bulk_update(
+            &TICKET_DEF,
+            &["status"],
+            &[
+                (Value::Uuid(closed), &closes),
+                (Value::Uuid(triaged), &closes),
+            ],
+        )
         .unwrap();
     assert!(!compiled.sql.contains("CASE"), "{}", compiled.sql);
     assert_eq!(compiled.params.len(), 4);
@@ -355,12 +377,15 @@ fn test_keyset_cursor_compilation() {
     let cursor_sql = compiler
         .compile_keyset_cursor(&TICKET_DEF, &cursor, &sorts)
         .unwrap();
-    // Expected format: ("priority" < ? OR ("priority" = ? AND "subject" > ?) OR ("priority" = ? AND "subject" = ? AND "id" > ?))
+    // The core planner supplies lexicographic comparisons, including null ordering.
     assert!(cursor_sql.contains("\"priority\" < ?"));
-    assert!(cursor_sql.contains("\"priority\" = ? AND \"subject\" > ?"));
-    assert!(cursor_sql.contains("\"priority\" = ? AND \"subject\" = ? AND \"id\" > ?"));
+    assert!(cursor_sql.contains("\"subject\" > ?"));
+    assert!(
+        !cursor_sql.contains("\"id\" > ?"),
+        "the unique subject already makes the order stable"
+    );
 
-    // Also test compile_select_with_cursor appends the primary key tie-breaker to ORDER BY
+    // The core planner recognizes that the identity makes this order stable.
     let mut select_compiler = QueryCompiler::new(&dialect);
     let select_query = CompiledQuery {
         sort: sorts,
@@ -372,8 +397,8 @@ fn test_keyset_cursor_compilation() {
     assert!(
         compiled_select
             .sql
-            .contains("ORDER BY \"priority\" DESC NULLS FIRST, \"subject\" ASC NULLS LAST, \"id\" ASC NULLS LAST"),
-        "Cursor queries must order deterministically with PK tie-breaker, got: {}",
+            .contains("ORDER BY \"priority\" DESC NULLS FIRST, \"subject\" ASC NULLS LAST"),
+        "Cursor queries must retain the stable identity sort, got: {}",
         compiled_select.sql
     );
 }
@@ -425,20 +450,17 @@ fn test_complex_expressions_compilation() {
     let dialect = PostgresDialect;
     let mut compiler = QueryCompiler::new(&dialect);
 
-    static COND: Expr = Expr::Gt(&Expr::StringLength("subject"), &Expr::LitInt(10));
-    static THEN: Expr = Expr::Upper(&Expr::Field("subject"));
-    static ELSE: Expr = Expr::LitString("short");
-
-    let expr = Expr::IfElse {
-        cond: &COND,
-        then_expr: &THEN,
-        else_expr: &ELSE,
-    };
+    let expr = Expr::if_else(
+        Expr::field("subject").string_length().gt(Expr::lit(10_i64)),
+        Expr::field("subject").upper(),
+        Expr::lit("short"),
+    );
 
     let compiled_expr = compiler.compile_expr(&TICKET_DEF, &expr).unwrap();
     assert!(
-        compiled_expr
-            .contains("CASE WHEN (length(\"subject\") > 10) THEN upper(\"subject\") ELSE $1 END"),
+        compiled_expr.contains(
+            "CASE WHEN (char_length(\"subject\") > $1) THEN upper(\"subject\") ELSE $2 END"
+        ),
         "Got: {}",
         compiled_expr
     );
@@ -453,7 +475,11 @@ fn test_text_filters_escape_wildcards_per_dialect() {
 
     let mut sqlite_compiler = QueryCompiler::new(&SqliteDialect);
     let sqlite = sqlite_compiler.compile_select(&TICKET_DEF, &query).unwrap();
-    assert!(sqlite.sql.contains("\"subject\" GLOB ?"), "got: {}", sqlite.sql);
+    assert!(
+        sqlite.sql.contains("\"subject\" GLOB ?"),
+        "got: {}",
+        sqlite.sql
+    );
     assert_eq!(
         sqlite.params[0].value,
         Value::String(r"*50%_off[*][[]x][?]\*".into())
@@ -501,13 +527,12 @@ fn test_text_filters_reject_non_text_fields() {
 }
 
 fn live_folders() -> Filter {
-    Filter::and([
-        Filter::is_nil("archived_at"),
-        Filter::ne("name", "hidden"),
-    ])
+    Filter::and([Filter::is_nil("archived_at"), Filter::ne("name", "hidden")])
 }
 
-static FOLDER_PREPS: &[ash_core::PreparationDef] = &[ash_core::PreparationDef::Filter(live_folders)];
+static FOLDER_PREPS: &[ash_core::PreparationDef] = &[ash_core::PreparationDef::Filter(|| {
+    ash_core::TrustedExpr::Filter(live_folders())
+})];
 
 static FOLDER_ATTRS: &[AttributeDef] = &[
     AttributeDef::uuid_pk("id"),
@@ -573,11 +598,14 @@ fn test_aggregates_and_related_filters_apply_the_destination_read_filter() {
     ] {
         let sub = "\"__ash_agg_children\"";
         assert!(
-            sql.contains(&format!("{sub}.\"archived_at\" IS NULL AND {sub}.\"name\" <>")),
+            sql.contains(&format!(
+                "{sub}.\"archived_at\" IS NULL AND {sub}.\"name\" <>"
+            )),
             "{dialect} aggregate must apply the read filter: {sql}"
         );
         assert!(
-            sql.contains("rel_folders_1.\"name\" = ") && sql.contains("rel_folders_1.\"archived_at\" IS NULL"),
+            sql.contains("rel_folders_1.\"name\" = ")
+                && sql.contains("rel_folders_1.\"archived_at\" IS NULL"),
             "{dialect} related filter must apply the read filter: {sql}"
         );
         let values: Vec<&Value> = params.iter().map(|p| &p.value).collect();
@@ -585,8 +613,8 @@ fn test_aggregates_and_related_filters_apply_the_destination_read_filter() {
             values,
             [
                 &Value::String("root".into()),
-                &Value::String("docs".into()),
                 &Value::String("hidden".into()),
+                &Value::String("docs".into()),
                 &Value::String("hidden".into()),
             ]
         );
@@ -594,7 +622,10 @@ fn test_aggregates_and_related_filters_apply_the_destination_read_filter() {
             for n in 1..=4 {
                 assert!(sql.contains(&format!("${n}")), "missing ${n}: {sql}");
             }
-            assert!(!sql.contains("$5"), "placeholders must be consecutive: {sql}");
+            assert!(
+                !sql.contains("$5"),
+                "placeholders must be consecutive: {sql}"
+            );
         }
     }
 }
@@ -613,15 +644,22 @@ fn test_count_compilation() {
         }],
         ..CompiledQuery::default()
     };
-    let compiled = QueryCompiler::new(&dialect).compile_count(&TICKET_DEF, &query).unwrap();
-    assert_eq!(compiled.sql(), r#"SELECT COUNT(*) FROM "tickets" WHERE "status" = $1"#);
+    let compiled = QueryCompiler::new(&dialect)
+        .compile_count(&TICKET_DEF, &query)
+        .unwrap();
+    assert_eq!(
+        compiled.sql(),
+        r#"SELECT COUNT(*) FROM "tickets" WHERE "status" = $1"#
+    );
 
     let page = CompiledQuery {
         limit: Some(10),
         offset: Some(20),
         ..query
     };
-    let compiled = QueryCompiler::new(&dialect).compile_count(&TICKET_DEF, &page).unwrap();
+    let compiled = QueryCompiler::new(&dialect)
+        .compile_count(&TICKET_DEF, &page)
+        .unwrap();
     assert_eq!(
         compiled.sql(),
         r#"SELECT COUNT(*) FROM (SELECT 1 FROM "tickets" WHERE "status" = $1 LIMIT $2 OFFSET $3) AS counted"#
@@ -631,17 +669,27 @@ fn test_count_compilation() {
         offset: Some(5),
         ..CompiledQuery::default()
     };
-    let compiled = QueryCompiler::new(&SqliteDialect).compile_count(&TICKET_DEF, &offset_only).unwrap();
-    assert_eq!(compiled.sql(), r#"SELECT COUNT(*) FROM (SELECT 1 FROM "tickets" LIMIT ? OFFSET ?) AS counted"#);
+    let compiled = QueryCompiler::new(&SqliteDialect)
+        .compile_count(&TICKET_DEF, &offset_only)
+        .unwrap();
+    assert_eq!(
+        compiled.sql(),
+        r#"SELECT COUNT(*) FROM (SELECT 1 FROM "tickets" LIMIT ? OFFSET ?) AS counted"#
+    );
 }
-
-static ITEM_NAME: Expr = Expr::Field("name");
 
 static BIN_DEF: ResourceDef = ResourceDef {
     name: "Bin",
     table: "bins",
-    attributes: &[AttributeDef::uuid_pk("id"), AttributeDef::required("name", AttrType::String)],
-    relationships: &[ash_core::RelationshipDef::has_many("items", || &ITEM_DEF, "bin_id")],
+    attributes: &[
+        AttributeDef::uuid_pk("id"),
+        AttributeDef::required("name", AttrType::String),
+    ],
+    relationships: &[ash_core::RelationshipDef::has_many(
+        "items",
+        || &ITEM_DEF,
+        "bin_id",
+    )],
     actions: &[ActionDef::read("read").primary()],
     aggregates: &[],
     calculations: &[],
@@ -659,7 +707,11 @@ static ITEM_DEF: ResourceDef = ResourceDef {
     relationships: &[],
     actions: &[ActionDef::read("read").primary()],
     aggregates: &[],
-    calculations: &[CalculationDef::new("loud_name", AttrType::String, Expr::Upper(&ITEM_NAME))],
+    calculations: &[CalculationDef::from_expr(
+        "loud_name",
+        AttrType::String,
+        || Expr::field("name").upper(),
+    )],
     ..FOLDER_DEF
 };
 
@@ -673,11 +725,18 @@ fn a_related_calculation_reads_its_own_table() {
     };
     let mut compiler = QueryCompiler::new(&PostgresDialect);
     let sql = compiler.compile_select(&BIN_DEF, &query).unwrap().sql;
-    let alias = sql.split("\"items\" AS ").nth(1).and_then(|rest| rest.split_whitespace().next()).expect("an alias");
+    let alias = sql
+        .split("\"items\" AS ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("an alias");
     assert!(sql.contains(&format!("upper({alias}.\"name\")")), "{sql}");
 }
 
-static ORDER_ATTRS: &[AttributeDef] = &[AttributeDef::integer_pk("id"), AttributeDef::optional("label", AttrType::String)];
+static ORDER_ATTRS: &[AttributeDef] = &[
+    AttributeDef::integer_pk("id"),
+    AttributeDef::optional("label", AttrType::String),
+];
 
 /// A key the database assigns: left out of a single insert, every column defaulted when
 /// nothing else is given, and in a batch mixing rows with and without one, the default
@@ -690,15 +749,167 @@ fn test_inserts_leave_assigned_keys_to_the_database() {
     orders.identities = &[];
     orders.calculations = &[];
 
-    let compiled = QueryCompiler::new(&PostgresDialect).compile_insert(&orders, &Default::default()).unwrap();
-    assert_eq!(compiled.sql(), r#"INSERT INTO "orders" DEFAULT VALUES RETURNING *"#);
-    let compiled = QueryCompiler::new(&SqliteDialect).compile_insert(&orders, &Default::default()).unwrap();
+    let compiled = QueryCompiler::new(&PostgresDialect)
+        .compile_insert(&orders, &Default::default())
+        .unwrap();
+    assert_eq!(
+        compiled.sql(),
+        r#"INSERT INTO "orders" DEFAULT VALUES RETURNING *"#
+    );
+    let compiled = QueryCompiler::new(&SqliteDialect)
+        .compile_insert(&orders, &Default::default())
+        .unwrap();
     assert_eq!(compiled.sql(), r#"INSERT INTO "orders" DEFAULT VALUES"#);
 
     let label = |text: &str| ash_core::FieldMap::from([("label".to_string(), Value::from(text))]);
-    let rows = [(Value::Int(50), label("given")), (Value::Null, label("assigned"))];
-    let compiled = QueryCompiler::new(&PostgresDialect).compile_bulk_insert(&orders, &rows).unwrap();
-    assert!(compiled.sql().contains("VALUES ($1, $2), (DEFAULT, $3)"), "{}", compiled.sql());
-    let compiled = QueryCompiler::new(&SqliteDialect).compile_bulk_insert(&orders, &rows).unwrap();
-    assert!(compiled.sql().contains("VALUES (?, ?), (NULL, ?)"), "{}", compiled.sql());
+    let rows = [
+        (Value::Int(50), label("given")),
+        (Value::Null, label("assigned")),
+    ];
+    let compiled = QueryCompiler::new(&PostgresDialect)
+        .compile_bulk_insert(&orders, &rows)
+        .unwrap();
+    assert!(
+        compiled.sql().contains("VALUES ($1, $2), (DEFAULT, $3)"),
+        "{}",
+        compiled.sql()
+    );
+    let compiled = QueryCompiler::new(&SqliteDialect)
+        .compile_bulk_insert(&orders, &rows)
+        .unwrap();
+    assert!(
+        compiled.sql().contains("VALUES (?, ?), (NULL, ?)"),
+        "{}",
+        compiled.sql()
+    );
+}
+
+#[test]
+fn unsealed_cursor_comparisons_use_client_field_visibility() {
+    use ash_core::{Check, FieldPolicyDef, PolicyEffect};
+    static HIDDEN_PRIORITY: &[FieldPolicyDef] = &[FieldPolicyDef::new(
+        "priority",
+        &[PolicyEffect::ForbidIf(Check::Always)],
+    )];
+    let resource = ResourceDef {
+        field_policies: HIDDEN_PRIORITY,
+        ..TICKET_DEF
+    };
+    let cursor = ash_core::KeysetCursor {
+        id: Value::Uuid(Uuid::nil()),
+        values: vec![("priority".into(), Value::Int(3))],
+    };
+    let query = CompiledQuery {
+        sort: vec![Sort {
+            field: "priority".into(),
+            descending: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for compiled in [
+        QueryCompiler::new(&SqliteDialect)
+            .compile_select_with_cursor(&resource, &query, Some(&cursor))
+            .unwrap(),
+        QueryCompiler::new(&PostgresDialect)
+            .compile_select_with_cursor(&resource, &query, Some(&cursor))
+            .unwrap(),
+    ] {
+        assert!(compiled.sql.contains("WHERE 0=1"), "{}", compiled.sql);
+        assert!(
+            !compiled
+                .params
+                .iter()
+                .any(|param| param.value == Value::Int(3))
+        );
+    }
+}
+
+#[test]
+fn keyset_cursor_with_missing_actor_attr_and_tenant_context_field_policies() {
+    use ash_core::{Actor, Check, Expr, ExprSource, FieldMap, FieldPolicyDef, PolicyEffect};
+
+    fn row_dep_missing_actor_attr() -> Expr {
+        Expr::or([
+            Expr::field("status").eq(Expr::lit("open")),
+            Expr::actor("role").eq(Expr::lit("admin")),
+        ])
+    }
+
+    fn tenant_and_ctx_policy() -> Expr {
+        Expr::and([
+            Expr::tenant().eq(Expr::lit("acme")),
+            Expr::context("zone").eq(Expr::lit("us")),
+        ])
+    }
+
+    static MISSING_ATTR_POLICY: &[FieldPolicyDef] = &[FieldPolicyDef::new(
+        "priority",
+        &[PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::dynamic(
+            row_dep_missing_actor_attr,
+        )))],
+    )];
+    static TENANT_CTX_POLICY: &[FieldPolicyDef] = &[FieldPolicyDef::new(
+        "priority",
+        &[PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::dynamic(
+            tenant_and_ctx_policy,
+        )))],
+    )];
+
+    let res_missing_attr = ResourceDef {
+        field_policies: MISSING_ATTR_POLICY,
+        ..TICKET_DEF
+    };
+    let cursor = ash_core::KeysetCursor {
+        id: Value::Uuid(Uuid::nil()),
+        values: vec![("priority".into(), Value::Int(3))],
+    };
+    let sorts = vec![Sort {
+        field: "priority".into(),
+        descending: false,
+        ..Default::default()
+    }];
+    let actor_no_role = Actor::new(Uuid::nil());
+    let query_missing = CompiledQuery {
+        actor: Some(actor_no_role),
+        sort: sorts.clone(),
+        ..Default::default()
+    };
+    // R2-B1 Path B: compile_select_with_cursor / compile_keyset_cursor must not hit
+    // literal-null false positive when ^actor(role) fills to Null.
+    let compiled = QueryCompiler::new(&PostgresDialect)
+        .compile_select_with_cursor(&res_missing_attr, &query_missing, Some(&cursor))
+        .expect("R2-B1: keyset cursor with missing ^actor(role) must compile");
+    assert!(
+        compiled.sql.contains("\"priority\""),
+        "expected priority keyset comparison, got {}",
+        compiled.sql
+    );
+
+    // R2-S4: compile_select_with_cursor must thread tenant & context into client sort guards.
+    let res_tenant_ctx = ResourceDef {
+        field_policies: TENANT_CTX_POLICY,
+        ..TICKET_DEF
+    };
+    let mut context = FieldMap::new();
+    context.insert("zone".into(), Value::String("us".into()));
+    let query_allowed = CompiledQuery {
+        actor: Some(Actor::new(Uuid::nil())),
+        tenant: Some("acme".into()),
+        context,
+        sort: sorts,
+        ..Default::default()
+    };
+    let compiled_allowed = QueryCompiler::new(&PostgresDialect)
+        .compile_select_with_cursor(&res_tenant_ctx, &query_allowed, Some(&cursor))
+        .expect("R2-S4: cursor with matching tenant & context must compile");
+    assert!(
+        compiled_allowed
+            .params
+            .iter()
+            .any(|param| param.value == Value::Int(3)),
+        "R2-S4: matching tenant/context must allow priority in keyset, got sql={} params={:?}",
+        compiled_allowed.sql,
+        compiled_allowed.params
+    );
 }

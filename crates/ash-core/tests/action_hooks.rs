@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uuid::Uuid;
 
-use ash_core::{ChangeContext, Context, CustomChange, Error, FieldMap, Resource, Result, Value, resource};
+use ash_core::{ChangeContext, CustomChange, Error, FieldMap, Resource, Result, Value, resource};
 use ash_memory::Memory;
 use ash_sqlite::Sqlite;
 
@@ -24,13 +24,13 @@ mod test_shorthand_and_custom_change {
         Ok(())
     }
 
-    fn track_after(fields: &mut FieldMap) -> Result<()> {
+    fn track_after(fields: &mut ash_core::RawRecord) -> Result<()> {
         AFTER_CALLED.store(true, Ordering::SeqCst);
         fields.insert("tag".into(), Value::String("PROCESSED".into()));
         Ok(())
     }
 
-    fn track_tx(res: std::result::Result<&FieldMap, &Error>) {
+    fn track_tx(res: std::result::Result<&ash_core::View, &Error>) {
         if res.is_ok() {
             TX_CALLED.store(true, Ordering::SeqCst);
         }
@@ -94,7 +94,7 @@ mod test_shorthand_and_custom_change {
 
     #[tokio::test]
     async fn test_shorthand_hooks_in_memory() {
-        let ctx = Context::new(Memory::new());
+        let ctx = ash_core::Runtime::new(Memory::new()).bootstrap();
 
         let article = ShorthandArticle::create(&ctx)
             .title("   declarative hooks   ")
@@ -138,13 +138,13 @@ mod test_elixir_change_hooks {
         Ok(())
     }
 
-    fn stamp_updated(fields: &mut FieldMap) -> Result<()> {
+    fn stamp_updated(fields: &mut ash_core::RawRecord) -> Result<()> {
         UPDATE_AFTER_RAN.store(true, Ordering::SeqCst);
         fields.insert("flag".into(), Value::String("STAMPED".into()));
         Ok(())
     }
 
-    fn tx_updated(res: std::result::Result<&FieldMap, &Error>) {
+    fn tx_updated(res: std::result::Result<&ash_core::View, &Error>) {
         if res.is_ok() {
             UPDATE_TX_RAN.store(true, Ordering::SeqCst);
         }
@@ -186,7 +186,7 @@ mod test_elixir_change_hooks {
 
     #[tokio::test]
     async fn test_elixir_style_hooks_on_update() {
-        let ctx = Context::new(Memory::new());
+        let ctx = ash_core::Runtime::new(Memory::new()).bootstrap();
 
         let post = ElixirPost::create(&ctx)
             .title("Post 1")
@@ -230,12 +230,12 @@ mod test_destroy_action_hooks {
         Ok(())
     }
 
-    fn record_destroyed(_fields: &mut FieldMap) -> Result<()> {
+    fn record_destroyed(_fields: &mut ash_core::RawRecord) -> Result<()> {
         DESTROY_AFTER_RAN.store(true, Ordering::SeqCst);
         Ok(())
     }
 
-    fn tx_destroyed(res: std::result::Result<&FieldMap, &Error>) {
+    fn tx_destroyed(res: std::result::Result<&ash_core::View, &Error>) {
         if res.is_ok() {
             DESTROY_TX_RAN.store(true, Ordering::SeqCst);
         }
@@ -272,7 +272,7 @@ mod test_destroy_action_hooks {
 
     #[tokio::test]
     async fn test_destroy_action_lifecycle_success() {
-        let ctx = Context::new(Memory::new());
+        let ctx = ash_core::Runtime::new(Memory::new()).bootstrap();
 
         let doc = Document::create(&ctx)
             .title("Doc 1")
@@ -292,7 +292,7 @@ mod test_destroy_action_hooks {
 
     #[tokio::test]
     async fn test_destroy_action_before_hook_aborts() {
-        let ctx = Context::new(Memory::new());
+        let ctx = ash_core::Runtime::new(Memory::new()).bootstrap();
 
         let doc = Document::create(&ctx)
             .title("Doc Protected")
@@ -328,7 +328,7 @@ mod test_sqlite_hooks {
         Ok(())
     }
 
-    fn mark_saved(fields: &mut FieldMap) -> Result<()> {
+    fn mark_saved(fields: &mut ash_core::RawRecord) -> Result<()> {
         fields.insert("version".into(), Value::Int(99));
         Ok(())
     }
@@ -361,13 +361,11 @@ mod test_sqlite_hooks {
     #[tokio::test]
     async fn test_sqlite_action_hooks() {
         let sqlite = Sqlite::memory().await.unwrap();
-        let ctx = Context::new(sqlite);
-        ctx.install(&[&SqliteEntity::DEF]).await.unwrap();
+        let schema_runtime = ash_core::Runtime::new(sqlite);
+        let ctx = schema_runtime.bootstrap();
+        schema_runtime.install(&[&SqliteEntity::DEF]).await.unwrap();
 
-        let entity = SqliteEntity::create(&ctx)
-            .name("widget")
-            .await
-            .unwrap();
+        let entity = SqliteEntity::create(&ctx).name("widget").await.unwrap();
 
         assert_eq!(entity.name, "SQLITE: widget");
         assert_eq!(entity.version, Some(99));

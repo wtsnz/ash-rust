@@ -34,9 +34,11 @@ E-commerce catalogs, issue trackers, and customer portals allow users to filter 
     AND category_id = ANY($3)
   ```
 * **Ash-Rust Solution**:
-  * `Filter::and`, `Filter::or`, `Filter::not`, `Filter::eq`, `Filter::ne`, `Filter::gt`, `Filter::gte`, `Filter::lt`, `Filter::lte`, `Filter::in_list`, `Filter::is_nil`, `Filter::contains`, `Filter::starts_with`, `Filter::ends_with`.
+  * `Filter::and`, `Filter::or`, `Filter::eq`, `Filter::ne`, `Filter::gt`, `Filter::gte`, `Filter::lt`, `Filter::lte`, `Filter::in_list`, `Filter::is_nil`, `Filter::contains`, `Filter::starts_with`, `Filter::ends_with`, `Filter::like`, `Filter::ilike`, `Filter::has`, and arbitrary `Expr` values via `Query::filter(impl Into<Filter>)` (including `expr!(...)`).
   * Expression operator overloading (`&`, `|`, `!`) allows composing arbitrary filter trees at runtime.
-  * Trivial filters (`Filter::True` and `Filter::False`) are simplified (`1=1`, `0=1`).
+  * Trivial filters (`Filter::true_()` and `Filter::false_()`) are simplified (`1=1`, `0=1`).
+  * Literal-null `eq`/`ne` comparisons are rejected at bind time pointing to `is_nil`; runtime nulls use strict SQL 3VL across Memory, SQLite, and Postgres (with transport layers mapping client `eq: null` to `is_nil` explicitly).
+  * Division/modulo by zero return `NULL`, `trim()` strips all whitespace on every backend, and `string_length()` counts Unicode code points (`char_length` on Postgres, `length` on SQLite, `.chars().count()` on Memory).
 
 ---
 
@@ -49,7 +51,7 @@ When rendering collections of parents with their children (e.g. 50 tickets with 
   * **SQLite**: `SELECT * FROM comments WHERE post_id IN (SELECT value FROM json_each(?))` (single JSON array parameter).
 * **Ash-Rust Solution**:
   * `ash-graphql` uses `AshBatchLoader` via `DataLoader` to batch-resolve relationship keys.
-  * `Filter::In` compiles via `SqlDialect::render_in_list` into high-performance single-parameter statements on both database engines.
+  * `Filter::in_list` compiles via `SqlDialect::render_in_list` into high-performance single-parameter statements on both database engines (falling back to explicit `IN (...)` when the list contains `NULL` to preserve SQL 3VL parity).
 
 ---
 

@@ -173,8 +173,13 @@ WHERE t."id" = s."id" AND s.check IS NULL
 RETURNING t.*
 ```
 
-The memory data layer runs it under its lock. SQLite, which can't raise an error from a
-statement, reads the record first, as AshSqlite does.
+The memory data layer runs it under its lock. SQLite counts as atomic-capable
+(`can_update_atomically() == true`) and runs atomic updates by emulating write policies and
+optimistic lock versions as `WHERE` filters (as AshSqlite does); an update whose validations
+must check the stored record cannot raise from SQLite's statement (`can_raise_atomically() ==
+false`) and fails with `Error::MustBeAtomic` unless `require_atomic false` is set. (In Elixir
+Ash, `Ash.Actions.Update` requires both `:update_query` and `:expr_error` before raising
+`MustBeAtomic`, so AshSqlite falls back silently.)
 
 An update by id (`update_dynamic`, and a GraphQL update mutation) needs no read at all,
 unless its action has an optimistic lock, which needs the version the record was read at.
@@ -182,10 +187,15 @@ One of a record in hand (`update_existing`, or an instance action such as
 `cab.recall_on(&ctx)`) with an optimistic lock checks the record hasn't changed since,
 failing with `StaleRecord` if it has.
 
-An update that needs the record in memory (a `before_action` hook, a change or validation
-function, managed relationships) can't run in the statement. As Ash's `require_atomic?`,
-`require_atomic` is on by default, so such an update fails with `Error::MustBeAtomic`
-unless its action opts out:
+Following Elixir Ash (`Ash.Actions.Update`), `require_atomic` is on by default for updates
+and soft destroys, and is a no-op on data layers that do not support atomic updates
+(`can_update_atomically() == false`), which keep the read-then-write fallback. On an
+atomic-capable data layer (Postgres, Memory, SQLite), an update or soft destroy that cannot
+run as one statement—because the action needs the record in memory (manual persistence, a
+`before_action` hook, a change or validation function, a custom change or validation without
+an `atomic` implementation, managed relationships, or a stored-record validation on SQLite)—never
+falls back silently: it fails with `Error::MustBeAtomic` before any read, write, change
+callback, validation callback, hook, or notification runs, unless the action opts out:
 
 ```rust
 update rename {
@@ -195,11 +205,31 @@ update rename {
 }
 ```
 
+Compared with Elixir Ash, `ash-rust` is intentionally stricter in three places on
+atomic-capable data layers: SQLite counts as atomic-capable (raising `MustBeAtomic` on
+stored-record validations while emulating write policies and optimistic locks via guards),
+`bulk_update` and soft `bulk_destroy` enforce `require_atomic` (where Ash defaults to
+`strategy: [:atomic, :stream]`), and `DynamicChangeset::for_update` / `for_destroy_with`
+pre-check action-level atomicity before running changes or validations so rejected actions
+produce zero callback side effects.
+
+> **Upgrade note (breaking behavior change):** Previously, updates and soft destroys with
+> `require_atomic` (the default) on atomic-capable data layers silently fell back to
+> read-then-write during `bulk_update` and for nullable optimistic lock versions, and
+> by-record changesets ran `Change::Func` / `Validation::Func` before rejecting with
+> `MustBeAtomic`. Every update and soft destroy path (by-id, by-record, bulk, and archival)
+> now enforces `require_atomic` strictly on atomic-capable data layers before any side
+> effect. Data layers with `can_update_atomically() == false` keep the read-then-write
+> fallback, matching Ash. Add `require_atomic false;` to any update or soft destroy action
+> on an atomic-capable data layer that intentionally uses non-atomic changes, validations,
+> hooks, or managed relationships.
+
 ## 3c. Atomic Destroys
 
-Destroys follow Ash too. A soft destroy is an update, so it runs as one, atomically, with
-`require_atomic` and `atomic_upgrade_with` as an update has them, and archives its
-`cascade_destroy` children after.
+Destroys follow Ash too. A soft destroy (including `#[archival]` destroys) is an update, so
+it runs as one, atomically, with strict `require_atomic` enforcement across by-id,
+by-record, and `bulk_destroy` paths and `atomic_upgrade_with` as an update has them, and
+archives its `cascade_destroy` children after.
 
 A hard destroy by id (`destroy_dynamic_by_id`, and a GraphQL destroy mutation, which runs
 as AshGraphql's bulk destroy does) is one delete: its validations, write policies and lock
@@ -317,11 +347,13 @@ resource! {
 ```
 
 ### Behavior:
-1. **Redaction on Read**:
+1. **Ordered Clauses & Default Deny**:
+   Field policies use the same clause semantics as resource policies: clauses run in declaration order, the first deciding clause wins, and if no clause decides, the field is hidden. A field policy containing only `forbid_if` or `forbid_unless` always hides the field; for deny-list style, end with `authorize_if always;`.
+2. **Redaction on Read**:
    If an unauthorized actor queries or gets an `Employee`, unauthorized fields are redacted to `Value::Null` (`None`).
-2. **Reads only**:
+3. **Reads only**:
    As in Ash, field policies govern what's read, not what's written: an action's policies authorize its writes. To restrict who may set a field, put it in an action only the right actors may run, or validate it.
-3. **Safe Partial Updates**:
+4. **Safe Partial Updates**:
    Updating non-sensitive fields does not inadvertently erase redacted sensitive fields.
 
 ---
@@ -331,7 +363,7 @@ resource! {
 In the Ash architecture, **Notifiers** run side-effects (e.g. broadcasting events, sending emails, notifying webhooks) **after an action has successfully committed**. They are strictly decoupled from the primary database transaction and never block or invalidate persistence.
 
 ### Core Primitives:
-- `Notification`: Comprehensive event payload containing `resource`, `action`, `action_kind` (`Create`, `Update`, `Destroy`), `id`, `record_fields`, `previous_fields`, `actor`, and `metadata`.
+- `Notification`: Comprehensive event payload containing `resource`, `action`, `action_kind` (`Create`, `Update`, `Destroy`), `id`, `record: View`, `previous: Option<View>`, tenant and explicitly allowlisted metadata. Action arguments and actor attributes are not exported. See [Events and subscriptions](scoped-access.md#events-and-subscriptions).
 - `Notifier`: Asynchronous event consumer trait:
   ```rust
   pub trait Notifier: Send + Sync + Debug + 'static {
@@ -350,7 +382,7 @@ In the Ash architecture, **Notifiers** run side-effects (e.g. broadcasting event
 
 ```rust
 use std::sync::Arc;
-use ash_core::{Context, resource};
+use ash_core::{Resource, Runtime, resource};
 use ash_memory::Memory;
 use ash_pubsub::{PubSub, PubSubNotifier};
 
@@ -359,11 +391,11 @@ let pubsub = Arc::new(PubSub::new());
 let notifier = Arc::new(PubSubNotifier::new(Arc::clone(&pubsub)));
 
 // 2. Attach to execution Context (defined in `ash-core`)
-let ctx = Context::new(Memory::new()).with_notifier(notifier);
+let ctx = Runtime::new(Memory::new()).bootstrap().with_notifier(notifier);
 
 // 3. Subscribe to topic patterns
-let mut sub_all_orders = pubsub.subscribe("order:*");
-let mut sub_order_creates = pubsub.subscribe("order:create");
+let mut sub_all_orders = pubsub.subscribe(&ctx, &Order::DEF, "order:*")?;
+let mut sub_order_creates = pubsub.subscribe(&ctx, &Order::DEF, "order:create")?;
 
 // 4. Execute an action
 let order = Order::create(&ctx)
@@ -445,12 +477,12 @@ Fluently attach `PubSub` to contexts and subscribe to typed event streams withou
 use ash_pubsub::{ContextPubSubExt, PubSub, PubSubResourceExt};
 
 // 1. Fluent context setup:
-let ctx = Context::new(Memory::new()).with_pubsub(Arc::clone(&pubsub));
+let ctx = Runtime::new(Memory::new()).bootstrap().with_pubsub(Arc::clone(&pubsub));
 
 // 2. Typed subscription streams:
-let mut sub_all = Article::subscribe_all(&pubsub);              // "article:*"
-let mut sub_publish = Article::subscribe_action(&pubsub, "publish"); // "article:publish"
-let mut sub_record = article.subscribe(&pubsub, Some("archive")); // "article:<id>:archive"
+let mut sub_all = Article::subscribe_all(&pubsub, &ctx)?;              // "article:*"
+let mut sub_publish = Article::subscribe_action(&pubsub, &ctx, "publish")?; // "article:publish"
+let mut sub_record = article.subscribe(&pubsub, &ctx, Some("archive"))?; // "article:<id>:archive"
 ```
 
 ### 4. Record Lifecycle Helpers
@@ -607,7 +639,7 @@ Resources can explicitly declare a type-level storage target via `store <Type>;`
 4. **Storage-agnostic testing** where a unit test can route everything to `Memory` via `.with_default(memory)` without changing resource code.
 
 ```rust
-use ash_core::{resource, Context, HasStore, StoreRegistry, StoreTag};
+use ash_core::{resource, Runtime, HasStore, StoreRegistry, StoreTag};
 
 // 1. Define type-level store marker tags
 pub struct PrimaryDb;
@@ -662,7 +694,7 @@ let registry = StoreRegistry::new()
     .with_store::<PrimaryDb, _>(primary_sqlite)
     .with_store::<AuditDb, _>(audit_sqlite);
 
-let ctx = Context::new(registry);
+let ctx = Runtime::new(registry).bootstrap();
 
 // 2. Operations automatically route to the right store!
 let user = User::create(&ctx).email("alice@example.com").call().await?; // writes to PrimaryDb
@@ -754,17 +786,30 @@ let active = Ticket::query(&ctx)
 
 Ash policies support expressive negative conditions and bypass blocks that allow privileged actors to skip authorization ladders completely.
 
-### Bypass Policies
-Bypass blocks run first. If a bypass condition succeeds (such as an admin actor check), all subsequent policies are bypassed and the request is immediately authorized:
+### Policy Evaluation & Bypass Position
+Policies and their clauses follow Elixir Ash's semantics:
+
+1. **Clauses within a policy run in declaration order**, and the **first clause that decides wins**:
+   - `authorize_if`: if the check is true, authorize immediately; otherwise continue.
+   - `forbid_if`: if the check is true, forbid immediately; otherwise continue.
+   - `authorize_unless`: if the check is false, authorize immediately; otherwise continue.
+   - `forbid_unless`: if the check is false, forbid immediately; otherwise continue.
+   - If no clause decides (including a policy with only `forbid_if` / `forbid_unless`), the policy **denies**. For deny-list style, end the policy with `authorize_if always;`.
+   - A check that cannot be evaluated for the actor and field fails closed: in `authorize_*` it does not decide and evaluation moves to the next clause; in `forbid_*` it decides forbidden.
+2. **Policies across a resource also run in declaration order**:
+   - Every applicable normal `policy` must authorize.
+   - A `bypass` whose clauses authorize skips only the policies declared **after** it and authorizes the request; any normal policies declared **before** the bypass must still pass.
+   - A `bypass` that does not authorize is ignored and evaluation continues to the remaining policies. (If only bypasses apply and none authorize, the request is denied.)
+   - Put global admin bypasses at the top of the `policies` block so they skip everything that follows:
 
 ```rust
 policies {
-    // Admins skip all subsequent checks unconditionally
+    // Declared first: admins skip all subsequent policies
     bypass {
         authorize_if actor_attribute_equals(role, "admin");
     }
 
-    // Normal policy ladder
+    // Normal policy: clauses run top to bottom, first decision wins
     policy {
         forbid_if actor_attribute_equals(status, "banned");
         authorize_if relates_to_actor(author_id);
@@ -772,13 +817,56 @@ policies {
 }
 ```
 
-### Expressive Negative Primitives
-- `forbid_if(check)`: Immediately denies authorization if the check evaluates to `true`.
-- `forbid_unless(check)`: Immediately denies authorization if the check evaluates to `false`.
-- `authorize_unless(check)`: Authorizes if the check evaluates to `false`.
-- `authorize_if(check)`: Authorizes if the check evaluates to `true`.
+### Actors and their keys
+An `Actor`'s `id` is the primary key of the record it acts as, as Ash's `^actor(:id)`
+is: `Actor::new(uuid)`, `Actor::new(42_i64)` or `Actor::new("alice")` give an
+`ActorId::Uuid`, `Int` or `String`. Only a UUID, integer or string key can identify an
+actor; `ash_authentication::AuthStrategy::to_actor` uses the record's `pk()` and
+refuses any other primary-key type before it signs a token.
 
-Applicable across both resource policies and `field_policies` for fine-grained column redaction and field write controls.
+An actor built from a record also carries that record's resource:
+`AuthStrategy::to_actor` sets it, and `Actor::new(id).of_resource("Customer")` does by
+hand. Ownership checks use it. When `field` is a `belongs_to` foreign key, or the
+resource's own primary key, `relates_to_actor(field)` and
+`change relate_actor(field)` expect the actor's resource to be the one the field
+relates to. Two actor resources with the same key (`Customer` 7 and `Staff` 7) don't
+match each other's records, and `relate_actor` refuses the wrong resource. An actor
+built with `Actor::new` alone has no resource, so it compares by key only; give it one
+when an application binds more than one actor resource. A plain scalar column that is
+neither a `belongs_to` foreign key nor the primary key names no principal either, so
+its check also compares by key only; declare the relationship when an ownership field
+must bind the actor's resource.
+
+`relates_to_actor(field)` compares the field with that key as the field's type, in the
+data layer, and `change relate_actor(field)` writes it, on create and on atomic
+updates. The supported field types are UUID, integer and string. A field of another
+type — `CiString`, `Date`, or any other string-backed type — never holds an actor's
+key: `relates_to_actor` matches nothing and fails closed (a `forbid_if` on it denies),
+and `relate_actor` returns `TypeMismatch`. An actor whose key has another type than a
+supported field (a UUID actor and an integer column) relates to no record.
+A field policy can relate the record's own key to the actor:
+
+```rust
+field_policies {
+    field email {
+        authorize_if relates_to_actor(id);
+        authorize_if actor_attribute_equals(role, "admin");
+    }
+}
+```
+
+### Expressive Negative Primitives
+- `forbid_if(check)`: Decides forbidden and stops if the check is `true`; otherwise moves to the next clause.
+- `forbid_unless(check)`: Decides forbidden and stops if the check is `false`; otherwise moves to the next clause.
+- `authorize_unless(check)`: Decides authorized and stops if the check is `false`; otherwise moves to the next clause.
+- `authorize_if(check)`: Decides authorized and stops if the check is `true`; otherwise moves to the next clause.
+
+Applicable across both resource `policies` and `field_policies` (where field policies govern read visibility and redaction).
+
+> **Upgrade note (breaking behavior change):** Policy evaluation now matches Elixir Ash. Previously, `forbid_*` clauses always ran ahead of `authorize_*`, policies with no `authorize_*` clauses allowed whenever no forbid fired, and `bypass` blocks were lifted ahead of all normal policies. When upgrading:
+> - Add `authorize_if always;` at the end of any policy or field policy that only contains `forbid_if` / `forbid_unless` and is meant to allow by default.
+> - Place `forbid_if` / `forbid_unless` before `authorize_if` / `authorize_unless` when the forbid should take precedence.
+> - Place `bypass` blocks before every policy they are meant to skip.
 
 ---
 
@@ -1199,35 +1287,32 @@ let custom_result = Messenger::dynamic_operation(&ctx)
 
 ---
 
-## 19. Tenant & Context Metadata (`with_tenant`, `with_metadata`, `multitenancy`)
+## 19. Tenant and context metadata
 
-Multi-tenant systems and distributed tracing require carrying contextual request metadata (e.g. current tenant, trace ID, client IP) alongside the actor throughout queries, changesets, validations, generic actions, and event notifications.
+`Runtime` binds the actor and tenant at the application boundary. Context clones and
+transactions retain that immutable scope. Queries, changesets and generated builders
+cannot replace it. See [Scoped access](scoped-access.md) for system scopes,
+credential grants, transport binding and cross-scope transaction behavior.
 
 ### Capabilities
-- **Fluent Tenant Management on `Context`**:
-  - `ctx.with_tenant("org_123")` binds a tenant to the context.
-  - `ctx.without_tenant()` clears the tenant.
-  - `ctx.tenant()` reads `Option<&str>`.
-- **Arbitrary Request Metadata**:
-  - `ctx.with_metadata("trace_id", "abc")` stores typed `Value` in `ctx.metadata`.
-  - `ctx.get_metadata("trace_id")` provides convenient lookup.
-- **Tenant Inheritance & Overrides**:
-  - `Resource::create(&ctx)` automatically inherits the tenant from `ctx`.
-  - Action builders support explicit overrides: `Resource::create(&ctx).tenant("org_custom")`.
-  - Queries inherit `ctx.tenant()` and support overrides: `Resource::query(&ctx).tenant("org_custom")`.
+
+- `runtime.bind(actor, tenant)` creates a request scope. `ctx.tenant()` borrows its tenant.
+- `runtime.system().bind(actor, tenant)` creates an explicit privileged scope that still enforces tenancy.
+- `ctx.with_metadata("trace_id", "abc")` adds request metadata. `ctx.get_metadata("trace_id")` borrows it.
+- Actions and queries use the tenant bound in their context.
 - **ValidationContext & ChangeContext Integration**:
   - `ValidationContext` and `ChangeContext` expose `ctx.tenant: Option<&str>` and `ctx.metadata: &FieldMap`.
   - Custom validations and changes can enforce tenant isolation or automatically populate tenant foreign keys.
 - **Notification & Generic Action Propagation**:
-  - Committed `Notification` payloads include `.tenant: Option<String>` and merge request metadata.
+  - Committed `Notification` payloads include `.tenant: Option<String>` and expose only explicitly allowlisted metadata.
   - Generic action input structs expose `input.tenant()` and `input.metadata()`.
 - **Resource-level `multitenancy`**: `multitenancy { strategy: attribute; attribute: tenant_id; }` stamps the tenant attribute on create and scopes reads. `strategy: context` keeps each tenant's rows apart in the data layer (a Postgres schema per tenant, a memory table per tenant; SQLite refuses) without writing a column. Create without a tenant is `Error::TenantRequired` unless `global: true`.
 
 ### Example Usage
 ```rust
-// 1. Build an execution context with tenant and metadata
-let ctx = Context::new(data_layer)
-    .with_tenant("tenant_acme")
+// 1. Bind an execution context with tenant and metadata
+let runtime = Runtime::new(data_layer);
+let ctx = runtime.bind(None, Some("tenant_acme".into()))
     .with_metadata("request_id", "req-xyz-987")
     .with_metadata("client_ip", "192.168.1.1");
 
@@ -1237,9 +1322,9 @@ let doc = Document::create(&ctx)
     .call()
     .await?;
 
-// 3. Or override tenant on the action builder directly
-let doc_alt = Document::create(&ctx)
-    .tenant("tenant_beta")
+// 3. Trusted application code binds another tenant deliberately
+let beta = runtime.bind(None, Some("tenant_beta".into()));
+let doc_alt = Document::create(&beta)
     .title("Partner Overview")
     .call()
     .await?;

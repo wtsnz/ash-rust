@@ -20,6 +20,7 @@ tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-chrono-0_4"
 uuid.workspace = true
 
 [dev-dependencies]
+ash-archival = { path = "../ash-archival" }
 ash-macros = { path = "../ash-macros" }
 ash-memory = { path = "../ash-memory" }
 ash-sqlite = { path = "../ash-sqlite" }

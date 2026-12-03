@@ -2,8 +2,8 @@ use crate::ast_helpers::{
     find_closest_match, is_bool, is_integer, is_string, is_uuid, option_inner, unknown_ident_error,
 };
 use crate::define::ast::{
-    ActionKind, ArgumentSpec, CalculationExprSpec, PolicyCheckExpr, PolicyEffectSpec,
-    PolicyWhenSpec, RelType, ResourceDefinition, ValidationSpec,
+    ActionKind, ArgumentSpec, BinaryOpSpec, BuiltinFnSpec, CalculationBodySpec, ExprSpec,
+    PolicyCheckExpr, PolicyEffectSpec, PolicyWhenSpec, RelType, ResourceDefinition, ValidationSpec,
 };
 use quote::{quote, quote_spanned};
 use std::collections::HashSet;
@@ -44,19 +44,22 @@ struct SlotNames {
 fn slot_names(def: &ResourceDefinition) -> SlotNames {
     SlotNames {
         attrs: def.attributes.iter().map(|a| a.ident.to_string()).collect(),
-        rels: def.relationships.iter().map(|r| r.ident.to_string()).collect(),
-        calcs: def.calculations.iter().map(|c| c.ident.to_string()).collect(),
+        rels: def
+            .relationships
+            .iter()
+            .map(|r| r.ident.to_string())
+            .collect(),
+        calcs: def
+            .calculations
+            .iter()
+            .map(|c| c.ident.to_string())
+            .collect(),
         aggs: def.aggregates.iter().map(|a| a.ident.to_string()).collect(),
         actions: def.actions.iter().map(|a| a.name.to_string()).collect(),
     }
 }
 
-fn slot_error(
-    ident: &Ident,
-    expected: &str,
-    candidates: &[String],
-    names: &SlotNames,
-) -> Error {
+fn slot_error(ident: &Ident, expected: &str, candidates: &[String], names: &SlotNames) -> Error {
     let SlotNames {
         attrs,
         rels,
@@ -92,42 +95,120 @@ fn slot_error(
     unknown_field(ident, candidates, expected)
 }
 
-fn is_filter_field_ident(id: &Ident) -> bool {
-    let name = id.to_string();
-    !matches!(name.as_str(), "true" | "false" | "Self" | "Some" | "None")
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c == '_' || c.is_lowercase())
+fn collect_expr_local_fields<'a>(expr: &'a ExprSpec, out: &mut Vec<&'a Ident>) {
+    match expr {
+        ExprSpec::Ref { path, field } if path.is_empty() => out.push(field),
+        ExprSpec::Unary { expr, .. } | ExprSpec::Cast { expr, .. } => {
+            collect_expr_local_fields(expr, out);
+        }
+        ExprSpec::Binary { left, right, .. } => {
+            collect_expr_local_fields(left, out);
+            collect_expr_local_fields(right, out);
+        }
+        ExprSpec::And(parts, _) | ExprSpec::Or(parts, _) | ExprSpec::Call { args: parts, .. } => {
+            for part in parts {
+                collect_expr_local_fields(part, out);
+            }
+        }
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_local_fields(cond, out);
+            collect_expr_local_fields(then_expr, out);
+            collect_expr_local_fields(else_expr, out);
+        }
+        ExprSpec::Array(items, _) => {
+            for item in items {
+                collect_expr_local_fields(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
-fn collect_filter_idents<'a>(expr: &'a syn::Expr, out: &mut Vec<&'a Ident>) {
+fn validate_no_literal_null_eq(expr: &ExprSpec, errors: &mut Vec<Error>) {
     match expr {
-        syn::Expr::Binary(b) => {
-            collect_filter_idents(&b.left, out);
-            collect_filter_idents(&b.right, out);
+        ExprSpec::Binary {
+            op: BinaryOpSpec::Eq | BinaryOpSpec::Ne,
+            left,
+            right,
+            span,
+        } => {
+            if matches!(left.as_ref(), ExprSpec::Null(_))
+                || matches!(right.as_ref(), ExprSpec::Null(_))
+            {
+                errors.push(Error::new(
+                    *span,
+                    "cannot compare with literal null using `==` or `!=`; use `is_nil(...)` instead",
+                ));
+            }
+            validate_no_literal_null_eq(left, errors);
+            validate_no_literal_null_eq(right, errors);
         }
-        syn::Expr::MethodCall(m) => {
-            collect_filter_idents(&m.receiver, out);
-            for arg in &m.args {
-                collect_filter_idents(arg, out);
+        ExprSpec::Binary { left, right, .. } => {
+            validate_no_literal_null_eq(left, errors);
+            validate_no_literal_null_eq(right, errors);
+        }
+        ExprSpec::Unary { expr, .. }
+        | ExprSpec::Cast { expr, .. }
+        | ExprSpec::Parent { expr, .. } => {
+            validate_no_literal_null_eq(expr, errors);
+        }
+        ExprSpec::And(parts, _) | ExprSpec::Or(parts, _) | ExprSpec::Call { args: parts, .. } => {
+            for part in parts {
+                validate_no_literal_null_eq(part, errors);
             }
         }
-        syn::Expr::Unary(u) => collect_filter_idents(&u.expr, out),
-        syn::Expr::Paren(p) => collect_filter_idents(&p.expr, out),
-        syn::Expr::Group(g) => collect_filter_idents(&g.expr, out),
-        syn::Expr::Path(p) => {
-            if let Some(id) = p.path.get_ident() {
-                if is_filter_field_ident(id) {
-                    out.push(id);
-                }
-            } else if p.path.segments.len() == 2 && p.path.segments[0].ident == "Self" {
-                let id = &p.path.segments[1].ident;
-                if is_filter_field_ident(id) {
-                    out.push(id);
-                }
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            validate_no_literal_null_eq(cond, errors);
+            validate_no_literal_null_eq(then_expr, errors);
+            validate_no_literal_null_eq(else_expr, errors);
+        }
+        ExprSpec::Exists { predicate, .. } => validate_no_literal_null_eq(predicate, errors),
+        _ => {}
+    }
+}
+
+fn collect_expr_actor_attrs<'a>(expr: &'a ExprSpec, out: &mut Vec<&'a Ident>) {
+    match expr {
+        ExprSpec::Actor(path, _) => {
+            if let Some(first) = path.first()
+                && first != "id"
+            {
+                out.push(first);
             }
         }
+        ExprSpec::Unary { expr, .. }
+        | ExprSpec::Cast { expr, .. }
+        | ExprSpec::Parent { expr, .. } => collect_expr_actor_attrs(expr, out),
+        ExprSpec::Binary { left, right, .. } => {
+            collect_expr_actor_attrs(left, out);
+            collect_expr_actor_attrs(right, out);
+        }
+        ExprSpec::And(parts, _) | ExprSpec::Or(parts, _) | ExprSpec::Call { args: parts, .. } => {
+            for part in parts {
+                collect_expr_actor_attrs(part, out);
+            }
+        }
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_actor_attrs(cond, out);
+            collect_expr_actor_attrs(then_expr, out);
+            collect_expr_actor_attrs(else_expr, out);
+        }
+        ExprSpec::Exists { predicate, .. } => collect_expr_actor_attrs(predicate, out),
         _ => {}
     }
 }
@@ -214,11 +295,29 @@ fn validate_policy_check(
     errors: &mut Vec<Error>,
 ) {
     match check {
-        PolicyCheckExpr::RelatesToActor(field)
-        | PolicyCheckExpr::IsNil(field)
-        | PolicyCheckExpr::Eq { field, .. } => {
+        PolicyCheckExpr::RelatesToActor(field) => {
             if !field_names.iter().any(|n| n == &field.to_string()) {
                 errors.push(unknown_field(field, field_names, "field"));
+            }
+        }
+        PolicyCheckExpr::Expr(expr) => {
+            validate_no_literal_null_eq(expr, errors);
+            let mut fields = Vec::new();
+            collect_expr_local_fields(expr, &mut fields);
+            for field in fields {
+                if !field_names.iter().any(|n| n == &field.to_string()) {
+                    errors.push(unknown_field(field, field_names, "field"));
+                }
+            }
+            if let Some(spec) = actor {
+                let mut actor_attrs = Vec::new();
+                collect_expr_actor_attrs(expr, &mut actor_attrs);
+                let names: Vec<String> = spec.fields.iter().map(|f| f.name.to_string()).collect();
+                for attr in actor_attrs {
+                    if spec.fields.iter().all(|f| f.name != *attr) {
+                        errors.push(unknown_ident_error(attr, &ident_refs(&names), "actor field"));
+                    }
+                }
             }
         }
         PolicyCheckExpr::ActorAttributeEquals { attr, .. } => match actor {
@@ -295,92 +394,158 @@ fn require_stringy_calc_field(
     }
 }
 
+fn is_vec_type(ty: &Type) -> bool {
+    let inner = option_inner(ty).unwrap_or(ty);
+    matches!(
+        inner,
+        Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Vec")
+    )
+}
+
+fn require_string_or_vec_calc_expr(
+    expr: &ExprSpec,
+    op: &str,
+    def: &ResourceDefinition,
+    args: &[ArgumentSpec],
+    errors: &mut Vec<Error>,
+) {
+    let field = match expr {
+        ExprSpec::Ref { path, field } if path.is_empty() => field,
+        ExprSpec::Arg { name, .. } => name,
+        _ => return,
+    };
+    if let Some(ty) = calc_operand_ty(field, def, args)
+        && !is_string_type(ty)
+        && !is_vec_type(ty)
+    {
+        errors.push(Error::new_spanned(
+            field,
+            format!(
+                "`{op}({field})` requires a string or list field, but `{field}` has type '{}'",
+                type_label(ty)
+            ),
+        ));
+    }
+}
+
 fn require_stringy_calc_expr(
-    expr: &CalculationExprSpec,
+    expr: &ExprSpec,
     op: &str,
     def: &ResourceDefinition,
     args: &[ArgumentSpec],
     errors: &mut Vec<Error>,
 ) {
     match expr {
-        CalculationExprSpec::Field(field) | CalculationExprSpec::Arg(field) => {
+        ExprSpec::Ref { path, field } if path.is_empty() => {
             require_stringy_calc_field(field, op, def, args, errors);
         }
-        CalculationExprSpec::LitString(_) => {}
+        ExprSpec::Arg { name, .. } => {
+            require_stringy_calc_field(name, op, def, args, errors);
+        }
+        ExprSpec::LitString(_, _) => {}
         _ => {}
     }
 }
 
-fn validate_calc_fields(
-    expr: &CalculationExprSpec,
+fn validate_calc_body(
+    body: &CalculationBodySpec,
+    def: &ResourceDefinition,
+    args: &[ArgumentSpec],
+    errors: &mut Vec<Error>,
+) {
+    match body {
+        CalculationBodySpec::Expr(expr) => {
+            validate_no_literal_null_eq(expr, errors);
+            validate_calc_expr(expr, def, args, errors);
+        }
+        CalculationBodySpec::Custom(_) => {}
+    }
+}
+
+fn validate_calc_expr(
+    expr: &ExprSpec,
     def: &ResourceDefinition,
     args: &[ArgumentSpec],
     errors: &mut Vec<Error>,
 ) {
     let candidates = {
         let mut names: Vec<String> = def.attributes.iter().map(|a| a.ident.to_string()).collect();
+        names.extend(def.calculations.iter().map(|c| c.ident.to_string()));
         names.extend(args.iter().map(|a| a.name.to_string()));
         names
     };
     match expr {
-        CalculationExprSpec::Field(ident) => {
-            let name = ident.to_string();
+        ExprSpec::Ref { path, field } if path.is_empty() => {
+            let name = field.to_string();
             if !candidates.iter().any(|n| n == &name) {
-                errors.push(unknown_field(ident, &candidates, "field"));
-            }
-        }
-        CalculationExprSpec::StringLength(field) => {
-            if !candidates.iter().any(|n| n == &field.to_string()) {
                 errors.push(unknown_field(field, &candidates, "field"));
-            } else {
-                require_stringy_calc_field(field, "string_length", def, args, errors);
             }
         }
-        CalculationExprSpec::Add(left, right)
-        | CalculationExprSpec::Sub(left, right)
-        | CalculationExprSpec::Mul(left, right)
-        | CalculationExprSpec::Div(left, right)
-        | CalculationExprSpec::Eq(left, right)
-        | CalculationExprSpec::Ne(left, right)
-        | CalculationExprSpec::Gt(left, right)
-        | CalculationExprSpec::Gte(left, right)
-        | CalculationExprSpec::Lt(left, right)
-        | CalculationExprSpec::Lte(left, right) => {
-            validate_calc_fields(left, def, args, errors);
-            validate_calc_fields(right, def, args, errors);
+        ExprSpec::Unary { expr, .. } | ExprSpec::Cast { expr, .. } => {
+            validate_calc_expr(expr, def, args, errors);
         }
-        CalculationExprSpec::Concat(parts) | CalculationExprSpec::Coalesce(parts) => {
+        ExprSpec::Binary { left, right, .. } => {
+            validate_calc_expr(left, def, args, errors);
+            validate_calc_expr(right, def, args, errors);
+        }
+        ExprSpec::And(parts, _) | ExprSpec::Or(parts, _) => {
             for part in parts {
-                validate_calc_fields(part, def, args, errors);
+                validate_calc_expr(part, def, args, errors);
             }
         }
-        CalculationExprSpec::Lower(inner) => {
-            validate_calc_fields(inner, def, args, errors);
-            require_stringy_calc_expr(inner, "lower", def, args, errors);
+        ExprSpec::Call {
+            func,
+            args: call_args,
+            ..
+        } => {
+            for arg in call_args {
+                validate_calc_expr(arg, def, args, errors);
+            }
+            match func {
+                BuiltinFnSpec::StringLength => {
+                    if let Some(first) = call_args.first() {
+                        require_stringy_calc_expr(first, "string_length", def, args, errors);
+                    }
+                }
+                BuiltinFnSpec::Lower => {
+                    if let Some(first) = call_args.first() {
+                        require_stringy_calc_expr(first, "lower", def, args, errors);
+                    }
+                }
+                BuiltinFnSpec::Upper => {
+                    if let Some(first) = call_args.first() {
+                        require_stringy_calc_expr(first, "upper", def, args, errors);
+                    }
+                }
+                BuiltinFnSpec::Trim => {
+                    if let Some(first) = call_args.first() {
+                        require_stringy_calc_expr(first, "trim", def, args, errors);
+                    }
+                }
+                BuiltinFnSpec::Length => {
+                    if let Some(first) = call_args.first() {
+                        require_string_or_vec_calc_expr(first, "length", def, args, errors);
+                    }
+                }
+                _ => {}
+            }
         }
-        CalculationExprSpec::Upper(inner) => {
-            validate_calc_fields(inner, def, args, errors);
-            require_stringy_calc_expr(inner, "upper", def, args, errors);
-        }
-        CalculationExprSpec::Length(inner) => {
-            validate_calc_fields(inner, def, args, errors);
-            require_stringy_calc_expr(inner, "length", def, args, errors);
-        }
-        CalculationExprSpec::IfElse {
+        ExprSpec::If {
             cond,
             then_expr,
             else_expr,
+            ..
         } => {
-            validate_calc_fields(cond, def, args, errors);
-            validate_calc_fields(then_expr, def, args, errors);
-            validate_calc_fields(else_expr, def, args, errors);
+            validate_calc_expr(cond, def, args, errors);
+            validate_calc_expr(then_expr, def, args, errors);
+            validate_calc_expr(else_expr, def, args, errors);
         }
-        CalculationExprSpec::Arg(_)
-        | CalculationExprSpec::LitInt(_)
-        | CalculationExprSpec::LitString(_)
-        | CalculationExprSpec::LitBool(_)
-        | CalculationExprSpec::Null
-        | CalculationExprSpec::Custom(_) => {}
+        ExprSpec::Array(items, _) => {
+            for item in items {
+                validate_calc_expr(item, def, args, errors);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -425,12 +590,7 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
             if let PolicyWhenSpec::ActionName(act_name) = when
                 && !action_names.iter().any(|n| n == &act_name.to_string())
             {
-                errors.push(slot_error(
-                    act_name,
-                    "action",
-                    &action_names,
-                    &names,
-                ));
+                errors.push(slot_error(act_name, "action", &action_names, &names));
             }
         }
         for check in &pol.checks {
@@ -438,14 +598,29 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
         }
     }
 
-    for fp in &def.field_policies {
-        if !attr_names.iter().any(|n| n == &fp.field.to_string()) {
-            errors.push(slot_error(
-                &fp.field,
-                "attribute",
-                &attr_names,
-                &names,
+    for field in def
+        .attributes
+        .iter()
+        .map(|field| &field.ident)
+        .chain(def.calculations.iter().map(|field| &field.ident))
+        .chain(def.aggregates.iter().map(|field| &field.ident))
+    {
+        if field.to_string().starts_with("__ash_") {
+            errors.push(Error::new_spanned(
+                field,
+                "field names beginning with `__ash_` are reserved",
             ));
+        }
+    }
+    let readable_fields: Vec<_> = attr_names
+        .iter()
+        .chain(&names.calcs)
+        .chain(&names.aggs)
+        .cloned()
+        .collect();
+    for fp in &def.field_policies {
+        if !readable_fields.iter().any(|n| n == &fp.field.to_string()) {
+            errors.push(slot_error(&fp.field, "field", &readable_fields, &names));
         }
         for check in &fp.checks {
             validate_policy_effect(check, &policy_fields, def.actor.as_ref(), errors);
@@ -457,9 +632,11 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
             continue;
         }
         let fk_idents = if rel.fk_columns.is_empty() {
-            vec![rel.fk.clone().unwrap_or_else(|| {
-                Ident::new(&format!("{}_id", rel.ident), rel.ident.span())
-            })]
+            vec![
+                rel.fk
+                    .clone()
+                    .unwrap_or_else(|| Ident::new(&format!("{}_id", rel.ident), rel.ident.span())),
+            ]
         } else {
             rel.fk_columns.clone()
         };
@@ -486,7 +663,21 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
     }
 
     for calc in &def.calculations {
-        validate_calc_fields(&calc.expr, def, &calc.arguments, errors);
+        validate_calc_body(&calc.expr, def, &calc.arguments, errors);
+        if calc.expr.is_custom() && calc.dependencies.is_none() {
+            errors.push(Error::new_spanned(
+                &calc.ident,
+                "custom calculations require `depends_on [fields]`, which limits callback inputs",
+            ));
+        }
+        for dependency in calc.dependencies.iter().flatten() {
+            if !attr_names
+                .iter()
+                .any(|name| name == &dependency.to_string())
+            {
+                errors.push(unknown_field(dependency, &attr_names, "dependency"));
+            }
+        }
     }
 
     for agg in &def.aggregates {
@@ -497,6 +688,9 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
                 &rel_names,
                 &names,
             ));
+        }
+        if let Some(ref filter) = agg.filter {
+            validate_no_literal_null_eq(filter, errors);
         }
     }
 }
@@ -613,12 +807,7 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                 } else {
                     let attr_names: Vec<String> =
                         def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                    errors.push(slot_error(
-                        &acc.name,
-                        "attribute",
-                        &attr_names,
-                        &names,
-                    ));
+                    errors.push(slot_error(&acc.name, "attribute", &attr_names, &names));
                 }
             }
             action.accept = kept;
@@ -629,15 +818,12 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
             use crate::define::ast::ChangeSpec;
             match &chg {
                 ChangeSpec::Set { field, .. } | ChangeSpec::SetNew { field, .. } => {
-                    if def.attributes.iter().all(|a| a.ident != *field) {
-                        let attr_names: Vec<String> =
-                            def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                        errors.push(slot_error(
-                            field,
-                            "attribute",
-                            &attr_names,
-                            &names,
-                        ));
+                    if def
+                        .attributes
+                        .iter()
+                        .all(|attribute| attribute.ident != *field)
+                    {
+                        errors.push(slot_error(field, "attribute", &names.attrs, &names));
                     } else {
                         kept_changes.push(chg);
                     }
@@ -647,12 +833,7 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                     if def.attributes.iter().all(|a| a.ident != *field) {
                         let attr_names: Vec<String> =
                             def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                        errors.push(slot_error(
-                            field,
-                            "attribute",
-                            &attr_names,
-                            &names,
-                        ));
+                        errors.push(slot_error(field, "attribute", &attr_names, &names));
                         keep = false;
                     }
                     if action.arguments.iter().all(|a| a.name != *argument) {
@@ -674,10 +855,17 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                 }
                 ChangeSpec::OptimisticLock { field } => {
                     let kind = action.kind;
-                    if def.attributes.iter().all(|a| a.ident != *field) {
-                        let attr_names: Vec<String> = def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                        errors.push(slot_error(field, "attribute", &attr_names, &names));
-                    } else if !matches!(kind, crate::define::ast::ActionKind::Update | crate::define::ast::ActionKind::Destroy) {
+                    if def
+                        .attributes
+                        .iter()
+                        .all(|attribute| attribute.ident != *field)
+                    {
+                        errors.push(slot_error(field, "attribute", &names.attrs, &names));
+                    } else if !matches!(
+                        kind,
+                        crate::define::ast::ActionKind::Update
+                            | crate::define::ast::ActionKind::Destroy
+                    ) {
                         // As Ash's: it guards a write of a record that was read.
                         errors.push(Error::new_spanned(
                             field,
@@ -688,15 +876,12 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                     }
                 }
                 ChangeSpec::RelateActor { field } => {
-                    if def.attributes.iter().all(|a| a.ident != *field) {
-                        let attr_names: Vec<String> =
-                            def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                        errors.push(slot_error(
-                            field,
-                            "attribute",
-                            &attr_names,
-                            &names,
-                        ));
+                    if def
+                        .attributes
+                        .iter()
+                        .all(|attribute| attribute.ident != *field)
+                    {
+                        errors.push(slot_error(field, "attribute", &names.attrs, &names));
                     } else {
                         kept_changes.push(chg);
                     }
@@ -708,12 +893,19 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                             .iter()
                             .map(|r| r.ident.to_string())
                             .collect();
-                        errors.push(slot_error(
-                            relationship,
-                            "relationship",
-                            &rel_names,
-                            &names,
-                        ));
+                        errors.push(slot_error(relationship, "relationship", &rel_names, &names));
+                    } else {
+                        kept_changes.push(chg);
+                    }
+                }
+                ChangeSpec::AtomicUpdate { field, expr } => {
+                    validate_no_literal_null_eq(expr, errors);
+                    if def
+                        .attributes
+                        .iter()
+                        .all(|attribute| attribute.ident != *field)
+                    {
+                        errors.push(slot_error(field, "attribute", &names.attrs, &names));
                     } else {
                         kept_changes.push(chg);
                     }
@@ -726,20 +918,21 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
         for prep in &action.preparations {
             match prep {
                 crate::define::ast::PreparationSpec::Sort { field, .. } => {
-                    if def.attributes.iter().all(|a| a.ident != *field) {
-                        let attr_names: Vec<String> =
-                            def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                        errors.push(slot_error(
-                            field,
-                            "attribute",
-                            &attr_names,
-                            &names,
-                        ));
+                    let fields: Vec<String> = names
+                        .attrs
+                        .iter()
+                        .chain(&names.calcs)
+                        .chain(&names.aggs)
+                        .cloned()
+                        .collect();
+                    if !fields.contains(&field.to_string()) {
+                        errors.push(slot_error(field, "field", &fields, &names));
                     }
                 }
                 crate::define::ast::PreparationSpec::Filter { expr } => {
+                    validate_no_literal_null_eq(expr, errors);
                     let mut fields = Vec::new();
-                    collect_filter_idents(expr, &mut fields);
+                    collect_expr_local_fields(expr, &mut fields);
                     let mut filterable = names.attrs.clone();
                     filterable.extend(names.calcs.iter().cloned());
                     filterable.extend(names.aggs.iter().cloned());
@@ -764,7 +957,8 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                         }
                     }
                 }
-                crate::define::ast::PreparationSpec::Limit(_)
+                crate::define::ast::PreparationSpec::TrustedFilter(_)
+                | crate::define::ast::PreparationSpec::Limit(_)
                 | crate::define::ast::PreparationSpec::Offset(_)
                 | crate::define::ast::PreparationSpec::AfterAction(_) => {}
             }
@@ -785,12 +979,7 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                     let mut candidates: Vec<String> =
                         def.attributes.iter().map(|a| a.ident.to_string()).collect();
                     candidates.extend(action.arguments.iter().map(|a| a.name.to_string()));
-                    errors.push(slot_error(
-                        field,
-                        "attribute",
-                        &candidates,
-                        &names,
-                    ));
+                    errors.push(slot_error(field, "attribute", &candidates, &names));
                 }
                 if let Some(attr) = attr {
                     match val {
@@ -844,12 +1033,7 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
             if def.attributes.iter().all(|a| a.ident != *key) {
                 let attr_names: Vec<String> =
                     def.attributes.iter().map(|a| a.ident.to_string()).collect();
-                errors.push(slot_error(
-                    key,
-                    "attribute",
-                    &attr_names,
-                    &names,
-                ));
+                errors.push(slot_error(key, "attribute", &attr_names, &names));
             }
         }
     }
@@ -920,9 +1104,8 @@ fn lint_semantic(def: &ResourceDefinition) -> Vec<proc_macro2::TokenStream> {
                 && option_inner(&attr.ty).is_none()
                 && !is_string(&attr.ty)
             {
-                let note = format!(
-                    "`present({field})` is always true because `{field}` is not `Option`"
-                );
+                let note =
+                    format!("`present({field})` is always true because `{field}` is not `Option`");
                 warnings.push(lint_warning(field.span(), &note));
             }
         }
@@ -942,10 +1125,13 @@ fn lint_semantic(def: &ResourceDefinition) -> Vec<proc_macro2::TokenStream> {
                 .validations
                 .iter()
                 .any(|val| matches!(val, ValidationSpec::Custom(_) | ValidationSpec::Func(_)))
-            || action
-                .preparations
-                .iter()
-                .any(|prep| matches!(prep, crate::define::ast::PreparationSpec::AfterAction(_)));
+            || action.preparations.iter().any(|prep| {
+                matches!(
+                    prep,
+                    crate::define::ast::PreparationSpec::AfterAction(_)
+                        | crate::define::ast::PreparationSpec::TrustedFilter(_)
+                )
+            });
         if action.run_expr.is_some() || has_opaque_consumer {
             continue;
         }
@@ -967,15 +1153,47 @@ fn lint_semantic(def: &ResourceDefinition) -> Vec<proc_macro2::TokenStream> {
                 | ValidationSpec::Numericality { field, .. } => field == &arg.name,
                 _ => false,
             });
-            if !used_in_change && !used_in_validate {
-                let note = format!(
-                    "argument `{name}` is never used in `change`, `validate`, or `run`"
-                );
+            let used_in_policy = def.policies.iter().any(|pol| {
+                let applies = pol.whens.iter().any(|w| match w {
+                    PolicyWhenSpec::Always => true,
+                    PolicyWhenSpec::ActionKind(kind) => *kind == action.kind,
+                    PolicyWhenSpec::ActionName(name) => name == &action.name,
+                });
+                applies
+                    && pol.checks.iter().any(|eff| {
+                        let check = match eff {
+                            PolicyEffectSpec::AuthorizeIf(c)
+                            | PolicyEffectSpec::AuthorizeUnless(c)
+                            | PolicyEffectSpec::ForbidIf(c)
+                            | PolicyEffectSpec::ForbidUnless(c) => c,
+                        };
+                        policy_check_mentions_arg(check, &arg.name)
+                    })
+            });
+            let used_in_prep = action.preparations.iter().any(|prep| match prep {
+                crate::define::ast::PreparationSpec::Filter { expr } => {
+                    calc_mentions_arg(expr, &arg.name)
+                }
+                _ => false,
+            });
+            if !used_in_change && !used_in_validate && !used_in_policy && !used_in_prep {
+                let note =
+                    format!("argument `{name}` is never used in `change`, `validate`, or `run`");
                 warnings.push(lint_warning(arg.name.span(), &note));
             }
         }
     }
     warnings
+}
+
+fn policy_check_mentions_arg(check: &PolicyCheckExpr, arg: &Ident) -> bool {
+    match check {
+        PolicyCheckExpr::Expr(expr) => calc_mentions_arg(expr, arg),
+        PolicyCheckExpr::And(parts) | PolicyCheckExpr::Or(parts) => {
+            parts.iter().any(|c| policy_check_mentions_arg(c, arg))
+        }
+        _ => false,
+    }
 }
 
 pub fn validate(def: &mut ResourceDefinition) -> Vec<Error> {
@@ -990,20 +1208,33 @@ pub fn validate(def: &mut ResourceDefinition) -> Vec<Error> {
     errors
 }
 
-/// Whether `expr` reads the argument `name`: `arg(name)`.
-fn calc_mentions_arg(expr: &CalculationExprSpec, name: &Ident) -> bool {
-    use CalculationExprSpec as E;
+/// Whether `expr` reads the argument `name`: `^arg(name)` or `arg(name)`.
+fn calc_mentions_arg(expr: &ExprSpec, name: &Ident) -> bool {
     match expr {
-        E::Arg(arg) => arg == name,
-        E::Add(a, b) | E::Sub(a, b) | E::Mul(a, b) | E::Div(a, b) | E::Eq(a, b) | E::Ne(a, b) | E::Gt(a, b) | E::Gte(a, b) | E::Lt(a, b) | E::Lte(a, b) => {
-            calc_mentions_arg(a, name) || calc_mentions_arg(b, name)
+        ExprSpec::Arg { name: arg, .. } => arg == name,
+        ExprSpec::Fragment(_, _) => true,
+        ExprSpec::Binary { left, right, .. } => {
+            calc_mentions_arg(left, name) || calc_mentions_arg(right, name)
         }
-        E::Concat(parts) | E::Coalesce(parts) => parts.iter().any(|part| calc_mentions_arg(part, name)),
-        E::Lower(e) | E::Upper(e) | E::Length(e) => calc_mentions_arg(e, name),
-        E::IfElse { cond, then_expr, else_expr } => {
-            calc_mentions_arg(cond, name) || calc_mentions_arg(then_expr, name) || calc_mentions_arg(else_expr, name)
+        ExprSpec::And(parts, _)
+        | ExprSpec::Or(parts, _)
+        | ExprSpec::Call { args: parts, .. }
+        | ExprSpec::Array(parts, _) => parts.iter().any(|part| calc_mentions_arg(part, name)),
+        ExprSpec::Unary { expr, .. }
+        | ExprSpec::Cast { expr, .. }
+        | ExprSpec::Parent { expr, .. } => calc_mentions_arg(expr, name),
+        ExprSpec::Exists { predicate, .. } => calc_mentions_arg(predicate, name),
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            calc_mentions_arg(cond, name)
+                || calc_mentions_arg(then_expr, name)
+                || calc_mentions_arg(else_expr, name)
         }
-        E::StringLength(_) | E::Field(_) | E::LitInt(_) | E::LitString(_) | E::LitBool(_) | E::Null | E::Custom(_) => false,
+        _ => false,
     }
 }
 
@@ -1030,6 +1261,51 @@ mod tests {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn custom_calculations_require_dependency_declarations() {
+        let message = validate_err_msg(quote! {
+            Item {
+                attributes { id: Uuid [pk]; secret: Option<String>; }
+                calculations { opaque: Option<String> = custom(callback); }
+            }
+        });
+        assert!(
+            message.contains("custom calculations require `depends_on [fields]`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn nested_custom_calculation_is_rejected_at_parse_time() {
+        let parsed = crate::define::parse::parse_resource(quote! {
+            Item {
+                attributes { id: Uuid [pk]; secret: Option<String>; }
+                calculations { opaque: Option<String> = coalesce(custom(callback), "empty"); }
+            }
+        });
+        let msg: String = parsed
+            .errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            msg.contains("nested `custom(...)` is not allowed"),
+            "expected nested custom error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn custom_dependencies_must_name_stored_fields() {
+        let message = validate_err_msg(quote! {
+            Item {
+                attributes { id: Uuid [pk]; secret: Option<String>; }
+                calculations { opaque: Option<String> [depends_on [missing]] = custom(callback); }
+            }
+        });
+        assert!(message.contains("missing"), "{message}");
     }
 
     #[test]
@@ -1074,6 +1350,27 @@ mod tests {
             "got: {msg}"
         );
         assert!(msg.contains("change manage"), "got: {msg}");
+    }
+
+    #[test]
+    fn write_changes_require_stored_attributes() {
+        for change in [
+            quote!(change set_new(title_length = 1);),
+            quote!(change optimistic_lock(title_length);),
+            quote!(change relate_actor(title_length);),
+        ] {
+            let message = validate_err_msg(quote! {
+                Item {
+                    attributes { id: Uuid [pk]; title: String; }
+                    calculations { title_length: Option<i64> = string_length(title); }
+                    actions { update edit { #change } }
+                }
+            });
+            assert!(
+                message.contains("`title_length` is a calculation, not an attribute"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -1233,7 +1530,10 @@ mod tests {
                 }
             }
         });
-        assert!(msg.contains("relationship, not a filter field"), "got: {msg}");
+        assert!(
+            msg.contains("relationship, not a filter field"),
+            "got: {msg}"
+        );
     }
 
     #[test]
@@ -1277,7 +1577,8 @@ mod tests {
             }
         }});
         assert!(
-            msg.contains("`code` is both an attribute and an identity") && msg.contains("unique_code"),
+            msg.contains("`code` is both an attribute and an identity")
+                && msg.contains("unique_code"),
             "got: {msg}"
         );
     }
@@ -1974,20 +2275,23 @@ mod tests {
             ("Option<i64>", quote!(field: Option<i64>;), false),
         ];
         for (label, attribute, expect_warning) in cases {
-            let notes = lint_notes(label, quote! {
-                TestResource {
-                    attributes {
-                        id: Uuid [pk];
-                        #attribute
-                    }
-                    actions {
-                        create open {
-                            accept [field];
-                            validate present(field);
+            let notes = lint_notes(
+                label,
+                quote! {
+                    TestResource {
+                        attributes {
+                            id: Uuid [pk];
+                            #attribute
+                        }
+                        actions {
+                            create open {
+                                accept [field];
+                                validate present(field);
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
             assert_eq!(
                 notes.contains("`present(field)` is always true"),
                 expect_warning,
@@ -1999,39 +2303,57 @@ mod tests {
     #[test]
     fn test_accept_lint_warns_only_on_unconditional_overwrites() {
         let cases = [
-            ("set", quote!(status), quote!(change set(status = "open");), Some("set")),
+            (
+                "set",
+                quote!(status),
+                quote!(change set(status = "open");),
+                Some("set"),
+            ),
             (
                 "relate_actor",
                 quote!(owner_id),
                 quote!(change relate_actor(owner_id);),
                 Some("relate_actor"),
             ),
-            ("set_new keeps input", quote!(status), quote!(change set_new(status = "open");), None),
+            (
+                "set_new keeps input",
+                quote!(status),
+                quote!(change set_new(status = "open");),
+                None,
+            ),
             (
                 "set_from_arg keeps input when arg is absent",
                 quote!(status),
                 quote!(argument next: Option<String>; change set_from_arg(status, next);),
                 None,
             ),
-            ("set on another field", quote!(status), quote!(change set(note = "x");), None),
+            (
+                "set on another field",
+                quote!(status),
+                quote!(change set(note = "x");),
+                None,
+            ),
         ];
         for (label, accepted, body, expected_change) in cases {
-            let notes = lint_notes(label, quote! {
-                TestResource {
-                    attributes {
-                        id: Uuid [pk];
-                        status: String;
-                        note: String;
-                        owner_id: Uuid;
-                    }
-                    actions {
-                        create open {
-                            accept [#accepted];
-                            #body
+            let notes = lint_notes(
+                label,
+                quote! {
+                    TestResource {
+                        attributes {
+                            id: Uuid [pk];
+                            status: String;
+                            note: String;
+                            owner_id: Uuid;
+                        }
+                        actions {
+                            create open {
+                                accept [#accepted];
+                                #body
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
             match expected_change {
                 Some(change) => assert!(
                     notes.contains(&format!("is overwritten by `change {change}({accepted})`")),
@@ -2045,7 +2367,11 @@ mod tests {
     #[test]
     fn test_unused_argument_lint_covers_every_consumer() {
         let cases = [
-            ("unused", quote!(create open { argument reason: String; }), true),
+            (
+                "unused",
+                quote!(create open { argument reason: String; }),
+                true,
+            ),
             (
                 "only a string literal mentions it",
                 quote!(create open { argument reason: String; change set(status = "reason"); }),
@@ -2138,22 +2464,64 @@ mod tests {
             ),
         ];
         for (label, action, expect_warning) in cases {
-            let notes = lint_notes(label, quote! {
-                TestResource {
-                    attributes {
-                        id: Uuid [pk];
-                        status: String;
+            let notes = lint_notes(
+                label,
+                quote! {
+                    TestResource {
+                        attributes {
+                            id: Uuid [pk];
+                            status: String;
+                        }
+                        relationships {
+                            has_many items: Item [fk: parent_id];
+                        }
+                        actions {
+                            #action
+                        }
                     }
-                    relationships {
-                        has_many items: Item [fk: parent_id];
-                    }
-                    actions {
-                        #action
-                    }
-                }
-            });
-            assert_eq!(notes.contains("is never used"), expect_warning, "{label}: {notes}");
+                },
+            );
+            assert_eq!(
+                notes.contains("is never used"),
+                expect_warning,
+                "{label}: {notes}"
+            );
         }
     }
-}
 
+    #[test]
+    fn literal_null_eq_rejected_in_aggregate_filter_and_atomic_update() {
+        let mut def: ResourceDefinition = syn::parse2(quote! {
+            BadNulls {
+                attributes {
+                    id: Uuid [pk];
+                    score: i64;
+                    note: Option<String>;
+                }
+                relationships {
+                    has_many items: Item [fk: parent_id];
+                }
+                aggregates {
+                    bad_agg: Option<i64> = count(items, filter: tag == null);
+                }
+                actions {
+                    update bad_atomic {
+                        change atomic_update(score, if(note == null, 0, score));
+                    }
+                }
+            }
+        })
+        .unwrap();
+        let errors = validate(&mut def);
+        let null_errs: Vec<String> = errors
+            .iter()
+            .map(ToString::to_string)
+            .filter(|msg| msg.contains("is_nil"))
+            .collect();
+        assert_eq!(
+            null_errs.len(),
+            2,
+            "expected literal-null errors for both aggregate filter and atomic_update, got {errors:?}"
+        );
+    }
+}

@@ -9,13 +9,17 @@ use crate::filter::Filter;
 use crate::pipeline::{expect_kind, expect_persist, pk_name};
 use crate::resource::{Resource, ResourceDef};
 use crate::value::{FieldMap, Value};
+use crate::{RawRecord, View};
 
 use super::query::query;
 
 pub async fn get<R: Resource, D: DataLayer>(ctx: &Context<D>, id: impl Into<Value>) -> Result<R> {
     let pk = pk_name(&R::DEF)?;
     let id: Value = id.into();
-    query::<R, D>(ctx).filter(Filter::eq(pk, id)).one().await
+    query::<R, D>(ctx)
+        .filter(crate::ClientExpr::new(Filter::eq(pk, id)).into_filter())
+        .one()
+        .await
 }
 
 pub async fn create<R: Resource, D: DataLayer>(
@@ -28,12 +32,45 @@ pub async fn create<R: Resource, D: DataLayer>(
         .await
 }
 
+/// Pre-flight atomicity check for generated update builders before reading by id or
+/// running `for_update_on` change/validation callbacks.
+#[doc(hidden)]
+pub fn __preflight_update<R: Resource, D: DataLayer>(
+    ctx: &Context<D>,
+    action: &str,
+    input: &FieldMap,
+    defer_optimistic_lock: bool,
+    has_before_actions: bool,
+    has_managed_relationships: bool,
+) -> Result<()> {
+    let action_def = crate::pipeline::action_named(&R::DEF, action)?;
+    expect_kind(action_def, ActionKind::Update)?;
+    if super::atomic::requires_atomic(action_def) {
+        let (accepted, arguments) =
+            crate::pipeline::split_input(&R::DEF, action_def, input.clone())?;
+        super::atomic::decide_atomic(
+            ctx,
+            &R::DEF,
+            action_def,
+            super::atomic::AtomicScope::Preflight {
+                defer_optimistic_lock,
+                has_before_actions,
+                has_managed_relationships,
+                assume_accepted_known: false,
+            },
+            super::atomic::PlanInput::for_ctx(ctx, &R::DEF, accepted, &arguments),
+        )?;
+    }
+    Ok(())
+}
+
 pub async fn update<R: Resource, D: DataLayer>(
     ctx: &Context<D>,
     action: &str,
     id: impl Into<Value>,
     input: FieldMap,
 ) -> Result<R> {
+    __preflight_update::<R, D>(ctx, action, &input, true, false, false)?;
     let id: Value = id.into();
     let existing = get::<R, D>(ctx, id).await?;
     Changeset::for_update_on(ctx, action, existing, input)?
@@ -57,6 +94,18 @@ pub async fn destroy<R: Resource, D: DataLayer>(
     action: &str,
     id: impl Into<Value>,
 ) -> Result<()> {
+    let action_def = crate::pipeline::action_named(&R::DEF, action)?;
+    expect_kind(action_def, ActionKind::Destroy)?;
+    if super::atomic::requires_atomic(action_def) {
+        let empty = FieldMap::new();
+        super::atomic::decide_atomic(
+            ctx,
+            &R::DEF,
+            action_def,
+            super::atomic::AtomicScope::preflight(true),
+            super::atomic::PlanInput::for_ctx(ctx, &R::DEF, FieldMap::new(), &empty),
+        )?;
+    }
     let id: Value = id.into();
     let existing = get::<R, D>(ctx, id).await?;
     destroy_existing(ctx, action, existing).await
@@ -77,7 +126,9 @@ pub(crate) async fn destroy_existing_returning<R: Resource, D: DataLayer>(
     action: &str,
     existing: R,
 ) -> Result<R> {
-    Changeset::for_destroy(ctx, action, existing)?.commit(ctx).await
+    Changeset::for_destroy(ctx, action, existing)?
+        .commit(ctx)
+        .await
 }
 
 pub async fn destroy_dynamic<D: DataLayer>(
@@ -103,8 +154,17 @@ pub(crate) async fn destroy_dynamic_with<D: DataLayer>(
     id: Value,
     existing_fields: &FieldMap,
     cascade: &super::managed::Cascade,
-) -> Result<FieldMap> {
-    destroy_dynamic_input(ctx, resource, action, id, existing_fields, FieldMap::new(), cascade).await
+) -> Result<View> {
+    destroy_dynamic_input(
+        ctx,
+        resource,
+        action,
+        id,
+        existing_fields,
+        FieldMap::new(),
+        cascade,
+    )
+    .await
 }
 
 /// [`destroy_dynamic_with`] given `input`: the action's arguments, and attributes a soft
@@ -117,7 +177,7 @@ async fn destroy_dynamic_input<D: DataLayer>(
     existing_fields: &FieldMap,
     input: FieldMap,
     cascade: &super::managed::Cascade,
-) -> Result<FieldMap> {
+) -> Result<View> {
     let mut existing = existing_fields.clone();
     existing
         .entry(pk_name(resource)?.to_string())
@@ -142,7 +202,7 @@ pub async fn destroy_dynamic_by_id<D: DataLayer>(
     resource: &'static ResourceDef,
     action: &'static ActionDef,
     id: impl Into<Value>,
-) -> Result<FieldMap> {
+) -> Result<View> {
     let id: Value = id.into();
     destroy_dynamic_via(ctx, resource, None, action, id, FieldMap::new()).await
 }
@@ -158,47 +218,51 @@ pub async fn destroy_dynamic_via<D: DataLayer>(
     action: &'static ActionDef,
     id: impl Into<Value>,
     input: FieldMap,
-) -> Result<FieldMap> {
+) -> Result<View> {
     let id: Value = id.into();
     expect_kind(action, ActionKind::Destroy)?;
     let read = match read {
         Some(read) => Some(read),
         None => super::atomic::finding_read(resource, action)?,
     };
-    let scope = super::atomic::read_scope(resource, read, ctx.actor.as_ref())?;
-    let can = if action.soft { ctx.data.can_update_atomically(resource) } else { ctx.data.can_destroy_atomically(resource) };
-    let atomic = !action.has_optimistic_lock() && can;
-    if atomic {
-        let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(|(accepted, arguments)| {
-            let plan = super::atomic::plan_update(
+    let scope = super::atomic::read_scope(
+        resource,
+        read,
+        ctx.authorization_actor(),
+        ctx.tenant(),
+        ctx.metadata(),
+    )?;
+    let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
+        |(accepted, arguments)| {
+            let decision = super::atomic::decide_atomic(
+                ctx,
                 resource,
                 action,
-                super::atomic::PlanInput {
-                    actor: ctx.actor.as_ref(),
-                    tenant: ctx.tenant(),
-                    sets: accepted,
-                    arguments: &arguments,
-                    expected_versions: None,
-                    collect_hooks: true,
-                    can_raise: ctx.data.can_raise_atomically(resource),
-                },
+                super::atomic::AtomicScope::ById,
+                super::atomic::PlanInput::for_ctx(ctx, resource, accepted, &arguments)
+                    .collect_hooks(),
             )?;
-            Ok((plan, arguments))
-        });
-        match found_first(ctx, resource, id.clone(), &scope, planned).await? {
-            (Ok(plan), arguments) => {
-                return DynamicChangeset::commit_atomic_by_id(ctx, resource, action, id, arguments, plan, scope).await;
-            }
-            // Only a soft destroy must be atomic, as in Ash: a hard one reads first.
-            (Err(reason), _) if action.soft && action.require_atomic => {
-                return Err(Error::MustBeAtomic {
-                    resource: resource.name,
-                    action: action.name,
-                    reason,
-                });
-            }
-            (Err(_), _) => {}
+            Ok((decision, arguments))
+        },
+    );
+    if let (super::atomic::AtomicDecision::RunAtomic(plan), arguments) =
+        found_first(ctx, resource, id.clone(), &scope, planned).await?
+    {
+        let plan = *plan;
+        if super::managed::cascades(resource, action) {
+            return ctx
+                .atomically(move |tx| async move {
+                    DynamicChangeset::commit_atomic_by_id(
+                        &tx, resource, action, id, arguments, plan, scope,
+                    )
+                    .await
+                })
+                .await;
         }
+        return DynamicChangeset::commit_atomic_by_id(
+            ctx, resource, action, id, arguments, plan, scope,
+        )
+        .await;
     }
     let existing = read_visible(ctx, resource, id.clone(), scope).await?;
     let cascade = super::managed::Cascade::new(true);
@@ -244,16 +308,52 @@ async fn read_visible<D: DataLayer>(
     scope: Option<Filter>,
 ) -> Result<FieldMap> {
     let pk = pk_name(resource)?;
-    let by_id = Some(Filter::eq(pk, id.clone()));
+    let by_id = Some(crate::ClientExpr::new(Filter::eq(pk, id.clone())).into_filter());
     let (filter, tenant) = match scope {
         Some(scope) => {
-            let (filter, tenant) = crate::pipeline::apply_tenant_scope(resource, by_id, ctx.tenant.clone())?;
-            (crate::pipeline::and_filters(filter, Some(scope)), tenant)
+            let (raw_filter, tenant) = crate::pipeline::apply_tenant_scope(
+                resource,
+                by_id,
+                ctx.tenant().map(str::to_owned),
+            )?;
+            let env = ctx.template_env().with_tenant(tenant.as_deref());
+            let planned = crate::read_plan::plan_filter_with_filled(
+                resource,
+                &env,
+                crate::TrustedExpr::Filter(raw_filter.unwrap_or_else(Filter::true_)),
+                vec![scope],
+            )?;
+            (Some(planned), tenant)
         }
-        None => crate::pipeline::visible_scope(resource, by_id, ctx.tenant.clone())?,
+        None => {
+            let (filter, tenant) =
+                crate::pipeline::visible_scope(resource, by_id, ctx.tenant().map(str::to_owned))?;
+            let env = ctx.template_env().with_tenant(tenant.as_deref());
+            let filter = filter
+                .map(|filter| {
+                    crate::read_plan::plan_filter_with_filled(
+                        resource,
+                        &env,
+                        crate::TrustedExpr::Filter(filter),
+                        Vec::new(),
+                    )
+                })
+                .transpose()?;
+            (filter, tenant)
+        }
     };
-    ctx.data
-        .run_query(resource, &CompiledQuery { filter, tenant, actor: ctx.actor.clone(), ..CompiledQuery::default() })
+    ctx.raw_data()
+        .run_query(&crate::QueryPlan::new(
+            ctx,
+            resource,
+            &CompiledQuery {
+                filter,
+                tenant,
+                actor: ctx.authorization_actor().cloned(),
+                context: ctx.metadata().clone(),
+                ..CompiledQuery::default()
+            },
+        ))
         .await?
         .into_iter()
         .next()
@@ -266,7 +366,7 @@ pub async fn create_dynamic<D: DataLayer>(
     resource: &'static ResourceDef,
     action: &'static ActionDef,
     input: FieldMap,
-) -> Result<FieldMap> {
+) -> Result<View> {
     DynamicChangeset::for_create(ctx, resource, action, input)?
         .commit(ctx)
         .await
@@ -286,7 +386,7 @@ pub async fn update_dynamic<D: DataLayer>(
     action: &'static ActionDef,
     id: impl Into<Value>,
     input: FieldMap,
-) -> Result<FieldMap> {
+) -> Result<View> {
     let id: Value = id.into();
     update_dynamic_via(ctx, resource, None, action, id, input).await
 }
@@ -301,47 +401,45 @@ pub async fn update_dynamic_via<D: DataLayer>(
     action: &'static ActionDef,
     id: impl Into<Value>,
     input: FieldMap,
-) -> Result<FieldMap> {
+) -> Result<View> {
     let id: Value = id.into();
     expect_kind(action, ActionKind::Update)?;
     let read = match read {
         Some(read) => Some(read),
         None => super::atomic::finding_read(resource, action)?,
     };
-    let scope = super::atomic::read_scope(resource, read, ctx.actor.as_ref())?;
-    if !action.has_optimistic_lock() && ctx.data.can_update_atomically(resource) {
-        let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(|(accepted, arguments)| {
-            let plan = super::atomic::plan_update(
+    let scope = super::atomic::read_scope(
+        resource,
+        read,
+        ctx.authorization_actor(),
+        ctx.tenant(),
+        ctx.metadata(),
+    )?;
+    let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
+        |(accepted, arguments)| {
+            let decision = super::atomic::decide_atomic(
+                ctx,
                 resource,
                 action,
-                super::atomic::PlanInput {
-                    actor: ctx.actor.as_ref(),
-                    tenant: ctx.tenant(),
-                    sets: accepted,
-                    arguments: &arguments,
-                    expected_versions: None,
-                    collect_hooks: true,
-                    can_raise: ctx.data.can_raise_atomically(resource),
-                },
+                super::atomic::AtomicScope::ById,
+                super::atomic::PlanInput::for_ctx(ctx, resource, accepted, &arguments)
+                    .collect_hooks(),
             )?;
-            Ok((plan, arguments))
-        });
-        match found_first(ctx, resource, id.clone(), &scope, planned).await? {
-            (Ok(plan), arguments) => {
-                return DynamicChangeset::commit_atomic_by_id(ctx, resource, action, id, arguments, plan, scope).await;
-            }
-            (Err(reason), _) if action.require_atomic => {
-                return Err(Error::MustBeAtomic {
-                    resource: resource.name,
-                    action: action.name,
-                    reason,
-                });
-            }
-            (Err(_), _) => {}
-        }
+            Ok((decision, arguments))
+        },
+    );
+    if let (super::atomic::AtomicDecision::RunAtomic(plan), arguments) =
+        found_first(ctx, resource, id.clone(), &scope, planned).await?
+    {
+        return DynamicChangeset::commit_atomic_by_id(
+            ctx, resource, action, id, arguments, *plan, scope,
+        )
+        .await;
     }
     let existing = read_visible(ctx, resource, id.clone(), scope).await?;
-    update_existing_dynamic(ctx, resource, action, existing, input).await.map_err(changed_is_gone)
+    update_existing_dynamic(ctx, resource, action, existing, input)
+        .await
+        .map_err(changed_is_gone)
 }
 
 /// [`update_dynamic`] of a record already read, as `ctx` sees it: no second read.
@@ -351,7 +449,7 @@ pub async fn update_existing_dynamic<D: DataLayer>(
     action: &'static ActionDef,
     existing: FieldMap,
     input: FieldMap,
-) -> Result<FieldMap> {
+) -> Result<View> {
     expect_kind(action, ActionKind::Update)?;
     DynamicChangeset::for_update(ctx, resource, action, existing, input)?
         .commit(ctx)
@@ -368,20 +466,15 @@ pub async fn manual_create<R, D, F, Fut>(
 where
     R: Resource,
     D: DataLayer,
-    F: FnOnce(&Context<D>, R) -> Fut,
-    Fut: Future<Output = Result<R>>,
+    F: FnOnce(&Context<D>, RawRecord) -> Fut,
+    Fut: Future<Output = Result<RawRecord>>,
 {
     let changeset = Changeset::<R>::for_create(ctx, action, input)?;
     expect_persist(changeset.action(), PersistKind::Manual)?;
     changeset::authorize(&changeset, ctx)?;
-    let record = changeset.into_record()?;
-    persist(ctx, record).await
-}
-
-/// Data-layer insert with no action pipeline. Manual persist uses this to also store locally.
-pub async fn insert<R: Resource, D: DataLayer>(ctx: &Context<D>, record: &R) -> Result<R> {
-    let fields = record.to_fields();
-    let id = crate::pipeline::new_pk(&R::DEF, &fields)?;
-    let stored = ctx.data.create(&R::DEF, ctx.tenant.as_deref(), id, fields).await?;
-    R::from_fields(&stored)
+    let record = RawRecord::from(changeset.attributes().clone());
+    let mut changeset = changeset.into_dynamic();
+    let stored = persist(ctx, record).await?.into_fields();
+    let id = crate::value::required_pk(&stored, pk_name(&R::DEF)?)?;
+    changeset.finish(ctx, id, stored, true).await?.into_record()
 }
