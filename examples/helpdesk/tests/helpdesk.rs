@@ -207,6 +207,26 @@ async fn open_without_actor_is_forbidden() {
 }
 
 #[tokio::test]
+async fn read_without_an_actor_is_forbidden() {
+    let runtime = ctx();
+    let tenant = runtime.bootstrap().tenant().map(str::to_owned);
+    let ctx = runtime.bind(None, tenant.clone());
+    let as_customer = runtime.bind(Some(actor_customer(Uuid::new_v4())), tenant.clone());
+    let ticket = Ticket::open(&as_customer).subject("Printer").await.unwrap();
+
+    // Every read policy asks for an actor, so none can let an anonymous reader read, and
+    // the read is forbidden, as Ash forbids it, not answered with no rows.
+    let err = Ticket::query(&ctx).load().await.unwrap_err();
+    assert!(matches!(err, Error::Forbidden));
+    let err = Ticket::get(&ctx, ticket.id).await.unwrap_err();
+    assert!(matches!(err, Error::Forbidden));
+
+    // A reader the policies let in finds only the rows they hold.
+    let as_other = runtime.bind(Some(actor_customer(Uuid::new_v4())), tenant);
+    assert!(Ticket::query(&as_other).load().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn user_filter_and_policy_filter_combine() {
     let ctx_runtime = ctx();
     let ctx = ctx_runtime.bootstrap();

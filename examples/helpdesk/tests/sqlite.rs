@@ -94,6 +94,18 @@ async fn representative_sees_unassigned_then_only_assigned() {
 }
 
 #[tokio::test]
+async fn read_without_an_actor_is_forbidden() {
+    let runtime = ctx().await;
+    let tenant = runtime.bootstrap().tenant().map(str::to_owned);
+    let ctx = runtime.bind(None, tenant.clone());
+    let as_customer = runtime.bind(Some(actor_customer(Uuid::new_v4())), tenant);
+    Ticket::open(&as_customer).subject("Printer").await.unwrap();
+
+    let err = Ticket::query(&ctx).load().await.unwrap_err();
+    assert!(matches!(err, Error::Forbidden));
+}
+
+#[tokio::test]
 async fn user_filter_and_policy_filter_combine() {
     let ctx_runtime = ctx().await;
     let ctx = ctx_runtime.bootstrap();

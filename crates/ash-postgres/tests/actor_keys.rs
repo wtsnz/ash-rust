@@ -514,8 +514,13 @@ async fn text_actors<D: TransactionSupport + Clone + 'static>(runtime: &Runtime<
     );
     let as_other = runtime.bind(Some(Actor::new(format!("{key}-other"))), None);
     assert!(Doc::query(&as_other).all().await.unwrap().is_empty());
+    // An actor whose key can never relate to a row settles the policy before any record is
+    // looked at, so the read is forbidden, as Ash's static forbidden read is.
     let as_int = runtime.bind(Some(Actor::new(7_i64)), None);
-    assert!(Doc::query(&as_int).all().await.unwrap().is_empty());
+    assert!(matches!(
+        Doc::query(&as_int).all().await,
+        Err(Error::Forbidden)
+    ));
 }
 
 /// A key no other test run is likely to use, so rows from earlier runs don't interfere.
@@ -588,16 +593,15 @@ async fn two_actor_resources<D: TransactionSupport + Clone + 'static>(runtime: &
             .collect::<Vec<_>>(),
         [staff_doc.id]
     );
-    assert!(
-        StaffDoc::query(&as_customer)
-            .all()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    // An actor of another principal resource can relate to no row, so its read is forbidden
+    // before any record is looked at, as Ash's static forbidden read is.
+    assert!(matches!(
+        StaffDoc::query(&as_customer).all().await,
+        Err(Error::Forbidden)
+    ));
     assert!(matches!(
         StaffDoc::get(&as_customer, staff_doc.id).await,
-        Err(Error::NotFound)
+        Err(Error::Forbidden)
     ));
 
     // The customer may read its own document, but the staff actor with the same key
@@ -678,8 +682,11 @@ async fn unsupported_key_types<D: TransactionSupport + Clone + 'static>(runtime:
         .await
         .unwrap();
     let as_text = runtime.bind(Some(Actor::new("2026-01-02")), None);
-    // `relates_to_actor` on a date field matches nothing, and the query still runs.
-    assert!(Dated::query(&as_text).all().await.unwrap().is_empty());
+    // `relates_to_actor` on a date field matches nothing, so the read is forbidden.
+    assert!(matches!(
+        Dated::query(&as_text).all().await,
+        Err(Error::Forbidden)
+    ));
     // `relate_actor` refuses to write one.
     let refused = Dated::create_for_actor(&as_text).title("theirs").await;
     assert!(
