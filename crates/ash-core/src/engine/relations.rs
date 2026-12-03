@@ -15,6 +15,8 @@ use crate::value::{FieldMap, Value, required_pk};
 
 const MAX_LOAD_DEPTH: usize = 64;
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// The rows related to each of `sources` (records of `resource`) through
 /// `relationship`, in the same order.
 ///
@@ -376,7 +378,7 @@ fn load_related_views_level<'a, D: DataLayer>(
     sources: &'a [FieldMap],
     query: &'a RelatedQuery,
     nested: &'a [ViewLoad],
-) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<crate::View>>>> + Send + 'a>> {
+) -> BoxFuture<'a, Result<Vec<Vec<crate::View>>>> {
     Box::pin(async move {
         let rel = validate_related_query_rel(resource, relationship, query, 0)?;
         let dest = (rel.destination)();
@@ -447,7 +449,7 @@ pub(crate) fn load_related_loaded<'a, D: DataLayer>(
     relationship: &'a str,
     sources: &'a [FieldMap],
     query: &'a RelatedQuery,
-) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<LoadedRow>>>> + Send + 'a>> {
+) -> BoxFuture<'a, Result<Vec<Vec<LoadedRow>>>> {
     Box::pin(async move {
         let rel = validate_related_query_rel(resource, relationship, query, 0)?;
         let dest = (rel.destination)();
@@ -494,7 +496,7 @@ pub(crate) fn load_related_loaded<'a, D: DataLayer>(
                             .iter()
                             .zip(hidden_ref)
                             .map(|(row, hidden)| {
-                                if hidden.iter().any(|field| *field == child_rel.as_str()) {
+                                if hidden.contains(&child_rel.as_str()) {
                                     FieldMap::new()
                                 } else {
                                     row.clone()
