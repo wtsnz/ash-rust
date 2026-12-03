@@ -62,6 +62,7 @@ pub fn plan_filter(
         depth: 0,
     }
     .expr(resource, expr)?;
+    crate::typecheck_expr(resource, &planned, Some(crate::AttrType::Boolean))?;
     Ok(Filter::from_expr(planned))
 }
 

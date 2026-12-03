@@ -276,26 +276,32 @@ impl Expr {
         Self::binary(BinaryOp::Has, self, element)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: impl Into<Expr>) -> Self {
         Self::binary(BinaryOp::Add, self, rhs)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: impl Into<Expr>) -> Self {
         Self::binary(BinaryOp::Sub, self, rhs)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: impl Into<Expr>) -> Self {
         Self::binary(BinaryOp::Mul, self, rhs)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn div(self, rhs: impl Into<Expr>) -> Self {
         Self::binary(BinaryOp::Div, self, rhs)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn rem(self, rhs: impl Into<Expr>) -> Self {
         Self::binary(BinaryOp::Rem, self, rhs)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> Self {
         Self::unary(UnaryOp::Neg, self)
     }

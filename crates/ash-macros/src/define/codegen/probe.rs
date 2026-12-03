@@ -354,6 +354,16 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                             .unwrap_or(0)
                     }
                 }
+                impl<T> __AshStrLen for ::std::vec::Vec<T> {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.len() as i64
+                    }
+                }
+                impl<T> __AshStrLen for ::std::option::Option<::std::vec::Vec<T>> {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.as_ref().map(|v| v.len() as i64).unwrap_or(0)
+                    }
+                }
                 pub trait __AshStrCase {
                     type Out;
                     fn __ash_lower(self) -> Self::Out;
@@ -605,7 +615,7 @@ fn expand_cross_section_probes(def: &ResourceDefinition) -> Vec<TokenStream> {
             ));
         }
         if let CalculationBodySpec::Expr(expr) = &calc.expr
-            && let Some(typed) = calc_expr_typed(expr)
+            && let Some(typed) = calc_expr_typed(def, expr)
         {
             let ty = &calc.ty;
             calc_probes.push(quote! {
@@ -861,11 +871,26 @@ fn collect_calc_expr_probes(expr: &ExprSpec, probes: &mut Vec<TokenStream>) {
     }
 }
 
-fn calc_expr_typed(expr: &ExprSpec) -> Option<TokenStream> {
+fn calc_expr_typed(def: &ResourceDefinition, expr: &ExprSpec) -> Option<TokenStream> {
     match expr {
-        ExprSpec::Ref { path, field } if path.is_empty() => Some(quote_spanned! { field.span() =>
-            __ash_record.#field.clone()
-        }),
+        ExprSpec::Ref { path, field } if path.is_empty() => {
+            let is_opt = def
+                .attributes
+                .iter()
+                .find(|a| a.ident == *field)
+                .is_some_and(|a| option_inner(&a.ty).is_some())
+                || def.calculations.iter().any(|c| c.ident == *field)
+                || def.aggregates.iter().any(|a| a.ident == *field);
+            if is_opt {
+                Some(quote_spanned! { field.span() =>
+                    __ash_record.#field.clone().unwrap()
+                })
+            } else {
+                Some(quote_spanned! { field.span() =>
+                    __ash_record.#field.clone()
+                })
+            }
+        }
         ExprSpec::Arg { name, .. } => Some(quote_spanned! { name.span() =>
             #name.clone()
         }),
@@ -875,30 +900,33 @@ fn calc_expr_typed(expr: &ExprSpec) -> Option<TokenStream> {
         ExprSpec::LitBool(b, _) => Some(quote! { #b }),
         ExprSpec::Unary { op, expr, .. } => match op {
             UnaryOpSpec::Not => {
-                let inner = calc_expr_typed(expr)?;
+                let inner = calc_expr_typed(def, expr)?;
                 Some(quote! { !(#inner) })
             }
             UnaryOpSpec::IsNil => Some(quote! { true }),
             UnaryOpSpec::Neg => {
-                let inner = calc_expr_typed(expr)?;
+                let inner = calc_expr_typed(def, expr)?;
                 Some(quote! { -(#inner) })
             }
         },
         ExprSpec::Call { func, args, .. } => match func {
             BuiltinFnSpec::StringLength | BuiltinFnSpec::Length => {
-                let inner = calc_expr_typed(args.first()?)?;
+                let inner = calc_expr_typed(def, args.first()?)?;
                 Some(quote! { __AshStrLen::__ash_str_len(&#inner) })
             }
             BuiltinFnSpec::Lower => {
-                let inner = calc_expr_typed(args.first()?)?;
+                let inner = calc_expr_typed(def, args.first()?)?;
                 Some(quote! { __AshStrCase::__ash_lower(#inner) })
             }
             BuiltinFnSpec::Upper | BuiltinFnSpec::Trim => {
-                let inner = calc_expr_typed(args.first()?)?;
+                let inner = calc_expr_typed(def, args.first()?)?;
                 Some(quote! { __AshStrCase::__ash_upper(#inner) })
             }
             BuiltinFnSpec::Concat => {
-                let typed: Vec<_> = args.iter().map(calc_expr_typed).collect::<Option<_>>()?;
+                let typed: Vec<_> = args
+                    .iter()
+                    .map(|a| calc_expr_typed(def, a))
+                    .collect::<Option<_>>()?;
                 let mut typed = typed.into_iter();
                 let mut acc = typed.next()?;
                 for part in typed {
@@ -917,8 +945,8 @@ fn calc_expr_typed(expr: &ExprSpec) -> Option<TokenStream> {
         ExprSpec::Binary {
             op, left, right, ..
         } => {
-            let l = calc_expr_typed(left)?;
-            let r = calc_expr_typed(right)?;
+            let l = calc_expr_typed(def, left)?;
+            let r = calc_expr_typed(def, right)?;
             match op {
                 BinaryOpSpec::Add => Some(quote! { (#l) + (#r) }),
                 BinaryOpSpec::Sub => Some(quote! { (#l) - (#r) }),
@@ -945,9 +973,9 @@ fn calc_expr_typed(expr: &ExprSpec) -> Option<TokenStream> {
             else_expr,
             ..
         } => {
-            let cond = calc_expr_typed(cond)?;
-            let then_expr = calc_expr_typed(then_expr)?;
-            let else_expr = calc_expr_typed(else_expr)?;
+            let cond = calc_expr_typed(def, cond)?;
+            let then_expr = calc_expr_typed(def, then_expr)?;
+            let else_expr = calc_expr_typed(def, else_expr)?;
             Some(quote! {
                 if #cond {
                     #then_expr

@@ -1933,19 +1933,34 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         // What each aggregate computes, over the relationship's rows.
         let mut computed = Vec::new();
         for agg in aggs {
-            let filter = match self.compile_agg_filter_expr(dest, &dest_alias, agg.filter)? {
-                Some(condition) => format!(" FILTER (WHERE {condition})"),
-                None => String::new(),
-            };
             let value = match &agg.kind {
-                AggregateKind::Count => format!("COUNT(*){filter}"),
-                AggregateKind::Exists => format!("COUNT(*){filter} > 0"),
+                AggregateKind::Count => {
+                    let filter =
+                        match self.compile_agg_filter_expr(dest, &dest_alias, agg.filter)? {
+                            Some(condition) => format!(" FILTER (WHERE {condition})"),
+                            None => String::new(),
+                        };
+                    format!("COUNT(*){filter}")
+                }
+                AggregateKind::Exists => {
+                    let filter =
+                        match self.compile_agg_filter_expr(dest, &dest_alias, agg.filter)? {
+                            Some(condition) => format!(" FILTER (WHERE {condition})"),
+                            None => String::new(),
+                        };
+                    format!("COUNT(*){filter} > 0")
+                }
                 AggregateKind::Sum { field } => {
                     let operand = if query.needs_trusted_value(agg.name) {
                         format!("{dest_alias}.{}", column(self.dialect, dest, field)?)
                     } else {
                         self.projected_source(dest, field, &dest_alias)?
                     };
+                    let filter =
+                        match self.compile_agg_filter_expr(dest, &dest_alias, agg.filter)? {
+                            Some(condition) => format!(" FILTER (WHERE {condition})"),
+                            None => String::new(),
+                        };
                     format!("SUM({operand}){filter}")
                 }
                 AggregateKind::First { .. } => {
@@ -1958,6 +1973,10 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             computed.push(format!("{value} AS {}", ident(self.dialect, agg.name)?));
             if let AggregateKind::Sum { field } = agg.kind {
                 let operand = self.projected_source(dest, field, &dest_alias)?;
+                let filter = match self.compile_agg_filter_expr(dest, &dest_alias, agg.filter)? {
+                    Some(condition) => format!(" FILTER (WHERE {condition})"),
+                    None => String::new(),
+                };
                 let alias = ident(
                     self.dialect,
                     &ash_core::derived::projected_column(resource, agg.name),

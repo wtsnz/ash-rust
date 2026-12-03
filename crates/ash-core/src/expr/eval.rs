@@ -519,7 +519,7 @@ fn eval_binary(op: BinaryOp, left: &Expr, right: &Expr, ctx: &EvalContext<'_>) -
             if l.is_null() {
                 return Ok(Value::Null);
             }
-            let elem_ty = infer_operand_type(ctx.resource, left).or_else(|| match ty {
+            let elem_ty = infer_operand_type(ctx.resource, left).or(match ty {
                 Some(AttrType::Array { of }) => Some(*of),
                 _ => None,
             });
