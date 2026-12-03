@@ -2130,18 +2130,16 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
     let admin_tasks = admin_projs[0].sec_tasks.as_slice().unwrap();
     assert_eq!(admin_tasks[0].bonus_calc, Some(50));
 
-    // 4a. Nested read policy whose filter evaluates false yields empty list for non-admin.
-    let filtered_notes = SecOrg::query(&other_ctx)
+    // 4a. Nested read policy that statically forbids the actor (whatever the records are)
+    // returns `Error::Forbidden`, matching Ash's `no_filter_static_forbidden_reads?: true`.
+    let restricted_err = SecOrg::query(&other_ctx)
         .load_rel(SecOrg::restricted_notes)
         .all()
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(
-        filtered_notes[0]
-            .restricted_notes
-            .as_slice()
-            .unwrap()
-            .is_empty()
+        matches!(restricted_err, Error::Forbidden),
+        "static forbidden related read must return Error::Forbidden, got {restricted_err:?}"
     );
 
     // 4a-ii. SF9: Relationship field_policy (`hidden_projects`) hides related rows for non-admin
@@ -2295,18 +2293,18 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
         "Owner Alice"
     );
 
-    // 5b. SF5: Explicit root `action("admin_only")` on a relationship-only `load_on` forces
-    // re-select through `admin_only`, so non-admin cannot load `owner` through it (records
-    // filtered out by `admin_only` stay untouched/unloaded) while admin succeeds.
+    // 5b. SF5 + #84: Explicit root `action("admin_only")` on a relationship-only `load_on`
+    // forces re-select through `admin_only`. Because `admin_only` statically forbids non-admin,
+    // `load_on` returns `Error::Forbidden` for non-admin while admin succeeds.
     let denied_by_action = Load::<SecProject>::new()
         .action("admin_only")
         .load_rel(SecProject::owner)
         .load_on(&other_ctx, fetched_projs.clone())
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(
-        !denied_by_action[0].owner.is_loaded(),
-        "non-admin re-select through admin_only must leave filtered records untouched"
+        matches!(denied_by_action, Error::Forbidden),
+        "non-admin re-select through statically forbidden admin_only must return Error::Forbidden, got {denied_by_action:?}"
     );
     let allowed_by_action = Load::<SecProject>::new()
         .action("admin_only")
