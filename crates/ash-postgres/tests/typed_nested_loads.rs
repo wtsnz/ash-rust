@@ -817,7 +817,7 @@ async fn test_chirper_and_load_on<D: DataLayer + Clone>(
         .unwrap();
 
     assert_eq!(chirps.len(), 5);
-    let summary: Vec<(&str, Option<i64>, Option<bool>, &str, Option<i64>)> = chirps
+    let summary: Vec<_> = chirps
         .iter()
         .map(|c| {
             let author = c.author.as_option().unwrap().unwrap();

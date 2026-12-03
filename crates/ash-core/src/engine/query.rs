@@ -550,7 +550,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                             .iter()
                             .zip(hidden_ref)
                             .map(|(row, hidden)| {
-                                if hidden.iter().any(|field| *field == rel_name.as_str()) {
+                                if hidden.contains(&rel_name.as_str()) {
                                     FieldMap::new()
                                 } else {
                                     row.clone()
@@ -1053,7 +1053,7 @@ pub async fn load_on<R: Resource, D: DataLayer>(
                         .iter()
                         .zip(hidden_ref)
                         .map(|(row, hidden)| {
-                            if hidden.iter().any(|field| *field == rel_name.as_str()) {
+                            if hidden.contains(&rel_name.as_str()) {
                                 FieldMap::new()
                             } else {
                                 row.clone()
