@@ -502,7 +502,7 @@ async fn test_database_token_store_prune_expired() -> Result<()> {
 
     let user_id = Uuid::new_v4();
     let expired = ash_authentication::Claims {
-        sub: user_id,
+        sub: user_id.to_string(),
         resource: User::DEF.name.into(),
         credential_version: 0,
         exp: 100,

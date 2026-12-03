@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ash_core::{Context, CredentialWritePermit, DataLayer, FieldMap, Filter, Value};
+use ash_core::{ActorId, Context, CredentialWritePermit, DataLayer, FieldMap, Filter, Value};
 use uuid::Uuid;
 
 use crate::error::{AuthError, Result};
@@ -14,7 +14,8 @@ ash_core::resource! {
             resource: String;
             tenant_key: String;
             jti: String;
-            subject: Uuid;
+            // The subject's primary key as canonical text: any key type.
+            subject: String;
             purpose: String;
             expires_at: i64;
             revoked: bool = false;
@@ -80,7 +81,7 @@ impl<D: DataLayer> DatabaseTokenStore<D> {
             return Err(AuthError::InvalidToken("wrong resource".into()));
         }
         Ok(self.namespace()
-            & Filter::eq("subject", claims.sub)
+            & Filter::eq("subject", claims.sub.clone())
             & Filter::eq("jti", claims.jti.clone())
             & Filter::eq("purpose", claims.purpose.clone()))
     }
@@ -92,7 +93,7 @@ impl<D: DataLayer> DatabaseTokenStore<D> {
             .resource(self.resource)
             .tenant_key(self.tenant_key())
             .jti(claims.jti.clone())
-            .subject(claims.sub)
+            .subject(claims.sub.clone())
             .purpose(claims.purpose.clone())
             .expires_at(claims.exp as i64)
             .revoked(false)
@@ -159,9 +160,12 @@ impl<D: DataLayer> DatabaseTokenStore<D> {
             .len())
     }
 
-    pub async fn revoke_all_for_subject(&self, subject: Uuid) -> Result<usize> {
+    /// Revoke every session of `subject` in this resource and tenant namespace.
+    pub async fn revoke_all_for_subject(&self, subject: &ActorId) -> Result<usize> {
         self.revoke_filter(
-            self.namespace() & Filter::eq("subject", subject) & Filter::eq("revoked", false),
+            self.namespace()
+                & Filter::eq("subject", subject.to_string())
+                & Filter::eq("revoked", false),
         )
         .await
     }
@@ -170,7 +174,7 @@ impl<D: DataLayer> DatabaseTokenStore<D> {
     /// Issuance and revocation call this automatically. Schedule it for idle namespaces.
     pub async fn prune_expired(&self) -> Result<usize> {
         let legacy_tombstone = Filter::eq("purpose", "revocation")
-            & Filter::eq("subject", Uuid::nil())
+            & Filter::eq("subject", Uuid::nil().to_string())
             & Filter::eq("expires_at", i64::MAX);
         let expired = AshToken::query(&self.context)
             .filter(

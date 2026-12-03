@@ -776,6 +776,7 @@ policies {
 An `Actor`'s `id` is the primary key of the record it acts as, of any scalar key type,
 as Ash's `^actor(:id)` is: `Actor::new(uuid)`, `Actor::new(42_i64)` or
 `Actor::new("alice")` give an `ActorId::Uuid`, `Int` or `String`.
+`ash_authentication::AuthStrategy::to_actor` uses the record's `pk()`.
 `relates_to_actor(field)` compares the field with that key as the field's type, in the
 data layer, and `change relate_actor(field)` writes it, on create and on atomic
 updates. An actor whose key has another type than the field (a UUID actor and an

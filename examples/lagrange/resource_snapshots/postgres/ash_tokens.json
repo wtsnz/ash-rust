@@ -33,7 +33,7 @@
     },
     {
       "name": "subject",
-      "sql_type": "UUID",
+      "sql_type": "TEXT",
       "nullable": false,
       "default": null,
       "is_primary_key": false

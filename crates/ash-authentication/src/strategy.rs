@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use ash_core::Result as CoreResult;
 use ash_core::{
-    Actor, Context, CredentialReadPermit, DataLayer, FieldMap, Filter, Resource, ResourceDef, Value,
+    Actor, ActorId, Context, CredentialReadPermit, DataLayer, FieldMap, Filter, Resource,
+    ResourceDef, Value,
 };
 use uuid::Uuid;
 
@@ -105,15 +106,14 @@ impl<R: Resource> AuthStrategy<R> {
         self.resource_def.extension::<AuthenticationDef>()
     }
 
-    /// Helper to find a user record by primary key.
-    pub async fn get_user_by_id<D: DataLayer>(&self, ctx: &Context<D>, id: Uuid) -> Result<R> {
-        let pk_field = self
-            .resource_def
-            .primary_key()
-            .map(|a| a.name)
-            .unwrap_or("id");
-
-        let filter = Filter::eq(pk_field, Value::Uuid(id));
+    /// Helper to find a user record by primary key, of any key type. An id of another
+    /// key type than the resource's finds no user.
+    pub async fn get_user_by_id<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+        id: impl Into<ActorId>,
+    ) -> Result<R> {
+        let filter = self.pk_filter(&id.into())?;
         let records = ctx
             .access()
             .credentials(&self.credential_read, filter, 1)
@@ -123,6 +123,26 @@ impl<R: Resource> AuthStrategy<R> {
         let record_fields = records.into_iter().next().ok_or(AuthError::UserNotFound)?;
 
         R::from_fields(&record_fields).map_err(AuthError::Core)
+    }
+
+    fn pk(&self) -> Result<&'static ash_core::AttributeDef> {
+        self.resource_def
+            .primary_key()
+            .ok_or(AuthError::Core(ash_core::Error::NoPrimaryKey(
+                self.resource_def.name,
+            )))
+    }
+
+    /// Records whose primary key is `id`, compared as the key's type.
+    fn pk_filter(&self, id: &ActorId) -> Result<Filter> {
+        let pk = self.pk()?;
+        let id = id.value_for(pk.ty).ok_or(AuthError::UserNotFound)?;
+        Ok(Filter::eq(pk.name, id))
+    }
+
+    /// The record's primary key, as a token subject and actor id.
+    fn subject_of(&self, user: &R) -> Result<ActorId> {
+        ActorId::try_from(user.pk()).map_err(AuthError::Core)
     }
 
     fn password_config(&self) -> Result<&PasswordStrategyDef> {
@@ -189,7 +209,7 @@ impl<R: Resource> AuthStrategy<R> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.jwt()?.sign_token_pair(
-            user.id(),
+            self.subject_of(user)?,
             role,
             ctx.tenant().map(str::to_owned),
             self.resource_def.name,
@@ -211,7 +231,9 @@ impl<R: Resource> AuthStrategy<R> {
         if claims.resource != self.resource_def.name {
             return Err(AuthError::InvalidToken("wrong resource".into()));
         }
-        let user = self.get_user_by_id(ctx, claims.sub).await?;
+        let user = self
+            .get_user_by_id(ctx, claims.subject(self.pk()?.ty)?)
+            .await?;
         if claims.credential_version != self.version(&user)? {
             return Err(AuthError::TokenRevoked);
         }
@@ -237,7 +259,7 @@ impl<R: Resource> AuthStrategy<R> {
                 return Err(AuthError::TokenRevoked.into());
             }
             Ok(crate::BoundIdentity::new(
-                self.to_actor(&user),
+                self.to_actor(&user)?,
                 claims.tenant,
             ))
         })
@@ -324,7 +346,7 @@ impl<R: Resource> AuthStrategy<R> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let token = self.jwt()?.sign_access_token(
-            user.id(),
+            self.subject_of(&user)?,
             role,
             ctx.tenant().map(str::to_owned),
             self.resource_def.name,
@@ -403,13 +425,7 @@ impl<R: Resource> AuthStrategy<R> {
         ctx.required_transaction(|tx| async move {
             let identity = self.authenticate(&tx, access_token).await?;
             self.token_store(&tx)
-                .revoke_all_for_subject(
-                    identity
-                        .actor()
-                        .id
-                        .as_uuid()
-                        .ok_or(AuthError::UserNotFound)?,
-                )
+                .revoke_all_for_subject(&identity.actor().id)
                 .await?;
             Ok(())
         })
@@ -422,13 +438,14 @@ impl<R: Resource> AuthStrategy<R> {
     pub async fn change_password<D: DataLayer>(
         &self,
         ctx: &Context<D>,
-        user_id: Uuid,
+        user_id: impl Into<ActorId>,
         current_password: &str,
         new_password: &str,
         new_password_confirmation: &str,
     ) -> Result<R> {
         let pass_cfg = self.password_config()?;
-        let user = self.get_user_by_id(ctx, user_id).await?;
+        let user_id = user_id.into();
+        let user = self.get_user_by_id(ctx, user_id.clone()).await?;
         let fields = user.to_fields();
         let old_hash = fields
             .get(pass_cfg.hashed_password_field)
@@ -442,13 +459,8 @@ impl<R: Resource> AuthStrategy<R> {
         }
         let new_hash = self.hash_new_password(new_password, new_password_confirmation)?;
         ctx.required_transaction(|tx| async move {
-            let pk = self
-                .resource_def
-                .primary_key()
-                .ok_or(ash_core::Error::NoPrimaryKey(self.resource_def.name))?
-                .name;
             let filter =
-                Filter::eq(pk, user_id) & Filter::eq(pass_cfg.hashed_password_field, old_hash);
+                self.pk_filter(&user_id)? & Filter::eq(pass_cfg.hashed_password_field, old_hash);
             let changes = FieldMap::from([(
                 pass_cfg.hashed_password_field.into(),
                 Value::String(new_hash),
@@ -461,8 +473,9 @@ impl<R: Resource> AuthStrategy<R> {
                 return Err(AuthError::InvalidCredentials.into());
             }
             let user = R::from_fields(rows.pop().expect("one updated subject").fields())?;
+            // The stored key, as sessions were issued for it.
             self.token_store(&tx)
-                .revoke_all_for_subject(user_id)
+                .revoke_all_for_subject(&self.subject_of(&user)?)
                 .await?;
             Ok(user)
         })
@@ -508,8 +521,8 @@ impl<R: Resource> AuthStrategy<R> {
         // Unknown identities do the same signing and verification work. No
         // password is supplied here, so neither path performs password hashing.
         let (subject, version) = match &user {
-            Some(user) => (user.id(), self.version(user)?),
-            None => (Uuid::new_v4(), 0),
+            Some(user) => (self.subject_of(user)?, self.version(user)?),
+            None => (ActorId::Uuid(Uuid::new_v4()), 0),
         };
         let token = self.jwt()?.sign_reset_token(
             subject,
@@ -553,12 +566,8 @@ impl<R: Resource> AuthStrategy<R> {
             self.live_subject(&tx, &claims).await?;
             let changes =
                 FieldMap::from([(pass_cfg.hashed_password_field.into(), Value::String(hash))]);
-            let pk = self
-                .resource_def
-                .primary_key()
-                .ok_or(ash_core::Error::NoPrimaryKey(self.resource_def.name))?
-                .name;
-            let filter = Filter::eq(pk, claims.sub)
+            let subject = claims.subject(self.pk()?.ty)?;
+            let filter = self.pk_filter(&subject)?
                 & Filter::eq("credential_version", claims.credential_version);
             let mut rows = tx
                 .access()
@@ -569,7 +578,7 @@ impl<R: Resource> AuthStrategy<R> {
             }
             let user = R::from_fields(rows.pop().expect("one updated subject").fields())?;
             self.token_store(&tx)
-                .revoke_all_for_subject(claims.sub)
+                .revoke_all_for_subject(&self.subject_of(&user)?)
                 .await?;
             Ok(user)
         })
@@ -608,9 +617,10 @@ impl<R: Resource> AuthStrategy<R> {
             .ok_or(AuthError::InvalidCredentials)
     }
 
-    /// Convert an authenticated record into an `ash_core::Actor` ready for `Runtime::bind`.
-    pub fn to_actor(&self, record: &R) -> Actor {
-        let mut actor = Actor::new(record.id());
+    /// Convert an authenticated record into an `ash_core::Actor` ready for `Runtime::bind`:
+    /// its id is the record's primary key, of any scalar key type.
+    pub fn to_actor(&self, record: &R) -> Result<Actor> {
+        let mut actor = Actor::new(self.subject_of(record)?);
         for (k, v) in record.to_fields() {
             // Do not copy password hashes into the actor metadata
             if !self.resource_def.sensitive_attribute(&k)
@@ -620,6 +630,6 @@ impl<R: Resource> AuthStrategy<R> {
                 actor = actor.with(k, v);
             }
         }
-        actor
+        Ok(actor)
     }
 }

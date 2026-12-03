@@ -103,7 +103,7 @@ async fn fly<D>(
 where
     D: DataLayer + TransactionSupport + Clone + Send + Sync + 'static,
 {
-    let crew = seed::contexts(app, sol);
+    let crew = seed::contexts(app, sol)?;
     let customs = app
         .runtime()
         .bind(crew["Chen"].actor().cloned(), Some(voyage.line.clone()));
@@ -148,7 +148,7 @@ where
     let mut log = String::new();
     let mut summary = Summary::default();
     let sol = seed::sol(app).await?;
-    let crew = seed::contexts(app, &sol);
+    let crew = seed::contexts(app, &sol)?;
     writeln!(
         log,
         "Charted {} bodies and {} ports; {} ships in service.",

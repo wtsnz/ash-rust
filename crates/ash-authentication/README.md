@@ -133,7 +133,7 @@ let app = Router::new()
 
 async fn profile_handler(AuthUser(identity): AuthUser) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "user_id": identity.actor().id,
+        "user_id": identity.actor().id.to_string(),
         "role": identity.actor().role(),
     }))
 }
@@ -284,6 +284,16 @@ contexts. Lagrange uses the async hooks. Active subscriptions retain their bound
 identity until they end; automatic termination or revalidation after logout,
 password change, subject deletion or token expiry is deferred.
 
+## Subjects of any key type
+
+A subject resource's primary key can be a UUID, an integer or a string. The JWT `sub`
+claim carries it as canonical text (`ActorId`'s `Display`: a lowercase hyphenated
+UUID, a decimal integer, or the string), and `Claims::subject(ty)` reads it back as
+the subject resource's key type, rejecting any other spelling. `AshToken.subject` is
+`TEXT`, so revocation by subject, the `(resource, tenant_key, subject, jti)` namespace
+and credential versions work the same for every key type. `AuthStrategy::to_actor`
+returns `Result<Actor>` whose id is the record's `pk()`.
+
 ## Migrate existing installations
 
 This is a breaking schema, claim and API change. Deploy the schema and all auth
@@ -333,6 +343,18 @@ Step 11 adds these breaking changes:
   by existing generated keys. Prefix changes require key reissuance.
 - JWT verification now rejects `exp <= now`, matching persisted session expiry.
   It no longer accepts a token during its expiration second.
+
+Subjects of any key type add these breaking changes:
+
+- `Claims::sub` is a `String`, `JwtService` signers take `impl Into<ActorId>`,
+  `DatabaseTokenStore::revoke_all_for_subject` takes `&ActorId`, and
+  `AuthStrategy::get_user_by_id` / `change_password` take `impl Into<ActorId>`.
+  `AuthStrategy::to_actor` returns `Result<Actor>`.
+- `AshToken.subject` changes from `UUID` to `TEXT` in Postgres. Apply
+  `20261202000000_text_token_subjects` from [migrations](migrations), or generate the
+  change with cargo-ash. UUID subjects keep their sessions: their text is the `sub`
+  their JWTs already carry. SQLite already stores subjects as text. The down migration
+  deletes sessions of subjects without UUID keys.
 
 No schema or dependency change is required for step 11. Pruning also removes legacy
 permanent tombstones identified by `purpose = 'revocation'`, a nil subject and
