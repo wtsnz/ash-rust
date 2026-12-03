@@ -128,6 +128,7 @@ pub(crate) fn new_pk(def: &ResourceDef, fields: &FieldMap) -> Result<Value> {
 }
 
 pub fn apply_changes(
+    resource: &ResourceDef,
     fields: &mut FieldMap,
     action: &ActionDef,
     actor: Option<&Actor>,
@@ -137,6 +138,7 @@ pub fn apply_changes(
     let mut after_actions = Vec::new();
     let mut after_transactions = Vec::new();
     apply_changes_with_context(
+        resource,
         fields,
         action,
         actor,
@@ -149,8 +151,9 @@ pub fn apply_changes(
     )
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn apply_changes_with_hooks(
+    resource: &ResourceDef,
     fields: &mut FieldMap,
     action: &ActionDef,
     actor: Option<&Actor>,
@@ -160,6 +163,7 @@ pub fn apply_changes_with_hooks(
     after_transactions: &mut Vec<crate::action::DynamicAfterTransactionHook>,
 ) -> Result<()> {
     apply_changes_with_context(
+        resource,
         fields,
         action,
         actor,
@@ -174,6 +178,7 @@ pub fn apply_changes_with_hooks(
 
 #[allow(clippy::too_many_arguments)]
 pub fn apply_changes_with_context(
+    resource: &ResourceDef,
     fields: &mut FieldMap,
     action: &ActionDef,
     actor: Option<&Actor>,
@@ -197,9 +202,10 @@ pub fn apply_changes_with_context(
             },
             Change::RelateActor { field } => {
                 let actor = actor.ok_or(Error::Forbidden)?;
-                // Its value is the actor's key; an attribute of another key type fails
-                // validation.
-                fields.insert((*field).to_string(), actor.id.to_value());
+                fields.insert(
+                    (*field).to_string(),
+                    relate_actor_value(resource, field, actor)?,
+                );
             }
             Change::SetFromArgument { field, argument } => {
                 if let Some(val) = arguments.get(*argument) {
@@ -259,6 +265,39 @@ pub fn apply_changes_with_context(
         }
     }
     Ok(())
+}
+
+/// The value `change relate_actor(field)` writes: the actor's key as the field's type.
+/// A field that is a `belongs_to` foreign key or the resource's own primary key also
+/// requires the actor's principal resource to be the one it relates to.
+pub(crate) fn relate_actor_value(
+    resource: &ResourceDef,
+    field: &str,
+    actor: &Actor,
+) -> Result<Value> {
+    let attribute = resource.attribute(field).ok_or_else(|| {
+        Error::Invalid(format!(
+            "`relate_actor({field})` names no attribute on `{}`",
+            resource.name
+        ))
+    })?;
+    if let (Some(actual), Some(expected)) = (actor.resource(), resource.actor_resource_for(field))
+        && actual != expected
+    {
+        return Err(Error::Invalid(format!(
+            "actor of resource `{actual}` cannot relate to `{field}` on `{}`: it relates to a \
+             `{expected}` actor",
+            resource.name
+        )));
+    }
+    actor
+        .id
+        .value_for(attribute.ty)
+        .ok_or_else(|| Error::TypeMismatch {
+            field: field.to_string(),
+            expected: attribute.ty.name().into(),
+            got: actor.id.type_name().into(),
+        })
 }
 
 pub fn run_validations(

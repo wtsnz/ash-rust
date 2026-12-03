@@ -93,6 +93,7 @@ impl DynamicChangeset {
     fn apply_changes<D>(&mut self, ctx: &Context<D>) -> Result<()> {
         let mut before_actions = Vec::new();
         apply_changes_with_context(
+            self.resource,
             &mut self.fields,
             self.action,
             ctx.actor(),
@@ -376,7 +377,7 @@ impl DynamicChangeset {
         expect_kind(action, ActionKind::Create)?;
         let (mut fields, arguments) = split_input(resource, action, input)?;
         prepare_create_fields(resource, &mut fields);
-        crate::pipeline::apply_changes(&mut fields, action, None, &arguments)?;
+        crate::pipeline::apply_changes(resource, &mut fields, action, None, &arguments)?;
         validate(resource, &mut fields)?;
         run_validations(resource, action, None, &fields, &arguments)?;
         Ok(fields)
@@ -395,7 +396,7 @@ impl DynamicChangeset {
         let mut fields = existing.clone();
         fields.extend(accepted);
         prepare_update_fields(resource, action, &existing, &mut fields);
-        crate::pipeline::apply_changes(&mut fields, action, None, &arguments)?;
+        crate::pipeline::apply_changes(resource, &mut fields, action, None, &arguments)?;
         validate(resource, &mut fields)?;
         run_validations(resource, action, Some(&existing), &fields, &arguments)?;
         Ok(fields)

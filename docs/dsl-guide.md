@@ -479,7 +479,7 @@ let ticket = Ticket::intake(&ctx)
 
 - `change set(field = value);`
 - `change set_new(field = value);`
-- `change relate_actor(field);` — sets `field` to the actor's id, the primary key of any type it acts as; the field must have that key's type
+- `change relate_actor(field);` — sets `field` to the actor's id, the primary key of any type it acts as; the field must be a UUID, integer or string key, and a `belongs_to` foreign key or the resource's own primary key also requires the actor's principal resource
 - `change set_from_arg(field, argument_name);` or `change set(field = arg(name));`
 - `change manage_relationship(rel);` or `change manage_relationship(rel, create);` / `manage_relationship(rel, type: create)`
 - `change func(my_fn);` — `fn(&mut ChangeContext<'_>) -> Result<()>`
@@ -489,7 +489,7 @@ let ticket = Ticket::intake(&ctx)
 
 ### Policies
 
-Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names, and compare the field with the actor's id (a UUID, integer or string key) as the field's type: an actor with another type of key relates to nothing. `is_nil` and `eq` complete attributes and type-check the comparison value.
+Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names, and compare the field with the actor's id (a UUID, integer or string key) as the field's type. Only UUID, integer and string fields hold a key: a `CiString`, `Date` or other type never matches, and a `forbid_if` on one fails closed. A `belongs_to` foreign key or the resource's own primary key also requires the actor's principal resource, so two actor resources with the same key don't match each other. An actor built with `Actor::new` alone has no principal resource and compares by key only, as does a plain scalar column that is neither a `belongs_to` foreign key nor the primary key. An actor with another type of key relates to nothing. `is_nil` and `eq` complete attributes and type-check the comparison value.
 
 ```rust
 actor {
