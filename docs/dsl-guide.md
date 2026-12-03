@@ -69,7 +69,7 @@ resource! {
             total_price: Option<i64> = price * quantity;
             display_label: Option<String> = coalesce(nickname, title, "Untitled");
             badge: Option<String> = if_else(views >= 1000, "Trending", "Normal");
-            custom_rank: Option<String> = custom(my_rank_calculator);
+            custom_rank: Option<String> [depends_on [title]] = custom(my_rank_calculator);
         }
 
         aggregates {
@@ -377,15 +377,34 @@ has_many tasks: Task [fk: [tenant_id, project_code], references: [tenant_id, cod
 calculations {
     title_length: Option<i64> = string_length(title);
     total: i64 = price * quantity;
-    discounted(discount: i64): i64 = price - arg(discount);
+    discounted(discount: i64): i64 = price - ^arg(discount);
+    full_label: String = string_join([first_name, last_name], " ");
 }
 ```
 
 `string_length(title)` is a compile error if `title` is not a string. The struct field is always `Option<inner>`: declaring `i64` or `Option<i64>` both yield `Option<i64>` on the resource.
 
-Calculation arguments use `(name: Type)` after the calculation name and `arg(name)` in the expression. Load them with `query.calc_with_args(Item::discounted, args)`.
+Calculation arguments use `(name: Type)` after the calculation name and `^arg(name)` in the expression (bare `arg(name)` is kept as a deprecated alias). Load them with `query.calc_with_args(Item::discounted, args)`.
 
-Built-ins: `string_length`, `length`, `concat`, `coalesce`, `lower`, `upper`, `if_else`, `custom`, arithmetic, comparisons, and `null`. Quoted `"string_length(title)"` is an error.
+All expression contexts — `calculations`, `aggregates` (`filter:`), `prepare filter(...)`, `change atomic_update(...)`, policy `expr(...)`, and the standalone `expr!(...)` macro — share the same unified `ash_core::Expr` grammar and semantics:
+
+- **Templates**: `^actor(id)` / `^actor(attr)` (missing actor attribute fills to `null`; in policies, a missing actor short-circuits to `false`), `^arg(name)`, `^context(key)`, `^tenant`, `^atomic_ref(field)`.
+- **Time functions**: `now()` and `today()` are anchored once at template-fill time so repeated calls within one expression see the same instant.
+- **Operators**: arithmetic (`+`, `-`, `*`, `/`, `rem`, unary `-`; `+` is numeric-only, `/` and `rem` by zero yield `null`), string concatenation (`<>`, strict null propagation), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `has`, `is_distinct_from`, `is_not_distinct_from`), boolean logic (`&&`/`and`, `||`/`or`, `!`/`not`).
+- **Built-in functions**: `is_nil`, `coalesce`, `if(cond, then, else)` / `if_else`, `lower` / `string_downcase`, `upper` / `string_upcase`, `trim` / `string_trim` (strips Unicode whitespace on Memory and Postgres via `REGEXP_REPLACE` — add a functional index if queried hot — and ASCII whitespace on SQLite, matching SQLite's `CiString` ASCII caveat), `string_length`, `length` (character count for strings, element count for arrays), `concat` (null-propagating), `string_join([a, b], sep)` (null-skipping), `contains`, `starts_with` / `string_starts_with`, `ends_with` / `string_ends_with`, `like` (dynamic non-literal case-sensitive `like` returns `UnsupportedPlanNode` on SQLite), `ilike`, `type(expr, Type)`, `exists(rel, predicate)`.
+- **Null equality rule**: `==` and `!=` use strict SQL three-valued logic (`null == null` is `null`), and a *literal* `null` operand to `==`/`!=` is rejected at compile/bind time with an error pointing to `is_nil(...)` (use `is_nil(field)` / `!is_nil(field)`, or `is_distinct_from` / `is_not_distinct_from` for null-safe equality).
+- **Deliberate departures from Elixir Ash**: `true || null` evaluates to `true` (SQL Kleene three-valued logic), and `contains(null, _)` evaluates to `null` (strict null propagation).
+- **Custom calculations**: `custom(callback)` must be the top-level calculation body (moving off `Expr` onto `CalculationSource`). Nested `custom(...)` inside an expression is rejected at parse time; define a separate custom calculation and reference it by name instead.
+
+Trusted SQL calculations use `fragment(PATH_TO_CONST_SQL_FRAGMENT)`. Field parts
+supply their dependency list, so hidden inputs hide the result unless it declares
+`declassify`. Read actions can use `prepare trusted_filter(callback);`, where
+`callback: fn(&FieldMap) -> TrustedExpr` binds a fragment's parameters. Sort by a
+fragment calculation with the usual `prepare sort(calculation, desc);`. See
+[Trusted data-layer nodes](trusted-data-layer-nodes.md) for bound parameters,
+backend tags, locks, distinct reads and a full-text search example.
+
+Quoted `"string_length(title)"` is an error.
 
 ### Aggregates
 
@@ -398,9 +417,11 @@ Built-ins: `string_length`, `length`, `concat`, `coalesce`, `lower`, `upper`, `i
 aggregates {
     tag_count: Option<i64> = count(tags);
     has_comments: Option<bool> = exists(comments);
-    open_ticket_count: Option<i64> = count(tickets, filter: status == "open");
+    open_ticket_count: Option<i64> = count(tickets, filter: status == "open" && priority >= 2);
 }
 ```
+
+Aggregate `filter:` accepts any unified `Expr` over the destination resource (not just single-field equality).
 
 ---
 
@@ -410,9 +431,11 @@ aggregates {
 
 - `create`: Inserts a new record. `persist manual` skips the data layer; the builder exposes `.persist(|ctx, record| async { ... })` instead of writing through the store.
 - `read`: Queries records. May use `prepare filter(...)` / `sort` / `limit` / `offset`. Following Ash, the primary read's filters also apply wherever another resource reaches this one: relationship loads, aggregates, and filters through a relationship, including the join resource of a `many_to_many`. Inside its own read filter, a resource's read filter is not applied again, so a filter that leads back to its resource does not recurse.
-- `update`: Mutates an existing record. As in Ash, an update runs atomically: as one statement in the data layer, which computes what it sets from the record as stored and checks its validations, write policies, state-machine transition and lock version in the same statement (see [Atomic updates](features.md#3b-atomic-updates)). An update with something that needs the record in memory (a `before_action` hook, a change or validation function, managed relationships) fails with `Error::MustBeAtomic` unless it opts out with `require_atomic false;`, which reads the record first instead. `atomic_upgrade_with archived;` makes an atomic update reach records through the read action `archived` rather than the primary read.
-- `destroy`: Deletes a record. `soft;` stores the action's changes as an update instead (raising the lock version and `updated_at`), and skips `on_delete` cascades because the row stays. `cascade_destroy [comments];` also destroys related records with their primary destroy action: after a soft destroy it destroys the ones the primary read shows, and before a hard delete it removes all of them with a destroy action that really deletes. Both follow Ash; `ash-archival` builds on them. A soft destroy runs atomically, as an update does, and takes `require_atomic false;` and `atomic_upgrade_with` likewise. A hard destroy by id runs as one delete when it can and reads the record first when it can't, whatever `require_atomic` says (see [Atomic destroys](features.md#3c-atomic-destroys)).
+- `update`: Mutates an existing record. As in Ash, an update runs atomically: as one statement in the data layer, which computes what it sets from the record as stored and checks its validations, write policies, state-machine transition and lock version in the same statement (see [Atomic updates](features.md#3b-atomic-updates)). `require_atomic` is `true` by default: following Elixir Ash (`Ash.Actions.Update`), data layers without atomic update support (`can_update_atomically() == false`) fall back to read-then-write, while atomic-capable data layers (Postgres, Memory, and SQLite) enforce `require_atomic` across by-id, by-record, and bulk updates—failing with `Error::MustBeAtomic` before any read, write, callback, hook, or notification runs whenever the action cannot run atomically (a `before_action` hook, a change or validation function, a custom change/validation without an `atomic` implementation, managed relationships, or a stored-record validation on SQLite) unless it opts out with `require_atomic false;`. `atomic_upgrade_with archived;` makes an atomic update reach records through the read action `archived` rather than the primary read.
+- `destroy`: Deletes a record. `soft;` stores the action's changes as an update instead (raising the lock version and `updated_at`), and skips `on_delete` cascades because the row stays. `cascade_destroy [comments];` also destroys related records with their primary destroy action: after a soft destroy it destroys the ones the primary read shows, and before a hard delete it removes all of them with a destroy action that really deletes. Both follow Ash; `ash-archival` builds on them. A soft destroy runs atomically, as an update does, and enforces `require_atomic` on atomic-capable data layers across by-id, by-record, and bulk destroys (taking `require_atomic false;` and `atomic_upgrade_with` likewise). A hard destroy by id runs as one delete when it can and reads the record first when it can't, whatever `require_atomic` says (see [Atomic destroys](features.md#3c-atomic-destroys)).
 - `generic`: Custom logic. Typed `accept { name: Type }` is allowed here only. Return type is `generic name, Type { ... }` or `returns Type;` inside the body. May omit `run` when the caller supplies `.run(...)`.
+
+> **Upgrade note (breaking behavior change):** On atomic-capable data layers (Postgres, Memory, SQLite), `require_atomic` is now strictly enforced across every update and soft-destroy path (by-id, by-record, bulk, archival) before any side effect; data layers with `can_update_atomically() == false` keep the read-then-write fallback, matching Ash. Previously, `bulk_update` and nullable optimistic lock versions fell back silently, and by-record changesets ran non-atomic change/validation callbacks before checking atomicity. Add `require_atomic false;` to any update or soft destroy on an atomic-capable data layer that intentionally falls back to non-atomic execution.
 
 ### Inputs
 
@@ -470,7 +493,7 @@ let ticket = Ticket::intake(&ctx)
 
 - `change set(field = value);`
 - `change set_new(field = value);`
-- `change relate_actor(field);`
+- `change relate_actor(field);` — sets `field` to the actor's id, the primary key of any type it acts as; the field must be a UUID, integer or string key, and a `belongs_to` foreign key or the resource's own primary key also requires the actor's principal resource
 - `change set_from_arg(field, argument_name);` or `change set(field = arg(name));`
 - `change manage_relationship(rel);` or `change manage_relationship(rel, create);` / `manage_relationship(rel, type: create)`
 - `change func(my_fn);` — `fn(&mut ChangeContext<'_>) -> Result<()>`
@@ -480,7 +503,14 @@ let ticket = Ticket::intake(&ctx)
 
 ### Policies
 
-Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names; `is_nil` and `eq` complete attributes and type-check the comparison value.
+Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names, and compare the field with the actor's id (a UUID, integer or string key) as the field's type. Only UUID, integer and string fields hold a key: a `CiString`, `Date` or other type never matches, and a `forbid_if` on one fails closed. A `belongs_to` foreign key or the resource's own primary key also requires the actor's principal resource, so two actor resources with the same key don't match each other. An actor built with `Actor::new` alone has no principal resource and compares by key only, as does a plain scalar column that is neither a `belongs_to` foreign key nor the primary key. An actor with another type of key relates to nothing. `expr(...)` accepts any unified Ash expression (including `^actor(...)`, `^tenant`, boolean logic, comparisons, and functions); `is_nil(field)` and `eq(field, value)` remain as DSL sugar desugaring directly to `Check::Expr(...)`. When an `expr(...)` check references `^actor(...)` and no actor is present, it short-circuits to `false`; when an actor is present but lacks the referenced attribute, that attribute fills to `null` and evaluates under strict three-valued logic.
+
+Policy evaluation follows Elixir Ash:
+
+- **Clause order & default deny:** Within each `policy`, `bypass`, or `field` policy, clauses run in declaration order and the first clause that decides wins (`authorize_if` true or `authorize_unless` false authorizes; `forbid_if` true or `forbid_unless` false forbids; otherwise continue). If no clause decides—including a policy with only `forbid_if` or `forbid_unless`—the policy denies (or hides the field). For deny-list style, finish the policy with `authorize_if always;`. An unsupported check (such as `relates_to_actor` on a non-key column) does not decide in `authorize_*` and decides forbidden in `forbid_*`.
+- **Policy order & bypass position:** Applicable policies run in declaration order. Every applicable normal `policy` must authorize. A `bypass` that authorizes skips only the policies declared **after** it (policies before it must still have passed); a `bypass` that does not authorize is skipped. Put global bypasses first.
+
+> **Upgrade note (breaking behavior change):** Previously, all `forbid_*` clauses ran before all `authorize_*` clauses, forbid-only policies allowed when no forbid fired, and `bypass` blocks ran ahead of all normal policies. Audit existing policies and field policies: add `authorize_if always;` after deny-list forbids, place forbids before authorizes when they should override them, and place `bypass` blocks ahead of the policies they should skip.
 
 ```rust
 actor {
@@ -549,7 +579,7 @@ Options on `define`:
 - `on: record` or `on: id` for update/destroy-style interfaces that take a record or id
 
 ```rust
-use ash_core::domain;
+use ash_core::{Runtime, domain};
 
 domain! {
     Blog {
@@ -565,8 +595,9 @@ domain! {
     }
 }
 
-let blog = Blog::new(Sqlite::connect("sqlite://blog.db").await?);
-blog.install().await?;
+let runtime = Runtime::new(Sqlite::connect("sqlite://blog.db").await?);
+Blog::install(&runtime).await?;
+let blog = Blog::from_context(runtime.bootstrap());
 let posts = blog.query::<Post>().all().await?;
 ```
 
@@ -762,7 +793,7 @@ let registry = StoreRegistry::new()
     .with_store::<PrimaryDb, _>(primary_sqlite)
     .with_store::<AuditDb, _>(audit_sqlite);
 
-let ctx = Context::new(registry);
+let ctx = ash_core::Runtime::new(registry).bootstrap();
 ```
 
 `store SqliteStore` / `MemoryStore` / `PostgresStore` also set `ResourceDef.data_layer`. Do not write `data_layer sqlite`.
@@ -803,15 +834,16 @@ resource! {
 `strategy: attribute` (the default if omitted) stamps and filters `attribute` from `ctx.tenant()`. `strategy: context` leaves the tenant to the data layer, as Ash does: Postgres keeps each tenant's rows in its own schema, memory keeps a table per tenant, and SQLite, which has no schemas, refuses (use `strategy: attribute` there). `global: true` skips the tenant requirement. `attribute` may be an identifier or a string.
 
 ```rust
-let ctx = Context::new(data_layer)
-    .with_tenant("tenant_acme")
+let runtime = ash_core::Runtime::new(data_layer);
+let ctx = runtime.bind(None, Some("tenant_acme".into()))
     .with_metadata("trace_id", "trace-12345");
 
 let post = Post::create(&ctx)
     .title("Tenant Post")
     .await?;
 
-let alt_posts = Post::query(&ctx).tenant("tenant_beta").all().await?;
+let beta = runtime.bind(None, Some("tenant_beta".into()));
+let alt_posts = Post::query(&beta).all().await?;
 
 pub struct CheckTenant;
 impl CustomValidation for CheckTenant {
@@ -823,3 +855,167 @@ impl CustomValidation for CheckTenant {
     }
 }
 ```
+
+
+## Policies on calculated and aggregate fields
+
+`field_policies` accepts attributes, calculations and aggregates. Policies on a
+calculation tighten its inherited operand visibility; they do not make hidden
+inputs readable. A calculation is null whenever any dependency is hidden, including
+coalesce fallbacks and conditional branches.
+
+```rust,ignore
+calculations {
+    salary_x2: Option<i64> = coalesce(salary, 0) * 2;
+    ssn_last_4: Option<String> [depends_on [ssn], declassify] = custom(last_four);
+}
+aggregates {
+    total_salary: Option<i64> = sum(employees, salary);
+}
+field_policies {
+    field salary_x2 { authorize_if actor_attribute_equals(role, "admin"); }
+    field total_salary { authorize_if actor_attribute_equals(role, "admin"); }
+}
+```
+
+`declassify` is an explicit permission to expose a reviewed derived value over
+hidden dependencies. It does not bypass a policy on that calculation. Opaque
+`custom` expressions require `depends_on [fields]`; callbacks receive only declared
+and statically known inputs. An empty list explicitly declares a callback that
+needs no record fields. Calculation options go between the type and `=`.
+Field names beginning with `__ash_` are reserved for internal query values.
+
+`sum` and `first` project each source field under its source record's field policy.
+`first` chooses the first authorized row by ascending primary key before projecting;
+it does not search for a visible operand. `count` and `exists` still count or test
+row-authorized records. See [Derived values](scoped-access.md#derived-values) for
+client comparisons, system scopes and the custom calculation contract.
+
+---
+
+## Upgrade Guide: Unified `Expr` (Breaking Changes)
+
+The five separate expression representations (`expr::Expr`, `Filter` enum variants,
+`AtomicExpr`, `AggregateFilter`, and `Check::IsNil`/`Check::Eq`) have been replaced
+by one owned `ash_core::Expr` AST, one unified evaluator (`ash_core::eval_expr`), and
+one unified SQL compiler (`ash_sql::QueryCompiler::compile_expr_scoped`).
+
+### 1. `CalculationDef` and `Expr` (owned AST & `CalculationSource`)
+
+Custom calculations moved off `Expr` onto `CalculationSource::{Expr, Custom}` and
+nested `custom(...)` inside expressions is now rejected at parse time (reference a
+named custom calculation instead). Hand-built calculations use `CalculationDef::from_expr`
+or `CalculationDef::custom`:
+
+```rust,ignore
+// Before
+static CALCS: &[CalculationDef] = &[
+    CalculationDef::new("len", AttrType::Integer, Expr::StringLength("subject")),
+    CalculationDef::new("shout", AttrType::String, Expr::Custom(shout)).dependencies(&["label"]),
+];
+if calc.expr.is_custom() { /* ... */ }
+let v = ash_core::eval(&expr, &fields)?;
+
+// After
+static CALCS: &[CalculationDef] = &[
+    CalculationDef::from_expr("len", AttrType::Integer, || Expr::field("subject").string_length()),
+    CalculationDef::custom("shout", AttrType::String, shout).dependencies(&["label"]),
+];
+if calc.is_custom() { /* ... */ }
+let v = expr.eval_local(&MyResource::DEF, &fields)?; // or ash_core::eval_expr(&expr, &ctx)
+```
+
+### 2. `Filter` newtype (`Filter::true_()` / `Filter::false_()` / `impl Into<Filter>`)
+
+`Filter` is now `pub struct Filter(Expr)`. Existing fluent constructors (`Filter::eq`,
+`Filter::and`, `&`, `|`, `!`, etc.) are unchanged, and `Query::filter` now accepts any
+`impl Into<Filter>` (including `Expr` / `expr!(...)`).
+
+```rust,ignore
+// Before
+let f = Filter::True;
+let g = Filter::And(vec![Filter::Eq("id".into(), id.into()), Filter::IsNil("deleted_at".into())]);
+let h = Filter::In("id".into(), ids);
+let c = Filter::Client(Box::new(client_expr));
+let matched = filter.eval(&fields);
+
+// After
+let f = Filter::true_();
+let g = Filter::and([Filter::eq("id", id), Filter::is_nil("deleted_at")]);
+let h = Filter::in_list("id", ids);
+let c = client_expr.into_filter();
+let matched = filter.matches_on(&MyResource::DEF, &fields); // or ash_core::eval_expr
+```
+
+### 3. `AtomicExpr` deleted
+
+`AtomicExpr` is removed; `AtomicUpdate`, `AtomicCondition`, `Atomic::Atomic`, and
+`AtomicContext::value_of` all use `Expr` directly, and `AtomicUpdate::apply` takes
+`&dyn EvalHost` (such as `&ash_core::RecordHost`).
+
+```rust,ignore
+// Before
+Atomic::Atomic {
+    set: vec![("count".into(), AtomicExpr::Add(Box::new(AtomicExpr::field("count")), Box::new(AtomicExpr::value(1i64))))],
+    conditions: vec![AtomicCondition::new(
+        AtomicExpr::DistinctFrom(Box::new(AtomicExpr::field("status")), Box::new(AtomicExpr::value("open"))),
+        vec!["status".into()],
+        on_err,
+    )],
+}
+
+// After
+Atomic::Atomic {
+    set: vec![("count".into(), Expr::field("count").add(Expr::lit(1i64)))],
+    conditions: vec![AtomicCondition::new(
+        Expr::field("status").is_distinct_from(Expr::lit("open")),
+        vec!["status".into()],
+        on_err,
+    )],
+}
+```
+
+### 4. `AggregateFilter` deleted
+
+`AggregateFilter` is removed; `AggregateDef::count_where` / `exists_where` / `first_where` / `sum_where`
+take `ExprSource`, and DSL `filter:` accepts arbitrary expressions.
+
+```rust,ignore
+// Before
+AggregateDef::count_where("open_count", "tickets", AggregateFilter::Eq("status", ConstValue::Str("open")))
+
+// After
+AggregateDef::count_where(
+    "open_count",
+    "tickets",
+    ExprSource::Dynamic(|| Expr::field("status").eq(Expr::lit("open"))),
+)
+```
+
+### 5. `Check::IsNil` and `Check::Eq` replaced by `Check::Expr`
+
+DSL syntax `is_nil(field)` and `eq(field, value)` remains supported as sugar, while
+hand-written `PolicyDef` uses `Check::Expr`:
+
+```rust,ignore
+// Before
+PolicyEffect::AuthorizeIf(Check::Eq { field: "name", value: ConstValue::Str("public") })
+PolicyEffect::AuthorizeIf(Check::IsNil { field: "archived_at" })
+
+// After
+PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::Dynamic(|| Expr::field("name").eq(Expr::lit("public")))))
+PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::Dynamic(|| Expr::is_nil(Expr::field("archived_at")))))
+```
+
+### 6. Literal-null `==` / `!=` & Template Syntax
+
+- Comparing against a **literal** `null` with `==`/`!=` (`x == null`, `Filter::eq("x", Value::Null)`)
+  is now a compile/bind-time error pointing to `is_nil(...)`. Runtime nulls (from nullable
+  columns, missing `^actor(attr)`, or optional `^arg(name)`) evaluate via strict SQL 3VL.
+  Transport layers (`ash-core::input` and `ash-graphql`) explicitly map client `eq: null`
+  to `Filter::is_nil` and `notEq: null` to `!Filter::is_nil`.
+- Template references use `^actor(...)`, `^arg(...)`, `^context(...)`, `^tenant`, and
+  `^atomic_ref(...)`. Bare `arg(...)` remains accepted as a deprecated alias.
+- `ash_sql` removes `compile_filter_node`, `compile_aggregate_filter`, and
+  `compile_atomic_expr` in favor of `QueryCompiler::compile_expr_scoped` (keeping
+  `compile_expr`, `compile_filter`, and `compile_filter_scoped` as thin entrypoints).

@@ -1,12 +1,14 @@
 use syn::parse::ParseStream;
 use syn::parse::discouraged::Speculative;
-use syn::{BinOp, Error, Expr, ExprBinary, ExprCall, ExprParen, ExprPath, Ident, Result, Token};
+use syn::{Error, Ident, Lit, Result, Token};
 
 use crate::define::ast::{
-    ActionKind, FieldPolicySpec, PolicyCheckExpr, PolicyEffectSpec, PolicySpec, PolicyWhenSpec,
+    ActionKind, BinaryOpSpec, ExprSpec, FieldPolicySpec, PolicyCheckExpr, PolicyEffectSpec,
+    PolicySpec, PolicyWhenSpec, UnaryOpSpec,
 };
 
-use super::helpers::{expr_to_field_ident_recover, expr_to_lit, require_semi};
+use super::expr::parse_expr;
+use super::helpers::{ident_from_string, require_semi};
 
 macro_rules! parse_braced {
     ($input:expr, $content:ident) => {
@@ -157,8 +159,7 @@ pub fn parse_policy_effect(
 ) -> Result<PolicyEffectSpec> {
     let auth_ident: Ident = checks_block.parse()?;
     let auth_str = auth_ident.to_string();
-    let check_expr: Expr = checks_block.parse()?;
-    let check = parse_check_expr(&check_expr, errors)?;
+    let check = parse_check_stream(checks_block, errors)?;
     require_semi(checks_block, errors, "policy check");
     match auth_str.as_str() {
         "authorize_if" => Ok(PolicyEffectSpec::AuthorizeIf(check)),
@@ -235,130 +236,194 @@ pub fn parse_whens(input: ParseStream) -> Result<Vec<PolicyWhenSpec>> {
     Ok(whens)
 }
 
-pub fn parse_check_expr(expr: &Expr, errors: &mut Vec<Error>) -> Result<PolicyCheckExpr> {
-    match expr {
-        Expr::Path(ExprPath { path, .. }) if path.is_ident("always") => Ok(PolicyCheckExpr::Always),
-        Expr::Path(ExprPath { path, .. }) if path.is_ident("actor_present") => {
-            Ok(PolicyCheckExpr::ActorPresent)
-        }
-        Expr::Call(ExprCall { func, args, .. }) => {
-            let Expr::Path(p) = &**func else {
-                return Err(Error::new_spanned(func, "expected check function"));
-            };
-            let func_ident = p
-                .path
-                .get_ident()
-                .ok_or_else(|| Error::new_spanned(p, "expected identifier"))?
-                .to_string();
+fn parse_check_stream(input: ParseStream, errors: &mut Vec<Error>) -> Result<PolicyCheckExpr> {
+    parse_check_or(input, errors)
+}
 
-            match func_ident.as_str() {
-                "relates_to" | "relates_to_actor" => {
-                    let arg = args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(args, "expected field"))?;
-                    let field = expr_to_field_ident_recover(arg, errors)?;
-                    Ok(PolicyCheckExpr::RelatesToActor(field))
-                }
-                "is_nil" => {
-                    let arg = args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(args, "expected field"))?;
-                    let field = expr_to_field_ident_recover(arg, errors)?;
-                    Ok(PolicyCheckExpr::IsNil(field))
-                }
-                "actor_eq" | "actor_attribute_equals" => {
-                    if args.len() == 1 {
-                        if let Some(Expr::Assign(assign)) = args.first() {
-                            let attr = expr_to_field_ident_recover(&assign.left, errors)?;
-                            let value = expr_to_lit(&assign.right)?;
-                            return Ok(PolicyCheckExpr::ActorAttributeEquals { attr, value });
-                        }
-                    } else if args.len() == 2 {
-                        let attr = expr_to_field_ident_recover(&args[0], errors)?;
-                        let value = expr_to_lit(&args[1])?;
-                        return Ok(PolicyCheckExpr::ActorAttributeEquals { attr, value });
-                    }
-                    Err(Error::new_spanned(
-                        args,
-                        "expected `actor_eq(attr = value)` or `actor_eq(attr, value)`",
-                    ))
-                }
-                "eq" => {
-                    if args.len() == 1 {
-                        if let Some(Expr::Assign(assign)) = args.first() {
-                            let field = expr_to_field_ident_recover(&assign.left, errors)?;
-                            let value = expr_to_lit(&assign.right)?;
-                            return Ok(PolicyCheckExpr::Eq { field, value });
-                        }
-                    } else if args.len() == 2 {
-                        let field = expr_to_field_ident_recover(&args[0], errors)?;
-                        let value = expr_to_lit(&args[1])?;
-                        return Ok(PolicyCheckExpr::Eq { field, value });
-                    }
-                    Err(Error::new_spanned(
-                        args,
-                        "expected `eq(field = value)` or `eq(field, value)`",
-                    ))
-                }
-                _ => {
-                    const POLICY_CHECKS: &[&str] = &[
-                        "relates_to",
-                        "relates_to_actor",
-                        "is_nil",
-                        "actor_eq",
-                        "actor_attribute_equals",
-                        "eq",
-                    ];
-                    if let Some(ident) = p.path.get_ident() {
-                        Err(crate::ast_helpers::unknown_ident_error(
-                            ident,
-                            POLICY_CHECKS,
-                            "policy check",
-                        ))
-                    } else {
-                        Err(Error::new_spanned(func, "unknown policy check"))
-                    }
-                }
-            }
+fn parse_check_or(input: ParseStream, errors: &mut Vec<Error>) -> Result<PolicyCheckExpr> {
+    let first = parse_check_and(input, errors)?;
+    let mut parts = vec![first];
+    while input.peek(Token![||]) {
+        let _: Token![||] = input.parse()?;
+        match parse_check_and(input, errors)? {
+            PolicyCheckExpr::Or(sub) => parts.extend(sub),
+            other => parts.push(other),
         }
-        Expr::Binary(ExprBinary {
-            op: BinOp::And(_),
-            left,
-            right,
-            ..
-        }) => {
-            let mut parts = Vec::new();
-            match parse_check_expr(left, errors)? {
-                PolicyCheckExpr::And(sub) => parts.extend(sub),
-                other => parts.push(other),
-            }
-            match parse_check_expr(right, errors)? {
-                PolicyCheckExpr::And(sub) => parts.extend(sub),
-                other => parts.push(other),
-            }
-            Ok(PolicyCheckExpr::And(parts))
+    }
+    if parts.len() == 1 {
+        Ok(parts.remove(0))
+    } else {
+        Ok(PolicyCheckExpr::Or(parts))
+    }
+}
+
+fn parse_check_and(input: ParseStream, errors: &mut Vec<Error>) -> Result<PolicyCheckExpr> {
+    let first = parse_check_atom(input, errors)?;
+    let mut parts = vec![first];
+    while input.peek(Token![&&]) {
+        let _: Token![&&] = input.parse()?;
+        match parse_check_atom(input, errors)? {
+            PolicyCheckExpr::And(sub) => parts.extend(sub),
+            other => parts.push(other),
         }
-        Expr::Binary(ExprBinary {
-            op: BinOp::Or(_),
-            left,
-            right,
-            ..
-        }) => {
-            let mut parts = Vec::new();
-            match parse_check_expr(left, errors)? {
-                PolicyCheckExpr::Or(sub) => parts.extend(sub),
-                other => parts.push(other),
-            }
-            match parse_check_expr(right, errors)? {
-                PolicyCheckExpr::Or(sub) => parts.extend(sub),
-                other => parts.push(other),
-            }
-            Ok(PolicyCheckExpr::Or(parts))
-        }
-        Expr::Paren(ExprParen { expr, .. }) => parse_check_expr(expr, errors),
+    }
+    if parts.len() == 1 {
+        Ok(parts.remove(0))
+    } else {
+        Ok(PolicyCheckExpr::And(parts))
+    }
+}
+
+fn parse_field_ident_recover(input: ParseStream, errors: &mut Vec<Error>) -> Result<Ident> {
+    if input.peek(syn::LitStr) {
+        let lit: syn::LitStr = input.parse()?;
+        errors.push(Error::new_spanned(
+            &lit,
+            format!("use bare identifier `{}`, not a quoted string", lit.value()),
+        ));
+        ident_from_string(&lit.value(), lit.span())
+    } else {
+        input.parse()
+    }
+}
+
+fn lit_to_expr_spec(lit: &Lit) -> Result<ExprSpec> {
+    match lit {
+        Lit::Int(n) => Ok(ExprSpec::LitInt(n.base10_parse()?, n.span())),
+        Lit::Float(f) => Ok(ExprSpec::LitFloat(f.base10_parse()?, f.span())),
+        Lit::Str(s) => Ok(ExprSpec::LitString(s.value(), s.span())),
+        Lit::Bool(b) => Ok(ExprSpec::LitBool(b.value, b.span())),
         other => Err(Error::new_spanned(
             other,
-            "unsupported policy check; expected relates_to, is_nil, actor_eq, actor_present, always, &&, or ||",
+            "unsupported literal in policy check",
         )),
+    }
+}
+
+fn parse_check_atom(input: ParseStream, errors: &mut Vec<Error>) -> Result<PolicyCheckExpr> {
+    if input.peek(syn::token::Paren) {
+        let inner;
+        syn::parenthesized!(inner in input);
+        let check = parse_check_stream(&inner, errors)?;
+        if !inner.is_empty() {
+            return Err(inner.error("unexpected token inside parenthesized policy check"));
+        }
+        return Ok(check);
+    }
+
+    let ident: Ident = input.parse()?;
+    let name = ident.to_string();
+
+    if !input.peek(syn::token::Paren) {
+        return match name.as_str() {
+            "always" => Ok(PolicyCheckExpr::Always),
+            "actor_present" => Ok(PolicyCheckExpr::ActorPresent),
+            _ => Err(Error::new_spanned(
+                ident,
+                "unsupported policy check; expected relates_to, is_nil, actor_eq, actor_present, always, expr(...), &&, or ||",
+            )),
+        };
+    }
+
+    let content;
+    syn::parenthesized!(content in input);
+
+    match name.as_str() {
+        "expr" => {
+            let expr = parse_expr(&content)?;
+            if !content.is_empty() {
+                return Err(content.error("unexpected token in `expr(...)`"));
+            }
+            Ok(PolicyCheckExpr::Expr(expr))
+        }
+        "relates_to" | "relates_to_actor" => {
+            let field = parse_field_ident_recover(&content, errors)?;
+            if !content.is_empty() {
+                return Err(content.error("expected a single field in `relates_to(...)`"));
+            }
+            Ok(PolicyCheckExpr::RelatesToActor(field))
+        }
+        "is_nil" => {
+            let field = parse_field_ident_recover(&content, errors)?;
+            if !content.is_empty() {
+                return Err(content.error("expected a single field in `is_nil(...)`"));
+            }
+            Ok(PolicyCheckExpr::Expr(ExprSpec::Unary {
+                op: UnaryOpSpec::IsNil,
+                expr: Box::new(ExprSpec::Ref {
+                    path: Vec::new(),
+                    field,
+                }),
+                span: ident.span(),
+            }))
+        }
+        "actor_eq" | "actor_attribute_equals" => {
+            let attr = parse_field_ident_recover(&content, errors)?;
+            if content.peek(Token![=]) {
+                let _: Token![=] = content.parse()?;
+            } else if content.peek(Token![,]) {
+                let _: Token![,] = content.parse()?;
+            } else {
+                return Err(
+                    content.error("expected `actor_eq(attr = value)` or `actor_eq(attr, value)`")
+                );
+            }
+            let value = parse_signed_lit(&content)?;
+            if !content.is_empty() {
+                return Err(content.error("unexpected token in `actor_eq(...)`"));
+            }
+            Ok(PolicyCheckExpr::ActorAttributeEquals { attr, value })
+        }
+        "eq" => {
+            let field = parse_field_ident_recover(&content, errors)?;
+            if content.peek(Token![=]) {
+                let _: Token![=] = content.parse()?;
+            } else if content.peek(Token![,]) {
+                let _: Token![,] = content.parse()?;
+            } else {
+                return Err(content.error("expected `eq(field = value)` or `eq(field, value)`"));
+            }
+            let value = parse_signed_lit(&content)?;
+            if !content.is_empty() {
+                return Err(content.error("unexpected token in `eq(...)`"));
+            }
+            let rhs = lit_to_expr_spec(&value)?;
+            Ok(PolicyCheckExpr::Expr(ExprSpec::Binary {
+                op: BinaryOpSpec::Eq,
+                left: Box::new(ExprSpec::Ref {
+                    path: Vec::new(),
+                    field,
+                }),
+                right: Box::new(rhs),
+                span: ident.span(),
+            }))
+        }
+        _ => {
+            const POLICY_CHECKS: &[&str] = &[
+                "relates_to",
+                "relates_to_actor",
+                "is_nil",
+                "actor_eq",
+                "actor_attribute_equals",
+                "eq",
+                "expr",
+            ];
+            Err(crate::ast_helpers::unknown_ident_error(
+                &ident,
+                POLICY_CHECKS,
+                "policy check",
+            ))
+        }
+    }
+}
+
+fn parse_signed_lit(input: ParseStream) -> Result<Lit> {
+    if input.peek(Token![-]) {
+        let _: Token![-] = input.parse()?;
+        let int: syn::LitInt = input.parse()?;
+        let neg = format!("-{}", int.base10_digits());
+        Ok(Lit::Int(syn::LitInt::new(&neg, int.span())))
+    } else {
+        input.parse()
     }
 }

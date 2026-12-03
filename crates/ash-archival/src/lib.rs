@@ -52,8 +52,8 @@
 use std::any::Any;
 
 use ash_core::{
-    ChangeContext, Context, CustomChange, DataLayer, Error, FieldMap, Filter, Resource,
-    ResourceExtension, Result, Value,
+    ChangeContext, Context, CustomChange, DataLayer, Error, FieldMap, Resource, ResourceExtension,
+    Result, Value,
 };
 
 pub use ash_archival_macros::archival;
@@ -89,6 +89,10 @@ impl ArchiveDef {
 impl ResourceExtension for ArchiveDef {
     fn name(&self) -> &'static str {
         "archive"
+    }
+
+    fn soft_delete_attribute(&self) -> Option<&'static str> {
+        Some(self.attribute)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -127,7 +131,9 @@ impl CustomChange for ArchiveChange {
         ash_core::Atomic::Atomic {
             set: vec![(
                 self.attribute.to_string(),
-                ash_core::AtomicExpr::Value(ash_core::AshType::to_value(&ash_core::UtcDateTimeUsec::now())),
+                ash_core::Expr::Lit(ash_core::AshType::to_value(
+                    &ash_core::UtcDateTimeUsec::now(),
+                )),
             )],
             conditions: Vec::new(),
         }
@@ -154,7 +160,7 @@ impl CustomChange for UnarchiveChange {
 
     fn atomic(&self, _ctx: &ash_core::AtomicContext<'_>) -> ash_core::Atomic {
         ash_core::Atomic::Atomic {
-            set: vec![(self.attribute.to_string(), ash_core::AtomicExpr::Value(Value::Null))],
+            set: vec![(self.attribute.to_string(), ash_core::Expr::Lit(Value::Null))],
             conditions: Vec::new(),
         }
     }
@@ -164,10 +170,12 @@ impl CustomChange for UnarchiveChange {
 ///
 /// Primary reads hide archived records, so the record is loaded with the first of
 /// `exclude_read_actions`, which keeps read policies and tenancy in force.
-pub async fn unarchive<R: Resource, D: DataLayer>(ctx: &Context<D>, id: impl Into<ash_core::Value>) -> Result<R> {
-    let def = archive_def::<R>().ok_or_else(|| {
-        Error::Invalid(format!("{} does not use #[archival]", R::DEF.name))
-    })?;
+pub async fn unarchive<R: Resource, D: DataLayer>(
+    ctx: &Context<D>,
+    id: impl Into<ash_core::Value>,
+) -> Result<R> {
+    let def = archive_def::<R>()
+        .ok_or_else(|| Error::Invalid(format!("{} does not use #[archival]", R::DEF.name)))?;
     let action = def.unarchive_action.ok_or_else(|| {
         Error::Invalid(format!(
             "{} needs `unarchive_action` in its archive block",
@@ -180,13 +188,22 @@ pub async fn unarchive<R: Resource, D: DataLayer>(ctx: &Context<D>, id: impl Int
             R::DEF.name
         ))
     })?;
-    let pk = R::DEF
-        .primary_key()
-        .ok_or_else(|| Error::Invalid(format!("{} has no primary key", R::DEF.name)))?;
-    let record = ash_core::query::<R, D>(ctx)
-        .action(read)
-        .filter(Filter::eq(pk.name, id.into()))
-        .one()
-        .await?;
-    ash_core::update_existing::<R, D>(ctx, action, record, FieldMap::new()).await
+    let action_def = R::DEF.action(action).ok_or_else(|| Error::UnknownAction {
+        resource: R::DEF.name,
+        name: action.to_string(),
+    })?;
+    let read_def = R::DEF.action(read).ok_or_else(|| Error::UnknownAction {
+        resource: R::DEF.name,
+        name: read.to_string(),
+    })?;
+    ash_core::update_dynamic_via(
+        ctx,
+        &R::DEF,
+        Some(read_def),
+        action_def,
+        id.into(),
+        FieldMap::new(),
+    )
+    .await?
+    .into_record()
 }

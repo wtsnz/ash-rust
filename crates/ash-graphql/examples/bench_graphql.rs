@@ -8,8 +8,8 @@
 use std::time::{Duration, Instant};
 
 use ash_core::{
-    ActionDef, AttrType, AttributeDef, Context, DataLayer, FieldMap, OnDelete, OnUpdate, RelKind,
-    RelationshipDef, ResourceDef, Value,
+    ActionDef, AttrType, AttributeDef, FieldMap, OnDelete, OnUpdate, RelKind, RelationshipDef,
+    ResourceDef, Value,
 };
 use ash_graphql::AshGraphQL;
 use ash_memory::Memory;
@@ -43,7 +43,7 @@ static USER_ACTIONS: &[ActionDef] = &[
     ActionDef::read("read").primary(),
     ActionDef::create("create")
         .primary()
-        .accept(&["name", "email"]),
+        .accept(&["id", "name", "email"]),
 ];
 
 static USER_DEF: ResourceDef = ResourceDef {
@@ -103,7 +103,7 @@ static TICKET_ACTIONS: &[ActionDef] = &[
     ActionDef::read("read").primary(),
     ActionDef::create("open")
         .primary()
-        .accept(&["title", "status", "priority", "author_id"]),
+        .accept(&["id", "title", "status", "priority", "author_id"]),
 ];
 
 static TICKET_DEF: ResourceDef = ResourceDef {
@@ -214,12 +214,27 @@ where
     println!("┌────────────────────────────────────────────────────────┐");
     println!("│ Benchmark: {:<43}│", name);
     println!("├────────────────────────────────────────────────────────┤");
-    println!("│   Iterations:   {:>12}                       │", latencies.len());
+    println!(
+        "│   Iterations:   {:>12}                       │",
+        latencies.len()
+    );
     println!("│   Throughput:   {:>12.2} ops/sec                 │", ips);
-    println!("│   Average:      {:>12.2} µs                      │", avg.as_nanos() as f64 / 1000.0);
-    println!("│   Median (p50): {:>12.2} µs                      │", median.as_nanos() as f64 / 1000.0);
-    println!("│   P95 Latency:  {:>12.2} µs                      │", p95.as_nanos() as f64 / 1000.0);
-    println!("│   P99 Latency:  {:>12.2} µs                      │", p99.as_nanos() as f64 / 1000.0);
+    println!(
+        "│   Average:      {:>12.2} µs                      │",
+        avg.as_nanos() as f64 / 1000.0
+    );
+    println!(
+        "│   Median (p50): {:>12.2} µs                      │",
+        median.as_nanos() as f64 / 1000.0
+    );
+    println!(
+        "│   P95 Latency:  {:>12.2} µs                      │",
+        p95.as_nanos() as f64 / 1000.0
+    );
+    println!(
+        "│   P99 Latency:  {:>12.2} µs                      │",
+        p99.as_nanos() as f64 / 1000.0
+    );
     println!("└────────────────────────────────────────────────────────┘\n");
 }
 
@@ -230,7 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================\n");
 
     let mem = Memory::new();
-    let ctx = Context::new(mem.clone());
+    let ctx = ash_core::Runtime::new(mem.clone()).system().bootstrap();
 
     // Seed 5 authors
     let mut author_ids = Vec::new();
@@ -239,8 +254,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut u = FieldMap::new();
         u.insert("id".into(), Value::Uuid(u_id));
         u.insert("name".into(), Value::String(format!("Staff Engineer #{i}")));
-        u.insert("email".into(), Value::String(format!("staff{i}@company.com")));
-        mem.create(&USER_DEF, None, Value::from(u_id), u).await?;
+        u.insert(
+            "email".into(),
+            Value::String(format!("staff{i}@company.com")),
+        );
+        ash_core::create_dynamic(&ctx, &USER_DEF, USER_DEF.action("create").unwrap(), u).await?;
         author_ids.push(u_id);
     }
 
@@ -257,11 +275,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut t = FieldMap::new();
         t.insert("id".into(), Value::Uuid(t_id));
-        t.insert("title".into(), Value::String(format!("Incident #{i}: Database connection pool exhausted")));
+        t.insert(
+            "title".into(),
+            Value::String(format!("Incident #{i}: Database connection pool exhausted")),
+        );
         t.insert("status".into(), Value::String(status.into()));
         t.insert("priority".into(), Value::Int(priority));
         t.insert("author_id".into(), Value::Uuid(author_id));
-        mem.create(&TICKET_DEF, None, Value::from(t_id), t).await?;
+        ash_core::create_dynamic(&ctx, &TICKET_DEF, TICKET_DEF.action("open").unwrap(), t).await?;
     }
 
     let schema = AshGraphQL::from_resources(&[&USER_DEF, &TICKET_DEF])
@@ -302,7 +323,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
 
     // 3. Collection Query (100 records)
-    let collection_query = r#"query { listTickets(first: 100) { results { id title status priority } } }"#;
+    let collection_query =
+        r#"query { listTickets(first: 100) { results { id title status priority } } }"#;
     run_bench(
         "GraphQL Query: 100 Tickets Collection",
         warmup,
@@ -378,7 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
 
     // 7. Full Axum HTTP POST Roundtrip (Routing + Deserialization + Execution + Serialization)
-    let app = ash_graphql::axum::graphql_router(schema.clone());
+    let app = ash_graphql::axum::graphql_router(schema.clone(), ctx.clone());
     let http_payload = serde_json::json!({
         "query": "query { listTickets(first: 20) { results { id title status priority } } }"
     })
@@ -411,15 +433,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 8. GraphQL Mutation (Open Ticket with validation & changeset)
     let mut_mem = Memory::new();
     let mut_author_id = Uuid::new_v4();
+    let mut_seed = ash_core::Runtime::new(mut_mem.clone()).system().bootstrap();
     let mut mut_u = FieldMap::new();
     mut_u.insert("id".into(), Value::Uuid(mut_author_id));
     mut_u.insert("name".into(), Value::String("Mut Author".into()));
     mut_u.insert("email".into(), Value::String("mut@example.com".into()));
-    mut_mem.create(&USER_DEF, None, Value::from(mut_author_id), mut_u).await?;
+    ash_core::create_dynamic(
+        &mut_seed,
+        &USER_DEF,
+        USER_DEF.action("create").unwrap(),
+        mut_u,
+    )
+    .await?;
 
-    let mut_ctx = Context::new(mut_mem);
-    let mut_schema = AshGraphQL::from_resources(&[&USER_DEF, &TICKET_DEF])
-        .finish_with_context(mut_ctx)?;
+    let mut_ctx = ash_core::Runtime::new(mut_mem).bootstrap();
+    let mut_schema =
+        AshGraphQL::from_resources(&[&USER_DEF, &TICKET_DEF]).finish_with_context(mut_ctx)?;
 
     let mutation = format!(
         r#"
@@ -456,12 +485,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .install(&[&SQLITE_USER_DEF, &SQLITE_TICKET_DEF])
         .await?;
 
+    let sqlite_seed = ash_core::Runtime::new(sqlite_db.clone())
+        .system()
+        .bootstrap();
     let sql_author_id = Uuid::new_v4();
     let mut u = FieldMap::new();
     u.insert("id".into(), Value::Uuid(sql_author_id));
     u.insert("name".into(), Value::String("Database Admin".into()));
     u.insert("email".into(), Value::String("dba@company.com".into()));
-    sqlite_db.create(&SQLITE_USER_DEF, None, Value::from(sql_author_id), u).await?;
+    ash_core::create_dynamic(
+        &sqlite_seed,
+        &SQLITE_USER_DEF,
+        SQLITE_USER_DEF.action("create").unwrap(),
+        u,
+    )
+    .await?;
 
     for i in 1..=100 {
         let t_id = Uuid::new_v4();
@@ -471,10 +509,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         t.insert("status".into(), Value::String("OPEN".into()));
         t.insert("priority".into(), Value::Int(1));
         t.insert("author_id".into(), Value::Uuid(sql_author_id));
-        sqlite_db.create(&SQLITE_TICKET_DEF, None, Value::from(t_id), t).await?;
+        ash_core::create_dynamic(
+            &sqlite_seed,
+            &SQLITE_TICKET_DEF,
+            SQLITE_TICKET_DEF.action("open").unwrap(),
+            t,
+        )
+        .await?;
     }
 
-    let sqlite_ctx = Context::new(sqlite_db);
+    let sqlite_ctx = ash_core::Runtime::new(sqlite_db).bootstrap();
     let sqlite_schema = AshGraphQL::from_resources(&[&SQLITE_USER_DEF, &SQLITE_TICKET_DEF])
         .with_dataloader()
         .finish_with_context(sqlite_ctx)?;

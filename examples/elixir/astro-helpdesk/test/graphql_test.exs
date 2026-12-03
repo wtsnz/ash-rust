@@ -12,9 +12,30 @@ defmodule AstroHelpdesk.GraphqlTest do
   @endpoint AstroHelpdeskWeb.Endpoint
 
   setup do
-    for resource <- [Ticket, Representative], do: Ash.DataLayer.Ets.stop(resource)
+    for resource <- [Ticket, Representative], do: stop_table(resource)
     AstroHelpdesk.Seed.run()
     :ok
+  end
+
+  # `Ash.DataLayer.Ets.stop/1` exits the table's manager without waiting for it, so seeding
+  # straight after can find the old manager still registered. Wait for it to go.
+  defp stop_table(resource) do
+    {:ok, table} = Ash.DataLayer.Ets.table_name(resource, nil, false)
+
+    case Process.whereis(Module.concat(table, Ash.DataLayer.Ets.TableManager)) do
+      nil ->
+        :ok
+
+      pid ->
+        ref = Process.monitor(pid)
+        Ash.DataLayer.Ets.stop(resource)
+
+        receive do
+          {:DOWN, ^ref, :process, _, _} -> :ok
+        after
+          5_000 -> flunk("#{inspect(resource)}'s ETS table did not stop")
+        end
+    end
   end
 
   defp post(query, variables \\ %{}) do

@@ -221,8 +221,7 @@ fn parse_one_action(input: ParseStream, errors: &mut Vec<Error>) -> Result<Actio
                     if change_kw.is_none() {
                         change_kw = Some(item_ident.clone());
                     }
-                    let expr: Expr = body.parse()?;
-                    changes.push(parse_change(&expr, errors)?);
+                    changes.push(parse_change_stream(&body, errors)?);
                     require_semi(&body, errors, "change");
                 }
                 "before_action" => {
@@ -253,9 +252,11 @@ fn parse_one_action(input: ParseStream, errors: &mut Vec<Error>) -> Result<Actio
                     }
                     let items;
                     let _ = syn::bracketed!(items in body);
-                    let exprs = Punctuated::<Expr, Token![,]>::parse_terminated(&items)?;
-                    for expr in exprs {
-                        changes.push(parse_change(&expr, errors)?);
+                    while !items.is_empty() {
+                        changes.push(parse_change_stream(&items, errors)?);
+                        if items.peek(Token![,]) {
+                            let _: Token![,] = items.parse()?;
+                        }
                     }
                     if body.peek(Token![;]) {
                         let _: Token![;] = body.parse()?;
@@ -407,14 +408,20 @@ fn parse_one_action(input: ParseStream, errors: &mut Vec<Error>) -> Result<Actio
                 }
                 "transaction" => {
                     if kind != ActionKind::Generic {
-                        errors.push(Error::new_spanned(&item_ident, "`transaction` only applies to generic actions"));
+                        errors.push(Error::new_spanned(
+                            &item_ident,
+                            "`transaction` only applies to generic actions",
+                        ));
                     }
                     transaction = true;
                     require_semi(&body, errors, "`transaction`");
                 }
                 "pagination" => {
                     if kind != ActionKind::Read {
-                        errors.push(Error::new_spanned(&item_ident, "`pagination` only applies to read actions"));
+                        errors.push(Error::new_spanned(
+                            &item_ident,
+                            "`pagination` only applies to read actions",
+                        ));
                     }
                     pagination = Some(parse_pagination(&body)?);
                     require_semi(&body, errors, "`pagination`");
@@ -554,6 +561,27 @@ fn arg_call_ident(expr: &Expr) -> Option<Ident> {
     expr_to_ident(call.args.first()?).ok()
 }
 
+pub fn parse_change_stream(input: ParseStream, errors: &mut Vec<Error>) -> Result<ChangeSpec> {
+    let fork = input.fork();
+    if let Ok(ident) = fork.parse::<Ident>()
+        && ident == "atomic_update"
+        && fork.peek(syn::token::Paren)
+    {
+        let _: Ident = input.parse()?;
+        let content;
+        syn::parenthesized!(content in input);
+        let field: Ident = content.parse()?;
+        let _: Token![,] = content.parse()?;
+        let expr = super::expr::parse_expr(&content)?;
+        if !content.is_empty() {
+            return Err(content.error("unexpected token in `atomic_update(field, expression)`"));
+        }
+        return Ok(ChangeSpec::AtomicUpdate { field, expr });
+    }
+    let expr: Expr = input.parse()?;
+    parse_change(&expr, errors)
+}
+
 pub fn parse_change(expr: &Expr, errors: &mut Vec<Error>) -> Result<ChangeSpec> {
     let Expr::Call(call) = expr else {
         return Err(Error::new_spanned(
@@ -633,15 +661,10 @@ pub fn parse_change(expr: &Expr, errors: &mut Vec<Error>) -> Result<ChangeSpec> 
                 let field = expr_to_ident(&call.args[0])?;
                 return Ok(ChangeSpec::OptimisticLock { field });
             }
-            Err(Error::new_spanned(call, "expected `optimistic_lock(field)`"))
-        }
-        "atomic_update" => {
-            if call.args.len() == 2 {
-                let field = expr_to_ident(&call.args[0])?;
-                let expr = super::calculations::parse_calc_expr(&call.args[1])?;
-                return Ok(ChangeSpec::AtomicUpdate { field, expr });
-            }
-            Err(Error::new_spanned(call, "expected `atomic_update(field, expression)`"))
+            Err(Error::new_spanned(
+                call,
+                "expected `optimistic_lock(field)`",
+            ))
         }
         "custom" => {
             if call.args.len() == 1 {
@@ -991,8 +1014,12 @@ pub fn parse_preparation(input: ParseStream) -> Result<PreparationSpec> {
         let content;
         syn::parenthesized!(content in input);
         match func_name.to_string().as_str() {
+            "trusted_filter" => Ok(PreparationSpec::TrustedFilter(content.parse()?)),
             "filter" => {
-                let expr: Expr = content.parse()?;
+                let expr = super::expr::parse_expr(&content)?;
+                if !content.is_empty() {
+                    return Err(content.error("unexpected token in `filter(...)`"));
+                }
                 Ok(PreparationSpec::Filter { expr })
             }
             "sort" => {
@@ -1025,7 +1052,14 @@ pub fn parse_preparation(input: ParseStream) -> Result<PreparationSpec> {
             }
             "after_action" => Ok(PreparationSpec::AfterAction(content.parse()?)),
             _ => {
-                const PREPARATION_NAMES: &[&str] = &["filter", "sort", "limit", "offset", "after_action"];
+                const PREPARATION_NAMES: &[&str] = &[
+                    "filter",
+                    "trusted_filter",
+                    "sort",
+                    "limit",
+                    "offset",
+                    "after_action",
+                ];
                 Err(crate::ast_helpers::unknown_ident_error(
                     &func_name,
                     PREPARATION_NAMES,
@@ -1037,7 +1071,7 @@ pub fn parse_preparation(input: ParseStream) -> Result<PreparationSpec> {
         let _ = input.parse::<proc_macro2::TokenTree>()?;
         match func_name.to_string().as_str() {
             "filter" => {
-                let expr: Expr = input.parse()?;
+                let expr = super::expr::parse_expr(input)?;
                 Ok(PreparationSpec::Filter { expr })
             }
             "sort" => {
@@ -1065,7 +1099,14 @@ pub fn parse_preparation(input: ParseStream) -> Result<PreparationSpec> {
                 Ok(PreparationSpec::Offset(val))
             }
             _ => {
-                const PREPARATION_NAMES: &[&str] = &["filter", "sort", "limit", "offset", "after_action"];
+                const PREPARATION_NAMES: &[&str] = &[
+                    "filter",
+                    "trusted_filter",
+                    "sort",
+                    "limit",
+                    "offset",
+                    "after_action",
+                ];
                 Err(crate::ast_helpers::unknown_ident_error(
                     &func_name,
                     PREPARATION_NAMES,
@@ -1088,7 +1129,9 @@ fn parse_pagination(input: syn::parse::ParseStream) -> Result<crate::define::ast
     while !input.is_empty() && !input.peek(Token![;]) {
         let key: Ident = input.parse()?;
         let _: Token![:] = input.parse()?;
-        let flag = |input: syn::parse::ParseStream| -> Result<bool> { Ok(input.parse::<syn::LitBool>()?.value) };
+        let flag = |input: syn::parse::ParseStream| -> Result<bool> {
+            Ok(input.parse::<syn::LitBool>()?.value)
+        };
         match key.to_string().as_str() {
             "keyset" => spec.keyset = flag(input)?,
             "offset" => spec.offset = flag(input)?,
@@ -1100,7 +1143,10 @@ fn parse_pagination(input: syn::parse::ParseStream) -> Result<crate::define::ast
                 } else {
                     let ident: Ident = input.parse()?;
                     if ident != "by_default" {
-                        return Err(Error::new_spanned(ident, "expected `true`, `false` or `by_default`"));
+                        return Err(Error::new_spanned(
+                            ident,
+                            "expected `true`, `false` or `by_default`",
+                        ));
                     }
                     ident
                 };

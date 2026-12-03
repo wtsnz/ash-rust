@@ -6,6 +6,13 @@ A declarative, resource-oriented framework for Rust inspired by [Elixir's Ash Fr
 
 ---
 
+Core execution is scope-bound. Pass a Context created by `Runtime::bind` to resource
+actions and queries. Data layers accept only core-built opaque plans; Context has
+no public backend accessor or raw insert method. Seeds and jobs use
+`runtime.system().bind(...)`. Application-owned database pools for reporting and
+migrations remain outside the framework's guarantees. Custom data layers must
+migrate to the [plan interface](docs/scoped-access.md#implementing-a-data-layer).
+
 ## Highlights
 
 - **Declarative DSL (`resource!`)**: Define attributes, actions, relationships, aggregates, calculations, identities, indexes, checks, and policies in a unified, readable specification.
@@ -19,7 +26,7 @@ A declarative, resource-oriented framework for Rust inspired by [Elixir's Ash Fr
 - **Declarative State Machines (`ash-state-machine`)**: Model lifecycles, valid transitions, and state checks with zero boilerplate.
 - **Optimistic Concurrency Control**: As in Ash, an action with `change optimistic_lock(version);` writes only at the version the record was read at, else `Error::StaleRecord`, preventing lost updates.
 - **Keyset & Offset Pagination**: Cursor-based keyset pagination (`page_keyset`) and offset pagination (`page_offset`) returning a uniform `Page<T>`.
-- **PubSub & Action Notifiers**: Decoupled post-commit event broadcasts with wildcard topic subscriptions (`"orders:*"`, `"order:create"`) and atomic transactional buffering in `Multi`.
+- **PubSub & Action Notifiers**: Decoupled post-commit event broadcasts with scope-bound, tenant-keyed wildcard topic subscriptions (`"orders:*"`, `"order:create"`) and atomic transactional buffering in `Multi`.
 - **Resource & Field-Level Authorization**: Role- and actor-based policies with automatic read redaction and mutation enforcement.
 - **Declarative Ergonomics**: DRY `accept [field1, field2]`, zero-import field operators (`Resource::field`), fluid `ctx.multi()`, and record lifecycle helpers (`reload`, `destroy`).
 
@@ -66,7 +73,7 @@ uuid = { version = "1", features = ["v4"] }
 ### 1. Define a Resource
 
 ```rust
-use ash_core::{Context, resource};
+use ash_core::{resource};
 use ash_memory::Memory;
 use uuid::Uuid;
 
@@ -115,7 +122,7 @@ resource! {
 ```rust
 #[tokio::main]
 async fn main() -> ash_core::Result<()> {
-    let ctx = Context::new(Memory::new());
+    let ctx = ash_core::Runtime::new(Memory::new()).bootstrap();
 
     // 1. Create task using generated typed builder
     let task = Task::create(&ctx)

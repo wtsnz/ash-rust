@@ -3,12 +3,14 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::future::ready;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ash_core::{
-    all_of, any_of, apply_named_with_args, compare_typed, in_list, text_matches, AggregateFilter,
-    AggregateKind, AttrType, CompiledQuery, DataLayer, Error, FieldMap, Filter, ResourceDef,
-    Result, SchemaSupport, TransactionSupport, Value,
+    AggregateKind, AttrType, CompiledQuery, DataLayer, Error, EvalContext, EvalHost, Expr,
+    FieldMap, Filter, RecordHost, ResourceDef, Result, SchemaSupport, TemplateEnv,
+    TransactionSupport, Traversal, UtcDateTimeUsec, Value, apply_named_with_env, compare_typed,
+    eval_expr,
 };
 
 /// The store, shared by clones. Reads run side by side and writes one at a time, as an
@@ -16,18 +18,25 @@ use ash_core::{
 #[derive(Clone, Debug, Default)]
 pub struct Memory {
     tables: Arc<RwLock<Tables>>,
+    in_transaction: bool,
+    /// Set when the write lock is taken, so a transaction that only read can skip commit.
+    written: Arc<AtomicBool>,
 }
 
 impl Memory {
     pub fn new() -> Self {
         Self {
             tables: Arc::new(RwLock::new(HashMap::new())),
+            in_transaction: false,
+            written: Arc::default(),
         }
     }
 
     pub fn from_tables(tables: HashMap<String, HashMap<Value, FieldMap>>) -> Self {
         Self {
             tables: Arc::new(RwLock::new(tables)),
+            in_transaction: false,
+            written: Arc::default(),
         }
     }
 
@@ -38,9 +47,12 @@ impl Memory {
     }
 
     fn write(&self) -> Result<RwLockWriteGuard<'_, Tables>> {
-        self.tables
+        let guard = self
+            .tables
             .write()
-            .map_err(|_| Error::DataLayer("memory store lock poisoned".into()))
+            .map_err(|_| Error::DataLayer("memory store lock poisoned".into()))?;
+        self.written.store(true, AtomicOrdering::Release);
+        Ok(guard)
     }
 }
 
@@ -101,7 +113,9 @@ fn check_identities(
 /// Whether `row` is the tenant's, as Ash filters every update and destroy to the tenant's
 /// rows under attribute multitenancy: another tenant's record isn't there to write.
 fn in_tenant(resource: &ResourceDef, tenant: Option<&str>, row: &FieldMap) -> bool {
-    resource.tenant_filter(tenant).is_none_or(|filter| filter.matches_on(resource, row))
+    resource
+        .tenant_filter(tenant)
+        .is_none_or(|filter| filter.matches_on(resource, row))
 }
 
 /// The key of a new record: the one it was given, or for an integer key the data layer
@@ -115,9 +129,13 @@ fn assign_key(
     if !id.is_null() {
         return Ok(id);
     }
-    let pk = resource.primary_key().ok_or_else(|| Error::Invalid(format!("{} has no primary key", resource.name)))?;
+    let pk = resource
+        .primary_key()
+        .ok_or_else(|| Error::Invalid(format!("{} has no primary key", resource.name)))?;
     if pk.ty != AttrType::Integer {
-        return Err(Error::Missing { field: pk.name.to_string() });
+        return Err(Error::Missing {
+            field: pk.name.to_string(),
+        });
     }
     let next = table.keys().filter_map(|key| match key {
         Value::Int(n) => Some(*n),
@@ -141,13 +159,25 @@ fn table_key(resource: &ResourceDef, tenant: Option<&str>) -> String {
 }
 
 impl DataLayer for Memory {
+    async fn in_transaction<T, F, Fut>(&self, work: F) -> Result<T>
+    where
+        Self: Sized,
+        F: FnOnce(Option<Self>) -> Fut + Send,
+        Fut: Future<Output = Result<T>> + Send,
+        T: Send,
+    {
+        self.transaction(move |tx| work(Some(tx.clone()))).await
+    }
+
     fn create(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-        fields: FieldMap,
+        plan: &ash_core::CreatePlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
+        let resource = plan.resource();
+        let tenant = plan.tenant();
+        let id = plan.id().clone();
+        let fields = plan.fields().clone();
+
         ready((|| {
             let mut fields = fields;
             let mut tables = self.write()?;
@@ -167,17 +197,29 @@ impl DataLayer for Memory {
 
     fn update(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-        fields: FieldMap,
+        plan: &ash_core::UpdatePlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
+        let resource = plan.resource();
+        let tenant = plan.tenant();
+        let id = plan.id().clone();
+        let fields = plan.fields().clone();
+
         ready((|| {
             let mut tables = self.write()?;
-            let table = tables.get_mut(&table_key(resource, tenant)).ok_or(Error::NotFound)?;
-            let mut current_row = table.get(&id).filter(|row| in_tenant(resource, tenant, row)).ok_or(Error::NotFound)?.clone();
+            let table = tables
+                .get_mut(&table_key(resource, tenant))
+                .ok_or(Error::NotFound)?;
+            let mut current_row = table
+                .get(&id)
+                .filter(|row| in_tenant(resource, tenant, row))
+                .ok_or(Error::NotFound)?
+                .clone();
 
-            current_row.extend(fields);
+            current_row = ash_core::CredentialVersionRule::update(resource, &fields).apply(
+                resource,
+                &current_row,
+                &RecordHost,
+            )?;
             let before = table.get(&id).ok_or(Error::NotFound)?;
             check_identities(resource, table, &id, &current_row, Some(before))?;
             table.insert(id, current_row.clone());
@@ -187,16 +229,13 @@ impl DataLayer for Memory {
 
     fn upsert(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-        fields: FieldMap,
-        identity: &ash_core::IdentityDef,
-        update_fields: &[String],
+        plan: &ash_core::UpsertPlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
         ready((|| {
-            // Which rows a partial identity covers is decided by its SQL predicate, so
-            // upserting on one here could overwrite a row the database would leave alone.
+            let resource = plan.resource();
+            let identity = plan.identity();
+            let tenant = plan.tenant();
+            let fields = plan.fields();
             if identity.predicate.is_some() {
                 return Err(Error::Invalid(format!(
                     "the memory data layer cannot upsert on partial identity `{}` of {}",
@@ -204,43 +243,44 @@ impl DataLayer for Memory {
                 )));
             }
             let mut tables = self.write()?;
-            let table = tables.entry(table_key(resource, tenant)).or_default();
+            let key = table_key(resource, tenant);
             let columns = identity.columns(resource.multitenancy);
-            let existing_entry = table
-                .iter()
-                .find(|(_, row)| {
-                    columns.iter().all(|k| {
-                        let new_val = fields.get(*k).filter(|v| !v.is_null());
-                        let existing_val = row.get(*k).filter(|v| !v.is_null());
-                        match (new_val, existing_val) {
-                            (Some(a), Some(b)) => same_value(field_type(resource, k), a, b),
-                            (None, None) => !identity.nils_distinct,
-                            _ => false,
-                        }
+            let existing_entry = tables
+                .get(&key)
+                .and_then(|table| {
+                    table.iter().find(|(_, row)| {
+                        columns.iter().all(|k| {
+                            let new_val = fields.get(*k).filter(|v| !v.is_null());
+                            let existing_val = row.get(*k).filter(|v| !v.is_null());
+                            match (new_val, existing_val) {
+                                (Some(a), Some(b)) => same_value(field_type(resource, k), a, b),
+                                (None, None) => !identity.nils_distinct,
+                                _ => false,
+                            }
+                        })
                     })
                 })
-                .map(|(existing_id, row)| (existing_id.clone(), row.clone()));
+                .map(|(id, row)| (id.clone(), row.clone()));
 
-            if let Some((existing_id, mut existing_row)) = existing_entry {
-                let to_update: Vec<(String, Value)> = if update_fields.is_empty() {
-                    fields
-                        .into_iter()
-                        .filter(|(k, _)| !identity.keys.contains(&k.as_str()))
-                        .collect()
-                } else {
-                    update_fields
-                        .iter()
-                        .filter_map(|k| fields.get(k).map(|v| (k.clone(), v.clone())))
-                        .collect()
-                };
-                for (k, v) in to_update {
-                    existing_row.insert(k, v);
+            if let Some((existing_id, mut row)) = existing_entry {
+                // Check and mutation share this write lock, including related predicates.
+                if !row_matches_filter(&tables, tenant, resource, plan.conflict_filter(), &row) {
+                    return Err(Error::NotFound);
                 }
-                table.insert(existing_id, existing_row.clone());
-                Ok(existing_row)
+                let before = row.clone();
+                row = ash_core::CredentialVersionRule::update(resource, plan.updates()).apply(
+                    resource,
+                    &row,
+                    &RecordHost,
+                )?;
+                let table = tables.get_mut(&key).expect("conflict table exists");
+                check_identities(resource, table, &existing_id, &row, Some(&before))?;
+                table.insert(existing_id, row.clone());
+                Ok(row)
             } else {
-                let mut fields = fields;
-                let id = assign_key(resource, table, id, &mut fields)?;
+                let table = tables.entry(key).or_default();
+                let mut fields = fields.clone();
+                let id = assign_key(resource, table, plan.id().clone(), &mut fields)?;
                 check_identities(resource, table, &id, &fields, None)?;
                 table.insert(id, fields.clone());
                 Ok(fields)
@@ -248,16 +288,20 @@ impl DataLayer for Memory {
         })())
     }
 
-    fn destroy(
-        &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        id: Value,
-    ) -> impl Future<Output = Result<()>> + Send {
+    fn destroy(&self, plan: &ash_core::DestroyPlan<'_>) -> impl Future<Output = Result<()>> + Send {
+        let resource = plan.resource();
+        let tenant = plan.tenant();
+        let id = plan.id().clone();
+
         ready((|| {
             let mut tables = self.write()?;
-            let table = tables.get_mut(&table_key(resource, tenant)).ok_or(Error::NotFound)?;
-            if !table.get(&id).is_some_and(|row| in_tenant(resource, tenant, row)) {
+            let table = tables
+                .get_mut(&table_key(resource, tenant))
+                .ok_or(Error::NotFound)?;
+            if !table
+                .get(&id)
+                .is_some_and(|row| in_tenant(resource, tenant, row))
+            {
                 return Err(Error::NotFound);
             }
             table.remove(&id);
@@ -267,10 +311,16 @@ impl DataLayer for Memory {
 
     fn bulk_create(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        rows: Vec<(Value, FieldMap)>,
+        plan: &ash_core::BulkCreatePlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        let resource = plan.resource();
+        let tenant = plan.tenant();
+        let rows: Vec<_> = plan
+            .rows()
+            .iter()
+            .map(|row| (row.id().clone(), row.fields().clone()))
+            .collect();
+
         ready((|| {
             let mut tables = self.write()?;
             let table = tables.entry(table_key(resource, tenant)).or_default();
@@ -293,15 +343,22 @@ impl DataLayer for Memory {
 
     fn bulk_destroy(
         &self,
-        resource: &ResourceDef,
-        tenant: Option<&str>,
-        ids: &[Value],
+        plan: &ash_core::BulkDestroyPlan<'_>,
     ) -> impl Future<Output = Result<()>> + Send {
+        let resource = plan.resource();
+        let tenant = plan.tenant();
+        let ids: Vec<_> = plan.rows().iter().map(|row| row.id().clone()).collect();
+
         ready((|| {
             let mut tables = self.write()?;
-            let table = tables.get_mut(&table_key(resource, tenant)).ok_or(Error::NotFound)?;
-            for id in ids {
-                if table.get(id).is_some_and(|row| in_tenant(resource, tenant, row)) {
+            let table = tables
+                .get_mut(&table_key(resource, tenant))
+                .ok_or(Error::NotFound)?;
+            for id in &ids {
+                if table
+                    .get(id)
+                    .is_some_and(|row| in_tenant(resource, tenant, row))
+                {
                     table.remove(id);
                 }
             }
@@ -318,12 +375,17 @@ impl DataLayer for Memory {
     /// set from its values as they were.
     fn update_atomic(
         &self,
-        resource: &ResourceDef,
-        query: &CompiledQuery,
-        update: &ash_core::AtomicUpdate,
+        plan: &ash_core::AtomicUpdatePlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        let resource = plan.resource();
+        let query = plan.query();
+        let update = plan.update();
+
         ready((|| {
+            query.validate_lock(self.in_transaction)?;
+            query.validate_data_layer(resource, ash_core::DataLayerKind::Memory)?;
             let mut tables = self.write()?;
+            query.validate_calculations(resource)?;
             let tenant = query.tenant.as_deref();
             let key = table_key(resource, tenant);
             let pk = resource.primary_key().map(|attr| attr.name).unwrap_or("id");
@@ -339,17 +401,39 @@ impl DataLayer for Memory {
                 if let Some(filter) = &query.filter {
                     filter.collect_fields(&mut needed);
                 }
-                compute(tables, tenant, resource, query, &mut rows, &needed, &mut computed)?;
+                compute(
+                    tables,
+                    tenant,
+                    resource,
+                    query,
+                    &mut rows,
+                    &needed,
+                    &mut computed,
+                )?;
                 if let Some(filter) = &query.filter {
-                    rows.retain(|row| row_matches_filter(tables, tenant, resource, filter, row));
+                    rows.retain(|row| {
+                        row_matches_filter_with_context(
+                            tables,
+                            tenant,
+                            &query.context,
+                            resource,
+                            filter,
+                            row,
+                        )
+                    });
                 }
                 if let Some(limit) = query.limit {
                     rows.truncate(limit);
                 }
-                let matches = |filter: &Filter, row: &FieldMap| row_matches_filter(tables, tenant, resource, filter, row);
+                let host = MemoryHost {
+                    tables,
+                    tenant,
+                    actor: query.actor.as_ref(),
+                    context: &query.context,
+                };
                 let mut updated = Vec::with_capacity(rows.len());
                 for row in &rows {
-                    let mut row = update.apply(resource, row, &matches)?;
+                    let mut row = update.apply(resource, row, &host)?;
                     row.retain(|name, _| resource.attribute(name).is_some());
                     updated.push(row);
                 }
@@ -358,7 +442,10 @@ impl DataLayer for Memory {
 
             let table = tables.entry(key).or_default();
             for row in &updated {
-                let id = row.get(pk).filter(|id| !id.is_null()).ok_or(Error::NotFound)?;
+                let id = row
+                    .get(pk)
+                    .filter(|id| !id.is_null())
+                    .ok_or(Error::NotFound)?;
                 check_identities(resource, table, id, row, table.get(id))?;
             }
             for row in &updated {
@@ -379,12 +466,17 @@ impl DataLayer for Memory {
     /// removed.
     fn destroy_atomic(
         &self,
-        resource: &ResourceDef,
-        query: &CompiledQuery,
-        conditions: &[ash_core::AtomicCondition],
+        plan: &ash_core::AtomicDestroyPlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        let resource = plan.resource();
+        let query = plan.query();
+        let conditions = plan.conditions();
+
         ready((|| {
+            query.validate_lock(self.in_transaction)?;
+            query.validate_data_layer(resource, ash_core::DataLayerKind::Memory)?;
             let mut tables = self.write()?;
+            query.validate_calculations(resource)?;
             let tenant = query.tenant.as_deref();
             let key = table_key(resource, tenant);
             let pk = resource.primary_key().map(|attr| attr.name).unwrap_or("id");
@@ -400,17 +492,40 @@ impl DataLayer for Memory {
                 if let Some(filter) = &query.filter {
                     filter.collect_fields(&mut needed);
                 }
-                compute(tables, tenant, resource, query, &mut rows, &needed, &mut computed)?;
+                compute(
+                    tables,
+                    tenant,
+                    resource,
+                    query,
+                    &mut rows,
+                    &needed,
+                    &mut computed,
+                )?;
                 if let Some(filter) = &query.filter {
-                    rows.retain(|row| row_matches_filter(tables, tenant, resource, filter, row));
+                    rows.retain(|row| {
+                        row_matches_filter_with_context(
+                            tables,
+                            tenant,
+                            &query.context,
+                            resource,
+                            filter,
+                            row,
+                        )
+                    });
                 }
                 if let Some(limit) = query.limit {
                     rows.truncate(limit);
                 }
-                let matches = |filter: &Filter, row: &FieldMap| row_matches_filter(tables, tenant, resource, filter, row);
+                let host = MemoryHost {
+                    tables,
+                    tenant,
+                    actor: query.actor.as_ref(),
+                    context: &query.context,
+                };
                 for row in &rows {
                     for condition in conditions {
-                        if condition.fails_when.eval(resource, row, &matches) == Value::Bool(true) {
+                        let ctx = EvalContext::new(resource, row, &host);
+                        if eval_expr(&condition.fails_when, &ctx)? == Value::Bool(true) {
                             return Err((condition.error)(row));
                         }
                     }
@@ -433,11 +548,16 @@ impl DataLayer for Memory {
 
     fn run_query(
         &self,
-        resource: &ResourceDef,
-        query: &CompiledQuery,
+        plan: &ash_core::QueryPlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        let resource = plan.resource();
+        let query = plan.query();
+
         ready((|| {
+            query.validate_lock(self.in_transaction)?;
+            query.validate_data_layer(resource, ash_core::DataLayerKind::Memory)?;
             let tables = self.read()?;
+            query.validate_calculations(resource)?;
             let tenant = query.tenant.as_deref();
             let mut rows: Vec<FieldMap> = tables
                 .get(&table_key(resource, tenant))
@@ -452,18 +572,56 @@ impl DataLayer for Memory {
             if let Some(filter) = &query.filter {
                 filter.collect_fields(&mut by_filter);
             }
-            compute(&tables, tenant, resource, query, &mut rows, &by_filter, &mut computed)?;
+            compute(
+                &tables,
+                tenant,
+                resource,
+                query,
+                &mut rows,
+                &by_filter,
+                &mut computed,
+            )?;
             if let Some(filter) = &query.filter {
-                rows.retain(|row| row_matches_filter(&tables, tenant, resource, filter, row));
+                rows.retain(|row| {
+                    row_matches_filter_with_context(
+                        &tables,
+                        tenant,
+                        &query.context,
+                        resource,
+                        filter,
+                        row,
+                    )
+                });
             }
 
             let by_sort: Vec<&str> = query.sort.iter().map(|sort| sort.field.as_str()).collect();
-            compute(&tables, tenant, resource, query, &mut rows, &by_sort, &mut computed)?;
+            compute(
+                &tables,
+                tenant,
+                resource,
+                query,
+                &mut rows,
+                &by_sort,
+                &mut computed,
+            )?;
             if !query.sort.is_empty() {
                 // A guarded sort reads its field as null where the guard doesn't hold.
                 let sort_value = |row: &FieldMap, sort: &ash_core::Sort| match &sort.guard {
-                    Some(guard) if !row_matches_filter(&tables, tenant, resource, guard, row) => Value::Null,
-                    _ => row.get(&sort.field).cloned().unwrap_or(Value::Null),
+                    Some(guard)
+                        if !row_matches_filter_with_context(
+                            &tables,
+                            tenant,
+                            &query.context,
+                            resource,
+                            guard,
+                            row,
+                        ) =>
+                    {
+                        Value::Null
+                    }
+                    _ => ash_core::derived::sort_value(row, sort)
+                        .cloned()
+                        .unwrap_or(Value::Null),
                 };
                 rows.sort_by(|left, right| {
                     let mut order = Ordering::Equal;
@@ -480,8 +638,16 @@ impl DataLayer for Memory {
                             (false, true) if nulls_first => Ordering::Greater,
                             (false, true) => Ordering::Less,
                             (false, false) => {
-                                let order = compare_typed(field_type(resource, &sort.field), &left_value, &right_value);
-                                if sort.descending { order.reverse() } else { order }
+                                let order = compare_typed(
+                                    field_type(resource, &sort.field),
+                                    &left_value,
+                                    &right_value,
+                                );
+                                if sort.descending {
+                                    order.reverse()
+                                } else {
+                                    order
+                                }
                             }
                         };
                         if order != Ordering::Equal {
@@ -509,14 +675,26 @@ impl DataLayer for Memory {
                 .chain(&query.aggregates)
                 .map(String::as_str)
                 .collect();
-            compute(&tables, tenant, resource, query, &mut rows, &requested, &mut computed)?;
+            compute(
+                &tables,
+                tenant,
+                resource,
+                query,
+                &mut rows,
+                &requested,
+                &mut computed,
+            )?;
 
             // Only the attributes selected, as Ash's ETS layer returns them.
             for row in &mut rows {
                 strip_unrequested_calculations(resource, query, row);
                 strip_unrequested_aggregates(resource, query, row);
                 if query.select.is_some() {
-                    row.retain(|name, _| resource.attribute(name).is_none_or(|attr| query.reads(resource, attr)));
+                    row.retain(|name, _| {
+                        resource
+                            .attribute(name)
+                            .is_none_or(|attr| query.reads(resource, attr))
+                    });
                 }
             }
 
@@ -525,11 +703,145 @@ impl DataLayer for Memory {
     }
 }
 
-fn is_ci_string(resource: &ResourceDef, field: &str) -> bool {
-    field_type(resource, field) == Some(AttrType::CiString)
+type Tables = HashMap<String, HashMap<Value, FieldMap>>;
+
+struct MemoryHost<'a> {
+    tables: &'a Tables,
+    tenant: Option<&'a str>,
+    actor: Option<&'a ash_core::Actor>,
+    context: &'a FieldMap,
 }
 
-type Tables = HashMap<String, HashMap<Value, FieldMap>>;
+impl EvalHost for MemoryHost<'_> {
+    fn eval_traversal(
+        &self,
+        resource: &ResourceDef,
+        node: &Traversal,
+        row: &FieldMap,
+    ) -> Result<Option<bool>> {
+        let relationship = node.relationship();
+        let rel_filter = node.filter();
+        let Some(rel) = resource.relationship(relationship) else {
+            return Ok(Some(false));
+        };
+        let dest_res = (rel.destination)();
+        let Some(dest_table) = self.tables.get(&table_key(dest_res, self.tenant)) else {
+            return Ok(Some(false));
+        };
+        let dest_host = MemoryHost {
+            tables: self.tables,
+            tenant: self.tenant,
+            actor: node.actor(),
+            context: self.context,
+        };
+        let matches = |dest_row: &FieldMap| {
+            let dest_row = with_calculations(
+                self.tables,
+                self.tenant,
+                node.actor(),
+                self.context,
+                dest_res,
+                rel_filter,
+                dest_row,
+            );
+            matches!(
+                eval_expr(
+                    rel_filter,
+                    &EvalContext::new(dest_res, &dest_row, &dest_host)
+                ),
+                Ok(Value::Bool(true))
+            )
+        };
+
+        let found = match rel.kind {
+            ash_core::RelKind::BelongsTo
+            | ash_core::RelKind::HasMany
+            | ash_core::RelKind::HasOne => {
+                let Some(key) = rel.source_key(row) else {
+                    return Ok(Some(false));
+                };
+                dest_table.values().any(|dest_row| {
+                    rel.destination_key(dest_row).as_ref() == Some(&key) && matches(dest_row)
+                })
+            }
+            ash_core::RelKind::ManyToMany => {
+                let Some(through_fn) = rel.through else {
+                    return Ok(Some(false));
+                };
+                let through_res = through_fn();
+                let Some(through_table) = self.tables.get(&table_key(through_res, self.tenant))
+                else {
+                    return Ok(Some(false));
+                };
+                let Some(source_val) = row.get(rel.source_attribute) else {
+                    return Ok(Some(false));
+                };
+                let source_on_join = rel
+                    .source_attribute_on_join_resource
+                    .unwrap_or(rel.source_attribute);
+                let dest_on_join = rel
+                    .destination_attribute_on_join_resource
+                    .unwrap_or(rel.destination_attribute);
+
+                // An archived join row unlinks the records, as it does for loads.
+                let matching_dest_ids: Vec<&Value> = through_table
+                    .values()
+                    .filter(|jr| jr.get(source_on_join) == Some(source_val))
+                    .filter(|jr| {
+                        node.join_filter().is_none_or(|filter| {
+                            let jr = with_calculations(
+                                self.tables,
+                                self.tenant,
+                                node.actor(),
+                                self.context,
+                                through_res,
+                                filter,
+                                jr,
+                            );
+                            matches!(
+                                eval_expr(filter, &EvalContext::new(through_res, &jr, &dest_host),),
+                                Ok(Value::Bool(true))
+                            )
+                        })
+                    })
+                    .filter_map(|jr| jr.get(dest_on_join))
+                    .collect();
+
+                dest_table.values().any(|dest_row| {
+                    let dest_id = dest_row
+                        .get(rel.destination_attribute)
+                        .unwrap_or(&Value::Null);
+                    matching_dest_ids.contains(&dest_id) && matches(dest_row)
+                })
+            }
+        };
+        Ok(Some(found))
+    }
+
+    fn eval_exists(
+        &self,
+        resource: &ResourceDef,
+        path: &[String],
+        predicate: &Expr,
+        row: &FieldMap,
+    ) -> Result<Option<bool>> {
+        if path.len() != 1 {
+            return Err(Error::UnsupportedPlanNode {
+                node: "multi_hop_exists",
+                data_layer: ash_core::DataLayerKind::Memory,
+            });
+        }
+        let filter = Filter::related(&path[0], Filter::from_expr(predicate.clone()));
+        let env = TemplateEnv::from_parts(self.actor, self.tenant, self.context);
+        let Ok(planned) = ash_core::plan_filled_filter(resource, &env, filter) else {
+            return Ok(Some(false));
+        };
+        Ok(Some(matches!(
+            eval_expr(planned.as_expr(), &EvalContext::new(resource, row, self)),
+            Ok(Value::Bool(true))
+        )))
+    }
+}
 
 /// `tenant` is the query's: rows reached through a relationship are limited to it, as
 /// the rows of the query itself are.
@@ -540,204 +852,93 @@ fn row_matches_filter(
     filter: &Filter,
     row: &FieldMap,
 ) -> bool {
-    eval_filter(tables, tenant, resource, filter, row, None) == Some(true)
+    let empty = FieldMap::new();
+    row_matches_filter_with_context(tables, tenant, &empty, resource, filter, row)
 }
 
-/// Resources whose primary-read filters are being applied, innermost first. As in the
-/// SQL compiler, a read filter that leads back to its own resource is not applied again
-/// inside itself, which would recurse.
-struct Applying<'a> {
-    name: &'static str,
-    outer: Option<&'a Applying<'a>>,
-}
-
-fn is_applying(scope: Option<&Applying>, name: &str) -> bool {
-    let mut scope = scope;
-    while let Some(applying) = scope {
-        if applying.name == name {
-            return true;
-        }
-        scope = applying.outer;
-    }
-    false
-}
-
-/// Whether `row` is in the query's tenant and passes `resource`'s primary-read filter,
-/// as every read through a relationship must. The read filter is skipped when it is
-/// already being applied further out.
-fn passes_read_filter(
+fn row_matches_filter_with_context(
     tables: &Tables,
     tenant: Option<&str>,
-    resource: &'static ResourceDef,
-    row: &FieldMap,
-    scope: Option<&Applying>,
-) -> bool {
-    if let Some(tenant_filter) = resource.tenant_filter(tenant)
-        && eval_filter(tables, tenant, resource, &tenant_filter, row, scope) != Some(true)
-    {
-        return false;
-    }
-    if is_applying(scope, resource.name) {
-        return true;
-    }
-    let Some(read_filter) = resource.primary_read_filter() else {
-        return true;
-    };
-    let inner = Applying {
-        name: resource.name,
-        outer: scope,
-    };
-    let row = with_calculations(resource, &read_filter, row);
-    eval_filter(tables, tenant, resource, &read_filter, &row, Some(&inner)) == Some(true)
-}
-
-/// `row` with the calculations `filter` reads. Stored rows hold none, and the SQL
-/// data layers compute them inline wherever a filter uses them.
-fn with_calculations<'r>(
+    context: &FieldMap,
     resource: &ResourceDef,
     filter: &Filter,
+    row: &FieldMap,
+) -> bool {
+    row_matches_expr(
+        tables,
+        tenant,
+        None,
+        context,
+        resource,
+        filter.as_expr(),
+        row,
+    )
+}
+
+fn row_matches_expr(
+    tables: &Tables,
+    tenant: Option<&str>,
+    actor: Option<&ash_core::Actor>,
+    context: &FieldMap,
+    resource: &ResourceDef,
+    expr: &Expr,
+    row: &FieldMap,
+) -> bool {
+    let host = MemoryHost {
+        tables,
+        tenant,
+        actor,
+        context,
+    };
+    matches!(
+        eval_expr(expr, &EvalContext::new(resource, row, &host)),
+        Ok(Value::Bool(true))
+    )
+}
+
+/// `row` with the calculations `expr` reads. Stored rows hold none, and the SQL
+/// data layers compute them inline wherever a filter uses them.
+fn with_calculations<'r>(
+    tables: &Tables,
+    tenant: Option<&str>,
+    actor: Option<&ash_core::Actor>,
+    context: &FieldMap,
+    resource: &ResourceDef,
+    expr: &Expr,
     row: &'r FieldMap,
 ) -> std::borrow::Cow<'r, FieldMap> {
     let mut names = Vec::new();
-    filter.collect_fields(&mut names);
-    names.retain(|name| resource.calculation(name).is_some() && !row.contains_key(*name));
+    expr.collect_fields(&mut names);
+    names.retain(|name| {
+        (resource.calculation(name).is_some() || resource.aggregate(name).is_some())
+            && !row.contains_key(*name)
+    });
     if names.is_empty() {
         return std::borrow::Cow::Borrowed(row);
     }
     let mut row = row.clone();
-    let no_args = FieldMap::new();
-    for name in names {
-        // A calculation that cannot run leaves its field missing, so it compares as null.
-        let _ = apply_named_with_args(resource, &mut row, name, &no_args);
+    let query = CompiledQuery {
+        actor: actor.cloned(),
+        tenant: tenant.map(str::to_string),
+        context: context.clone(),
+        filter: Some(Filter::from_expr(expr.clone())),
+        ..Default::default()
+    };
+    // A failed derived expression remains unavailable to this predicate.
+    if compute(
+        tables,
+        tenant,
+        resource,
+        &query,
+        std::slice::from_mut(&mut row),
+        &names,
+        &mut Vec::new(),
+    )
+    .is_err()
+    {
+        return std::borrow::Cow::Owned(FieldMap::new());
     }
     std::borrow::Cow::Owned(row)
-}
-
-/// Evaluates `filter` with SQL's three-valued logic: a comparison with a null field
-/// is unknown (`None`), and `NOT` of unknown stays unknown, so the row is left out.
-fn eval_filter(
-    tables: &Tables,
-    tenant: Option<&str>,
-    resource: &ResourceDef,
-    filter: &Filter,
-    row: &FieldMap,
-    scope: Option<&Applying>,
-) -> Option<bool> {
-    let present = |field: &str| row.get(field).filter(|got| !got.is_null());
-    let text = |field: &str, needle: &str, test: fn(&str, &str) -> bool| {
-        present(field).map(|got| text_matches(Some(got), needle, is_ci_string(resource, field), test))
-    };
-    match filter {
-        Filter::True => Some(true),
-        Filter::False => Some(false),
-        Filter::Eq(field, value) if value.is_null() => Some(present(field).is_none()),
-        Filter::Ne(field, value) if value.is_null() => Some(present(field).is_some()),
-        Filter::Eq(field, value) => {
-            let ty = field_type(resource, field);
-            present(field).map(|got| same_value(ty, got, value))
-        }
-        Filter::Ne(field, value) => {
-            let ty = field_type(resource, field);
-            present(field).map(|got| !same_value(ty, got, value))
-        }
-        Filter::Gt(field, value) => {
-            compare(field_type(resource, field), row.get(field), value, Ordering::Greater, false)
-        }
-        Filter::Gte(field, value) => {
-            compare(field_type(resource, field), row.get(field), value, Ordering::Greater, true)
-        }
-        Filter::Lt(field, value) => {
-            compare(field_type(resource, field), row.get(field), value, Ordering::Less, false)
-        }
-        Filter::Lte(field, value) => {
-            compare(field_type(resource, field), row.get(field), value, Ordering::Less, true)
-        }
-        Filter::In(_, values) if values.is_empty() => Some(false),
-        Filter::In(field, values) => {
-            let ty = field_type(resource, field);
-            in_list(present(field), values, |got, value| same_value(ty, got, value))
-        }
-        Filter::IsNil(field) => Some(present(field).is_none()),
-        Filter::Has(field, value) => present(field).map(|got| match got {
-            Value::Array(items) => items.contains(value),
-            _ => false,
-        }),
-        Filter::Contains(field, needle) => text(field, needle, |text, needle| text.contains(needle)),
-        Filter::StartsWith(field, needle) => {
-            text(field, needle, |text, needle| text.starts_with(needle))
-        }
-        Filter::EndsWith(field, needle) => text(field, needle, |text, needle| text.ends_with(needle)),
-        Filter::Like(field, pattern) => text(field, pattern, ash_core::like_matches),
-        Filter::ILike(field, pattern) => {
-            present(field).map(|got| text_matches(Some(got), pattern, true, ash_core::like_matches))
-        }
-        Filter::And(parts) => {
-            all_of(parts.iter().map(|part| eval_filter(tables, tenant, resource, part, row, scope)))
-        }
-        Filter::Or(parts) => {
-            any_of(parts.iter().map(|part| eval_filter(tables, tenant, resource, part, row, scope)))
-        }
-        Filter::Not(inner) => {
-            eval_filter(tables, tenant, resource, inner, row, scope).map(|matched| !matched)
-        }
-        // `EXISTS (...)` in SQL: true or false, never unknown.
-        Filter::Related { relationship, filter: rel_filter } => Some((|| {
-            let Some(rel) = resource.relationship(relationship) else {
-                return false;
-            };
-            let dest_res = (rel.destination)();
-            let dest_table = tables.get(&table_key(dest_res, tenant));
-            let Some(dest_table) = dest_table else {
-                return false;
-            };
-            let matches = |dest_row: &FieldMap| {
-                let dest_row = with_calculations(dest_res, rel_filter, dest_row);
-                eval_filter(tables, tenant, dest_res, rel_filter, &dest_row, scope) == Some(true)
-                    && passes_read_filter(tables, tenant, dest_res, &dest_row, scope)
-            };
-
-            match rel.kind {
-                ash_core::RelKind::BelongsTo
-                | ash_core::RelKind::HasMany
-                | ash_core::RelKind::HasOne => {
-                    let Some(key) = rel.source_key(row) else {
-                        return false;
-                    };
-                    dest_table.values().any(|dest_row| {
-                        rel.destination_key(dest_row).as_ref() == Some(&key) && matches(dest_row)
-                    })
-                }
-                ash_core::RelKind::ManyToMany => {
-                    let Some(through_fn) = rel.through else {
-                        return false;
-                    };
-                    let through_res = through_fn();
-                    let through_table = tables.get(&table_key(through_res, tenant));
-                    let Some(through_table) = through_table else {
-                        return false;
-                    };
-                    let Some(source_val) = row.get(rel.source_attribute) else {
-                        return false;
-                    };
-                    let source_on_join = rel.source_attribute_on_join_resource.unwrap_or(rel.source_attribute);
-                    let dest_on_join = rel.destination_attribute_on_join_resource.unwrap_or(rel.destination_attribute);
-
-                    // An archived join row unlinks the records, as it does for loads.
-                    let matching_dest_ids: Vec<&Value> = through_table
-                        .values()
-                        .filter(|jr| jr.get(source_on_join) == Some(source_val))
-                        .filter(|jr| passes_read_filter(tables, tenant, through_res, jr, scope))
-                        .filter_map(|jr| jr.get(dest_on_join))
-                        .collect();
-
-                    dest_table.values().any(|dest_row| {
-                        let dest_id = dest_row.get(rel.destination_attribute).unwrap_or(&Value::Null);
-                        matching_dest_ids.contains(&dest_id) && matches(dest_row)
-                    })
-                }
-            }
-        })()),
-    }
 }
 
 /// The attribute or calculation type of `field`, which decides how values compare.
@@ -752,23 +953,6 @@ fn same_value(ty: Option<AttrType>, a: &Value, b: &Value) -> bool {
     compare_typed(ty, a, b) == Ordering::Equal
 }
 
-fn compare(
-    ty: Option<AttrType>,
-    got: Option<&Value>,
-    rhs: &Value,
-    direction: Ordering,
-    equal_ok: bool,
-) -> Option<bool> {
-    let got = got.filter(|got| !got.is_null())?;
-    if rhs.is_null() {
-        return None;
-    }
-    Some(match compare_typed(ty, got, rhs) {
-        Ordering::Equal => equal_ok,
-        order => order == direction,
-    })
-}
-
 /// Computes, on every row, the calculations and then the aggregates among `names` that
 /// aren't in `computed` yet, and records them there.
 fn compute<'a>(
@@ -780,6 +964,17 @@ fn compute<'a>(
     names: &[&'a str],
     computed: &mut Vec<&'a str>,
 ) -> Result<()> {
+    // Full stored rows may omit nullable columns after a raw insert. Materialize SQL
+    // nulls before visibility checks, which distinguish unloaded operands from null.
+    for row in rows.iter_mut() {
+        for attribute in resource
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.allow_nil)
+        {
+            row.entry(attribute.name.to_string()).or_insert(Value::Null);
+        }
+    }
     let fresh = |computed: &[&str], name: &&'a str| !computed.contains(name);
     let mut calculations: Vec<&'a str> = names
         .iter()
@@ -788,11 +983,36 @@ fn compute<'a>(
         .collect();
     calculations.sort_unstable();
     calculations.dedup();
-    let empty_args = FieldMap::new();
-    for row in rows.iter_mut() {
+    // Anchor `now()` once per query and prepare each calculation's resolved AST and
+    // visibility filter outside the row loop.
+    let now = UtcDateTimeUsec::now();
+    if !calculations.is_empty() {
+        let mut prepared = Vec::with_capacity(calculations.len());
         for name in &calculations {
-            let args = query.calculation_args.get(*name).unwrap_or(&empty_args);
-            apply_named_with_args(resource, row, name, args)?;
+            let mut env = query
+                .template_env()
+                .with_tenant(tenant)
+                .with_now(now.clone());
+            if let Some(args) = query.calculation_args.get(*name) {
+                env = env.with_arguments(args);
+            }
+            prepared.push(ash_core::derived::PreparedCalculation::prepare(
+                resource,
+                env,
+                name,
+                query.needs_trusted_value(name),
+            )?);
+        }
+        let host = MemoryHost {
+            tables,
+            tenant,
+            actor: query.actor.as_ref(),
+            context: &query.context,
+        };
+        for row in rows.iter_mut() {
+            for calc in &prepared {
+                calc.apply(row, &host)?;
+            }
         }
     }
     computed.extend(&calculations);
@@ -805,7 +1025,7 @@ fn compute<'a>(
     aggregates.sort_unstable();
     aggregates.dedup();
     if !aggregates.is_empty() {
-        apply_aggregates(tables, tenant, resource, rows, &aggregates, query.actor.as_ref())?;
+        apply_aggregates(tables, tenant, resource, rows, &aggregates, query, now)?;
     }
     computed.extend(&aggregates);
     Ok(())
@@ -819,18 +1039,16 @@ fn strip_unrequested_calculations(
     for calc in resource.calculations {
         if !query.calculations.iter().any(|name| name == calc.name) {
             row.remove(calc.name);
+            row.remove(&ash_core::derived::projected_name(calc.name));
         }
     }
 }
 
-fn strip_unrequested_aggregates(
-    resource: &ResourceDef,
-    query: &CompiledQuery,
-    row: &mut FieldMap,
-) {
+fn strip_unrequested_aggregates(resource: &ResourceDef, query: &CompiledQuery, row: &mut FieldMap) {
     for agg in resource.aggregates {
         if !query.aggregates.iter().any(|name| name == agg.name) {
             row.remove(agg.name);
+            row.remove(&ash_core::derived::projected_name(agg.name));
         }
     }
 }
@@ -840,6 +1058,8 @@ fn strip_unrequested_aggregates(
 fn actor_reads(
     tables: &Tables,
     tenant: Option<&str>,
+    actor: Option<&ash_core::Actor>,
+    context: &FieldMap,
     resource: &'static ResourceDef,
     policy: &std::result::Result<Option<Filter>, ()>,
     row: &FieldMap,
@@ -852,21 +1072,33 @@ fn actor_reads(
             let mut names = Vec::new();
             filter.collect_fields(&mut names);
             let mut row = row.clone();
-            for name in names.into_iter().filter(|name| resource.calculation(name).is_some()) {
-                if !row.contains_key(name) && apply_named_with_args(resource, &mut row, name, &FieldMap::new()).is_err() {
+            let env = TemplateEnv::from_parts(actor, tenant, context);
+            for name in names
+                .into_iter()
+                .filter(|name| resource.calculation(name).is_some())
+            {
+                if !row.contains_key(name)
+                    && apply_named_with_env(resource, &mut row, name, &env).is_err()
+                {
                     return false;
                 }
             }
-            eval_filter(tables, tenant, resource, filter, &row, None) == Some(true)
+            row_matches_filter_with_context(tables, tenant, context, resource, filter, &row)
         }
         Err(()) => false,
     }
 }
 
 /// `resource`'s read policies for `actor`: a filter, none, or `Err` if it may read nothing.
-fn read_policy(resource: &'static ResourceDef, actor: Option<&ash_core::Actor>) -> Result<std::result::Result<Option<Filter>, ()>> {
-    match ash_core::compile_read_filter(resource, resource.default_read(), actor) {
-        Ok(filter) => Ok(Ok(filter)),
+fn read_policy(
+    tenant: Option<&str>,
+    context: &FieldMap,
+    resource: &'static ResourceDef,
+    actor: Option<&ash_core::Actor>,
+) -> Result<std::result::Result<Option<Filter>, ()>> {
+    match ash_core::related_read_filter_with_context(resource, actor, tenant, context) {
+        Ok(filter) if filter.is_true() => Ok(Ok(None)),
+        Ok(filter) => Ok(Ok(Some(filter))),
         Err(Error::Forbidden) => Ok(Err(())),
         Err(err) => Err(err),
     }
@@ -878,11 +1110,18 @@ fn apply_aggregates(
     resource: &ResourceDef,
     rows: &mut [FieldMap],
     needed: &[&str],
-    actor: Option<&ash_core::Actor>,
+    query: &CompiledQuery,
+    now: UtcDateTimeUsec,
 ) -> Result<()> {
+    let actor = query.actor.as_ref();
+    let context = &query.context;
+    let base_env = TemplateEnv::from_parts(actor, tenant, context).with_now(now);
     for agg_name in needed {
         let agg = resource.aggregate(agg_name).ok_or_else(|| {
-            Error::Invalid(format!("unknown aggregate `{agg_name}` on {}", resource.name))
+            Error::Invalid(format!(
+                "unknown aggregate `{agg_name}` on {}",
+                resource.name
+            ))
         })?;
         let rel = resource.relationship(agg.relationship).ok_or_else(|| {
             Error::Invalid(format!(
@@ -890,20 +1129,66 @@ fn apply_aggregates(
                 agg.relationship, agg.name, resource.name
             ))
         })?;
+        let own_visibility =
+            ash_core::field_read_condition_with_env(resource, agg.name, &base_env)?;
+        let trusted = query.needs_trusted_value(agg.name);
+        let visible = |row: &FieldMap| {
+            own_visibility
+                .as_ref()
+                .is_none_or(|condition| condition.matches_on(resource, row))
+        };
+        if !trusted && rows.iter().all(|row| !visible(row)) {
+            for row in rows.iter_mut() {
+                row.insert(agg.name.to_string(), Value::Null);
+                row.insert(ash_core::derived::projected_name(agg.name), Value::Null);
+            }
+            continue;
+        }
         let dest = (rel.destination)();
-        let dest_policy = read_policy(dest, actor)?;
+        let dest_policy = read_policy(tenant, context, dest, actor)?;
+        let source_field = match agg.kind {
+            AggregateKind::First { field } | AggregateKind::Sum { field } => Some(field),
+            _ => None,
+        };
+        let visibility = source_field
+            .map(|field| ash_core::field_read_condition_with_env(dest, field, &base_env))
+            .transpose()?
+            .flatten();
+        let projected_value = |row: &FieldMap, field: &str| {
+            if visibility.as_ref().is_some_and(|condition| {
+                !row_matches_filter_with_context(tables, tenant, context, dest, condition, row)
+            }) {
+                Value::Null
+            } else {
+                ash_core::derived::projected_value(row, field)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            }
+        };
+        let agg_filter_expr = agg.filter.map(|src| src.resolve(&base_env)).transpose()?;
+
         let dest_rows: Vec<&FieldMap> = tables
             .get(&table_key(dest, tenant))
             .map(|t| {
                 t.values()
-                    .filter(|dest_row| passes_read_filter(tables, tenant, dest, dest_row, None))
-                    .filter(|dest_row| actor_reads(tables, tenant, dest, &dest_policy, dest_row))
+                    .filter(|dest_row| {
+                        actor_reads(tables, tenant, actor, context, dest, &dest_policy, dest_row)
+                    })
                     .collect()
             })
             .unwrap_or_default();
 
         for row in rows.iter_mut() {
-            let source_val = row.get(rel.source_attribute).cloned().unwrap_or(Value::Null);
+            let readable = visible(row);
+            if !readable && !trusted {
+                row.insert(agg.name.to_string(), Value::Null);
+                row.insert(ash_core::derived::projected_name(agg.name), Value::Null);
+                continue;
+            }
+            let source_val = row
+                .get(rel.source_attribute)
+                .cloned()
+                .unwrap_or(Value::Null);
             if source_val.is_null() {
                 let default_val = match agg.kind {
                     AggregateKind::Count => Value::Int(0),
@@ -912,6 +1197,10 @@ fn apply_aggregates(
                     // A sum of nothing is nil, as Ash's is.
                     AggregateKind::Sum { .. } => Value::Null,
                 };
+                row.insert(
+                    ash_core::derived::projected_name(agg.name),
+                    default_val.clone(),
+                );
                 row.insert(agg.name.to_string(), default_val);
                 continue;
             }
@@ -927,13 +1216,22 @@ fn apply_aggregates(
                 let dest_on_join = rel
                     .destination_attribute_on_join_resource
                     .unwrap_or(rel.destination_attribute);
-                let through_policy = read_policy(through_def, actor)?;
+                let through_policy = read_policy(tenant, context, through_def, actor)?;
                 let join_rows: Vec<&FieldMap> = tables
                     .get(&table_key(through_def, tenant))
                     .map(|t| {
                         t.values()
-                            .filter(|jr| passes_read_filter(tables, tenant, through_def, jr, None))
-                            .filter(|jr| actor_reads(tables, tenant, through_def, &through_policy, jr))
+                            .filter(|jr| {
+                                actor_reads(
+                                    tables,
+                                    tenant,
+                                    actor,
+                                    context,
+                                    through_def,
+                                    &through_policy,
+                                    jr,
+                                )
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -962,37 +1260,62 @@ fn apply_aggregates(
             let matching: Vec<&&FieldMap> = related_rows
                 .into_iter()
                 .filter(|dest_row| {
-                    if let Some(filter) = &agg.filter {
-                        match filter {
-                            AggregateFilter::Eq(f, v) => {
-                                let val = dest_row.get(*f).unwrap_or(&Value::Null);
-                                !val.is_null() && val == &Value::from(*v)
-                            }
-                            AggregateFilter::Ne(f, v) => {
-                                let val = dest_row.get(*f).unwrap_or(&Value::Null);
-                                !val.is_null() && val != &Value::from(*v)
-                            }
-                        }
+                    if let Some(ref expr) = agg_filter_expr {
+                        let dest_row =
+                            with_calculations(tables, tenant, actor, context, dest, expr, dest_row);
+                        row_matches_expr(tables, tenant, actor, context, dest, expr, &dest_row)
                     } else {
                         true
                     }
                 })
                 .collect();
 
-            let val = match agg.kind {
-                AggregateKind::Count => Value::Int(matching.len() as i64),
-                AggregateKind::Exists => Value::Bool(!matching.is_empty()),
-                AggregateKind::First { field } => matching
-                    .first()
-                    .and_then(|r| r.get(field).cloned())
-                    .unwrap_or(Value::Null),
-                // As SQL's SUM: nil values are skipped, and a sum of none is nil.
-                AggregateKind::Sum { field } => matching
-                    .iter()
-                    .filter_map(|r| r.get(field).and_then(Value::as_int))
-                    .reduce(|sum, n| sum + n)
-                    .map_or(Value::Null, Value::Int),
+            let mut matching = matching;
+            if matches!(agg.kind, AggregateKind::First { .. })
+                && let Some(pk) = dest.primary_key()
+            {
+                matching.sort_by(|a, b| {
+                    compare_typed(
+                        Some(pk.ty),
+                        a.get(pk.name).unwrap_or(&Value::Null),
+                        b.get(pk.name).unwrap_or(&Value::Null),
+                    )
+                });
+            }
+            let projected = if !readable {
+                Value::Null
+            } else {
+                match agg.kind {
+                    AggregateKind::Count => Value::Int(matching.len() as i64),
+                    AggregateKind::Exists => Value::Bool(!matching.is_empty()),
+                    AggregateKind::First { field } => matching
+                        .first()
+                        .map_or(Value::Null, |record| projected_value(record, field)),
+                    AggregateKind::Sum { field } => matching
+                        .iter()
+                        .filter_map(|record| projected_value(record, field).as_int())
+                        .reduce(|sum, n| sum + n)
+                        .map_or(Value::Null, Value::Int),
+                }
             };
+            let val = if trusted {
+                match agg.kind {
+                    AggregateKind::First { field } => matching
+                        .first()
+                        .and_then(|row| row.get(field).cloned())
+                        .unwrap_or(Value::Null),
+                    AggregateKind::Sum { field } => matching
+                        .iter()
+                        .filter_map(|row| row.get(field).and_then(Value::as_int))
+                        .reduce(|sum, n| sum + n)
+                        .map_or(Value::Null, Value::Int),
+                    AggregateKind::Count => Value::Int(matching.len() as i64),
+                    AggregateKind::Exists => Value::Bool(!matching.is_empty()),
+                }
+            } else {
+                projected.clone()
+            };
+            row.insert(ash_core::derived::projected_name(agg.name), projected);
             row.insert(agg.name.to_string(), val);
         }
     }
@@ -1012,99 +1335,25 @@ impl TransactionSupport for Memory {
         Fut: Future<Output = Result<T>> + Send,
         T: Send,
     {
-        let snapshot = {
-            let tables = self.read()?;
-            tables.clone()
-        };
-
-        let tx_mem = Memory::from_tables(snapshot.clone());
-
-        match f(&tx_mem).await {
-            Ok(val) => {
-                let committed = {
-                    let tables = tx_mem.read()?;
-                    tables.clone()
-                };
-                let mut live = self.write()?;
-
-                // 1. Detect concurrent write conflicts for rows touched by tx_mem
-                for (table_name, committed_table) in &committed {
-                    let snap_table = snapshot.get(table_name);
-                    for (id, comm_row) in committed_table {
-                        let snap_row = snap_table.and_then(|t| t.get(id));
-                        if snap_row != Some(comm_row) {
-                            // Row was inserted or updated by tx_mem
-                            let live_table = live.get(table_name);
-                            let live_row = live_table.and_then(|t| t.get(id));
-                            if live_row != snap_row {
-                                return Err(Error::DataLayer(format!(
-                                    "concurrent write conflict in {table_name} for record {id}"
-                                )));
-                            }
-                        }
-                    }
-                }
-
-                // Check for deletions made by tx_mem
-                for (table_name, snap_table) in &snapshot {
-                    if let Some(comm_table) = committed.get(table_name) {
-                        for (id, snap_row) in snap_table {
-                            if !comm_table.contains_key(id) {
-                                // Row was deleted by tx_mem
-                                let live_table = live.get(table_name);
-                                let live_row = live_table.and_then(|t| t.get(id));
-                                if live_row != Some(snap_row) {
-                                    return Err(Error::DataLayer(format!(
-                                        "concurrent write conflict in {table_name} for deleted record {id}"
-                                    )));
-                                }
-                            }
-                        }
-                    } else {
-                        let live_table = live.get(table_name);
-                        if live_table != Some(snap_table) {
-                            return Err(Error::DataLayer(format!(
-                                "concurrent write conflict in deleted table {table_name}"
-                            )));
-                        }
-                    }
-                }
-
-                // 2. Selectively apply mutations into live store (preserving untouched concurrent writes!)
-                for (table_name, committed_table) in &committed {
-                    let snap_table = snapshot.get(table_name);
-                    let live_table = live.entry(table_name.clone()).or_default();
-                    for (id, comm_row) in committed_table {
-                        let snap_row = snap_table.and_then(|t| t.get(id));
-                        if snap_row != Some(comm_row) {
-                            live_table.insert(id.clone(), comm_row.clone());
-                        }
-                    }
-                }
-
-                for (table_name, snap_table) in snapshot {
-                    if let Some(comm_table) = committed.get(&table_name) {
-                        if let Some(live_table) = live.get_mut(&table_name) {
-                            for (id, _) in snap_table {
-                                if !comm_table.contains_key(&id) {
-                                    live_table.remove(&id);
-                                }
-                            }
-                        }
-                    } else {
-                        live.remove(&table_name);
-                    }
-                }
-
-                Ok(val)
-            }
-            Err(err) => Err(err),
+        let snapshot = self.read()?.clone();
+        let mut tx_mem = Memory::from_tables(snapshot.clone());
+        tx_mem.in_transaction = true;
+        let value = f(&tx_mem).await?;
+        // A transaction that never wrote saw one consistent snapshot and has nothing
+        // to publish, so concurrent writes don't conflict with it.
+        if !tx_mem.written.load(AtomicOrdering::Acquire) {
+            return Ok(value);
         }
-    }
-
-    /// No, as Ash's ETS layer can't transact: a transaction here copies every table, too
-    /// much to do for each batch of a bulk action.
-    fn can_transact(&self) -> bool {
-        false
+        let committed = tx_mem.read()?.clone();
+        let mut live = self.write()?;
+        // Validate the whole snapshot, including discovery reads and absent rows.
+        // Merging only touched rows permits phantoms and conflicting unique inserts.
+        if *live != snapshot {
+            return Err(Error::DataLayer(
+                "concurrent memory transaction conflict".into(),
+            ));
+        }
+        *live = committed;
+        Ok(value)
     }
 }

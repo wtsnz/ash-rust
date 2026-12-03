@@ -1,5 +1,5 @@
 use ash_core::{
-    AggregateDef, AttrType, CompiledQuery, Error, FieldMap, IdentityDef, ResourceDef, Result, Value,
+    AggregateDef, AttrType, CompiledQuery, Error, FieldMap, ResourceDef, Result, Value,
 };
 use ash_sql::{
     CompiledSql, QueryCompiler, SqliteDialect, column as sql_column, ident as sql_ident,
@@ -39,29 +39,36 @@ pub fn insert_query(resource: &ResourceDef, fields: &FieldMap) -> Result<Compile
     compiler.compile_insert(resource, fields)
 }
 
-pub fn update_query(resource: &ResourceDef, tenant: Option<&str>, id: Value, fields: &FieldMap) -> Result<CompiledSql> {
+pub fn update_query(
+    resource: &ResourceDef,
+    tenant: Option<&str>,
+    id: Value,
+    fields: &FieldMap,
+) -> Result<CompiledSql> {
     let mut compiler = QueryCompiler::new(&SqliteDialect).with_tenant(tenant);
     compiler.compile_update(resource, id, fields)
 }
 
-pub fn delete_query(resource: &ResourceDef, tenant: Option<&str>, id: Value) -> Result<CompiledSql> {
+pub fn delete_query(
+    resource: &ResourceDef,
+    tenant: Option<&str>,
+    id: Value,
+) -> Result<CompiledSql> {
     let mut compiler = QueryCompiler::new(&SqliteDialect).with_tenant(tenant);
     compiler.compile_delete(resource, id)
 }
 
-pub fn bulk_delete_query(resource: &ResourceDef, tenant: Option<&str>, ids: &[Value]) -> Result<CompiledSql> {
+pub fn bulk_delete_query(
+    resource: &ResourceDef,
+    tenant: Option<&str>,
+    ids: &[Value],
+) -> Result<CompiledSql> {
     let mut compiler = QueryCompiler::new(&SqliteDialect).with_tenant(tenant);
     compiler.compile_bulk_delete(resource, ids)
 }
 
-pub fn upsert_query(
-    resource: &ResourceDef,
-    fields: &FieldMap,
-    identity: &IdentityDef,
-    update_fields: &[String],
-) -> Result<CompiledSql> {
-    let mut compiler = QueryCompiler::new(&SqliteDialect);
-    compiler.compile_upsert(resource, fields, identity, update_fields)
+pub fn upsert_query(plan: &ash_core::UpsertPlan<'_>) -> Result<CompiledSql> {
+    QueryCompiler::new(&SqliteDialect).compile_upsert(plan)
 }
 
 pub fn row_to_fields(
@@ -70,7 +77,37 @@ pub fn row_to_fields(
     calculations: &[String],
     aggregates: &[String],
 ) -> Result<FieldMap> {
-    read_row(row, resource, &CompiledQuery::default(), calculations, aggregates)
+    read_row(
+        row,
+        resource,
+        &CompiledQuery::default(),
+        calculations,
+        aggregates,
+    )
+}
+
+/// Rows `query` read, preparing Rust-side custom calculations once per query rather than
+/// once per row.
+pub fn read_rows(
+    rows: &[SqliteRow],
+    resource: &ResourceDef,
+    query: &CompiledQuery,
+    calculations: &[String],
+    aggregates: &[String],
+) -> Result<Vec<FieldMap>> {
+    let custom_calcs = prepare_custom_calculations(resource, query)?;
+    rows.iter()
+        .map(|row| {
+            read_row_with_calcs(
+                row,
+                resource,
+                query,
+                calculations,
+                aggregates,
+                &custom_calcs,
+            )
+        })
+        .collect()
 }
 
 /// A row `query` read: the attributes it selected, and the calculations and aggregates.
@@ -81,9 +118,53 @@ pub fn read_row(
     calculations: &[String],
     aggregates: &[String],
 ) -> Result<FieldMap> {
+    let custom_calcs = prepare_custom_calculations(resource, query)?;
+    read_row_with_calcs(
+        row,
+        resource,
+        query,
+        calculations,
+        aggregates,
+        &custom_calcs,
+    )
+}
+
+fn prepare_custom_calculations<'q>(
+    resource: &'q ResourceDef,
+    query: &'q CompiledQuery,
+) -> Result<Vec<ash_core::derived::PreparedCalculation<'q>>> {
+    let now = ash_core::UtcDateTimeUsec::now();
+    let mut prepared = Vec::new();
+    for calc in query.custom_calculations(resource) {
+        let mut env = query.template_env().with_now(now.clone());
+        if let Some(args) = query.calculation_args.get(calc.name) {
+            env = env.with_arguments(args);
+        }
+        prepared.push(ash_core::derived::PreparedCalculation::prepare(
+            resource,
+            env,
+            calc.name,
+            query.needs_trusted_value(calc.name),
+        )?);
+    }
+    Ok(prepared)
+}
+
+fn read_row_with_calcs(
+    row: &SqliteRow,
+    resource: &ResourceDef,
+    query: &CompiledQuery,
+    calculations: &[String],
+    aggregates: &[String],
+    custom_calcs: &[ash_core::derived::PreparedCalculation<'_>],
+) -> Result<FieldMap> {
     let mut map = FieldMap::new();
 
-    for attr in resource.attributes.iter().filter(|attr| query.reads(resource, attr)) {
+    for attr in resource
+        .attributes
+        .iter()
+        .filter(|attr| query.reads(resource, attr))
+    {
         let val = extract_column_value(row, attr.name, &attr.ty)?;
         map.insert(attr.name.to_string(), val);
     }
@@ -95,7 +176,7 @@ pub fn read_row(
                 resource.name
             ))
         })?;
-        if calc.expr.is_custom() {
+        if calc.is_custom() {
             continue;
         }
         let val = extract_column_value(row, calc.name, &calc.ty)?;
@@ -111,12 +192,23 @@ pub fn read_row(
         })?;
         let val = extract_aggregate_value(row, agg)?;
         map.insert(agg.name.to_string(), val);
+        if matches!(
+            agg.kind,
+            ash_core::AggregateKind::First { .. } | ash_core::AggregateKind::Sum { .. }
+        ) {
+            let name = ash_core::derived::projected_name(agg.name);
+            let value = extract_column_value(
+                row,
+                &ash_core::derived::projected_column(resource, agg.name),
+                &agg.ty,
+            )?;
+            map.insert(name, value);
+        }
     }
 
     // What only Rust computes, from the record as read.
-    for calc in query.custom_calculations(resource) {
-        let args = query.calculation_args.get(calc.name).cloned().unwrap_or_default();
-        ash_core::apply_named_with_args(resource, &mut map, calc.name, &args)?;
+    for calc in custom_calcs {
+        calc.apply(&mut map, &ash_core::RecordHost)?;
     }
 
     Ok(map)
@@ -136,12 +228,10 @@ fn extract_column_value(row: &SqliteRow, col: &str, ty: &AttrType) -> Result<Val
         | AttrType::Date
         | AttrType::Inet
         | AttrType::Vector { .. }
-        | AttrType::UtcDatetime { .. } => {
-            match optional_text(row, col)? {
-                None => Ok(Value::Null),
-                Some(text) => Ok(Value::String(text)),
-            }
-        }
+        | AttrType::UtcDatetime { .. } => match optional_text(row, col)? {
+            None => Ok(Value::Null),
+            Some(text) => Ok(Value::String(text)),
+        },
         AttrType::Decimal => match optional_decimal(row, col)? {
             None => Ok(Value::Null),
             Some(text) => Ok(Value::String(text)),
@@ -163,7 +253,11 @@ fn extract_column_value(row: &SqliteRow, col: &str, ty: &AttrType) -> Result<Val
             Some(0) => Ok(Value::Bool(false)),
             Some(_) => Ok(Value::Bool(true)),
         },
-        AttrType::Map | AttrType::Array { .. } | AttrType::Embedded(_) | AttrType::TypedMap { .. } | AttrType::Union { .. } => match optional_text(row, col)? {
+        AttrType::Map
+        | AttrType::Array { .. }
+        | AttrType::Embedded(_)
+        | AttrType::TypedMap { .. }
+        | AttrType::Union { .. } => match optional_text(row, col)? {
             None => Ok(Value::Null),
             Some(text) => match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(json) => Ok(Value::from_plain_json(json)),
@@ -190,12 +284,10 @@ fn extract_aggregate_value(row: &SqliteRow, agg: &AggregateDef) -> Result<Value>
         | AttrType::Date
         | AttrType::Inet
         | AttrType::Vector { .. }
-        | AttrType::UtcDatetime { .. } => {
-            match optional_text(row, agg.name)? {
-                None => Ok(Value::Null),
-                Some(text) => Ok(Value::String(text)),
-            }
-        }
+        | AttrType::UtcDatetime { .. } => match optional_text(row, agg.name)? {
+            None => Ok(Value::Null),
+            Some(text) => Ok(Value::String(text)),
+        },
         AttrType::Decimal => match optional_decimal(row, agg.name)? {
             None => Ok(Value::Null),
             Some(text) => Ok(Value::String(text)),
@@ -214,7 +306,11 @@ fn extract_aggregate_value(row: &SqliteRow, agg: &AggregateDef) -> Result<Value>
                 Uuid::parse_str(&text).map_err(|err| Error::DataLayer(err.to_string()))?,
             )),
         },
-        AttrType::Map | AttrType::Array { .. } | AttrType::Embedded(_) | AttrType::TypedMap { .. } | AttrType::Union { .. } => Ok(Value::Null),
+        AttrType::Map
+        | AttrType::Array { .. }
+        | AttrType::Embedded(_)
+        | AttrType::TypedMap { .. }
+        | AttrType::Union { .. } => Ok(Value::Null),
     }
 }
 
@@ -316,10 +412,10 @@ mod tests {
         actions: &[ActionDef::read("read").primary()],
         policies: &[],
         field_policies: &[],
-        calculations: &[CalculationDef::new(
+        calculations: &[CalculationDef::from_expr(
             "subject_length",
             AttrType::Integer,
-            Expr::StringLength("subject"),
+            || Expr::field("subject").string_length(),
         )],
         aggregates: &[],
         extensions: &[],

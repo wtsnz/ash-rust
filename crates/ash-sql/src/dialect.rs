@@ -126,7 +126,7 @@ pub trait SqlDialect: Send + Sync + 'static {
     /// Emits `ON CONFLICT (...) DO UPDATE` clause.
     /// `ON CONFLICT` on `identity`, whose unique index covers `columns`
     /// ([`IdentityDef::columns`]).
-    fn upsert_clause(&self, identity: &IdentityDef, columns: &[&str], update_fields: &[String]) -> String;
+    fn upsert_clause(&self, identity: &IdentityDef, columns: &[&str], assignments: &str) -> String;
 
     /// Whether the dialect supports `RETURNING *` on INSERT/UPDATE.
     fn supports_returning(&self) -> bool;
@@ -144,11 +144,7 @@ pub trait SqlDialect: Send + Sync + 'static {
 
     /// Render boolean literal for SQL statements.
     fn boolean_literal(&self, val: bool) -> &'static str {
-        if val {
-            "1"
-        } else {
-            "0"
-        }
+        if val { "1" } else { "0" }
     }
 
     /// Whether table creation uses IF NOT EXISTS.
@@ -168,6 +164,12 @@ pub trait SqlDialect: Send + Sync + 'static {
     /// Given an operand expression `op` (e.g. `"tickets"."id"`) and a bound parameter placeholder `param`,
     /// renders the dialect-specific SQL test.
     fn render_in_list(&self, op: &str, param: &str) -> String;
+
+    /// Type-aware variant of [`Self::render_in_list`] used when `op` may be a computed
+    /// expression without column affinity (e.g. SQLite `Decimal`/`Float` via `json_each`).
+    fn render_in_list_typed(&self, op: &str, param: &str, _elem_ty: Option<AttrType>) -> String {
+        self.render_in_list(op, param)
+    }
 
     /// Cast a bound list parameter so its elements compare as the column type.
     fn cast_list_param(&self, _ty: AttrType, placeholder: &str) -> String {
@@ -226,6 +228,77 @@ pub trait SqlDialect: Send + Sync + 'static {
     fn null_order(&self, _descending: bool) -> &'static str {
         ""
     }
+
+    /// Render character-count string length (`char_length(x)` on Postgres, `length(x)` on SQLite).
+    fn render_string_length(&self, arg: &str) -> String {
+        format!("length({arg})")
+    }
+
+    /// Render array element count (`jsonb_array_length(x)` on Postgres, `json_array_length(x)` on SQLite).
+    fn render_array_length(&self, arg: &str) -> String {
+        format!("json_array_length({arg})")
+    }
+
+    /// Render whitespace trim stripping all whitespace (spaces, tabs, CR, LF, etc.) on every backend.
+    fn render_trim(&self, arg: &str) -> String {
+        format!("trim({arg})")
+    }
+
+    /// Render null-safe inequality (`IS DISTINCT FROM` on Postgres, `IS NOT` on SQLite).
+    fn render_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS DISTINCT FROM {rhs})")
+    }
+
+    /// Render null-safe equality (`IS NOT DISTINCT FROM` on Postgres, `IS` on SQLite).
+    fn render_not_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS NOT DISTINCT FROM {rhs})")
+    }
+
+    /// Render null-skipping `string_join(sep, items...)`.
+    fn render_string_join(&self, sep: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            format!("concat_ws({sep})")
+        } else {
+            format!("concat_ws({sep}, {})", items.join(", "))
+        }
+    }
+
+    /// Render a text match whose needle is a dynamic expression (not a compile-time string literal).
+    fn render_dynamic_text_match(
+        &self,
+        op: &str,
+        needle: &str,
+        kind: TextMatch,
+        case_insensitive: bool,
+    ) -> String;
+
+    /// Preserves case-insensitive (`CiString`) collation/type across scalar functions,
+    /// `COALESCE`, `CASE`, and string concatenation.
+    fn collate_ci(&self, expr: &str) -> String {
+        expr.to_string()
+    }
+
+    /// Normalizes a `UtcDatetime` SQL expression to microsecond precision when comparing
+    /// values of mixed precisions (e.g. `Second` vs `now()`'s `Microsecond`).
+    fn normalize_utc_datetime(&self, expr: &str) -> String {
+        expr.to_string()
+    }
+
+    /// Renders `op IN array_expr` where `array_expr` is a dynamic array expression (e.g. an array column).
+    fn render_in_array_expr(
+        &self,
+        op: &str,
+        array_expr: &str,
+        elem_ty: Option<AttrType>,
+    ) -> String {
+        let elem = match elem_ty {
+            Some(ty) => self.cast_expression(ty, "__e"),
+            None => "__e".to_string(),
+        };
+        format!(
+            "(SELECT CASE WHEN __r IS NULL THEN NULL WHEN jsonb_array_length(__r) = 0 THEN FALSE ELSE __l IN (SELECT {elem} FROM jsonb_array_elements_text(__r) AS __e) END FROM (SELECT ({op}) AS __l, ({array_expr}) AS __r) AS __t)"
+        )
+    }
 }
 
 /// How a read loads aggregates over a relationship, as ash_sql's `:lateral` and
@@ -239,6 +312,14 @@ pub enum AggregateStrategy {
     /// `LEFT JOIN (SELECT key, … GROUP BY key) ON key = record.key`: computed for every key
     /// at once, as AshSqlite does, where there are no lateral joins.
     Grouped,
+}
+
+fn sqlite_json_each_value(elem_ty: Option<AttrType>) -> &'static str {
+    match elem_ty {
+        Some(AttrType::Decimal) => "CAST(value AS NUMERIC)",
+        Some(AttrType::Float) => "CAST(value AS REAL)",
+        _ => "value",
+    }
 }
 
 /// Dialect implementation for SQLite.
@@ -265,12 +346,18 @@ impl SqlDialect for SqliteDialect {
     }
 
     fn render_has(&self, op: &str, param: &str) -> String {
-        format!("EXISTS (SELECT 1 FROM json_each({op}) WHERE json_each.value = {param})")
+        format!(
+            "(SELECT CASE WHEN __a IS NULL OR __b IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(__a) WHERE json_each.value = __b) END FROM (SELECT ({op}) AS __a, ({param}) AS __b))"
+        )
     }
 
     // SQLite sorts nulls first ascending.
     fn null_order(&self, descending: bool) -> &'static str {
-        if descending { " NULLS FIRST" } else { " NULLS LAST" }
+        if descending {
+            " NULLS FIRST"
+        } else {
+            " NULLS LAST"
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -308,27 +395,17 @@ impl SqlDialect for SqliteDialect {
         }
     }
 
-    fn upsert_clause(&self, identity: &IdentityDef, columns: &[&str], update_fields: &[String]) -> String {
+    fn upsert_clause(&self, identity: &IdentityDef, columns: &[&str], assignments: &str) -> String {
         let key_cols = columns
             .iter()
             .map(|k| self.quote_identifier(k))
             .collect::<Vec<_>>()
             .join(", ");
-        // A partial unique index only matches a conflict target that repeats its predicate.
         let target = match identity.predicate {
             Some(predicate) => format!("({key_cols}) WHERE {predicate}"),
             None => format!("({key_cols})"),
         };
-        if update_fields.is_empty() {
-            format!("ON CONFLICT {target} DO NOTHING")
-        } else {
-            let set_clauses = update_fields
-                .iter()
-                .map(|f| format!("{} = excluded.{}", self.quote_identifier(f), self.quote_identifier(f)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("ON CONFLICT {target} DO UPDATE SET {set_clauses}")
-        }
+        format!("ON CONFLICT {target} DO UPDATE SET {assignments}")
     }
 
     fn supports_returning(&self) -> bool {
@@ -347,15 +424,16 @@ impl SqlDialect for SqliteDialect {
     }
 
     fn boolean_literal(&self, val: bool) -> &'static str {
-        if val {
-            "1"
-        } else {
-            "0"
-        }
+        if val { "1" } else { "0" }
     }
 
     fn render_in_list(&self, op: &str, param: &str) -> String {
         format!("{op} IN (SELECT value FROM json_each({param}))")
+    }
+
+    fn render_in_list_typed(&self, op: &str, param: &str, elem_ty: Option<AttrType>) -> String {
+        let val = sqlite_json_each_value(elem_ty);
+        format!("{op} IN (SELECT {val} FROM json_each({param}))")
     }
 
     /// `GLOB` is case-sensitive. `LIKE` ignores case, but only for ASCII letters.
@@ -372,6 +450,121 @@ impl SqlDialect for SqliteDialect {
             format!("{op} LIKE {pattern} ESCAPE '\\'")
         } else {
             format!("{op} GLOB {pattern}")
+        }
+    }
+
+    fn cast_param(&self, ty: AttrType, placeholder: &str) -> String {
+        match ty {
+            AttrType::CiString => format!("({placeholder} COLLATE NOCASE)"),
+            AttrType::Decimal => format!("CAST({placeholder} AS NUMERIC)"),
+            AttrType::Float => format!("CAST({placeholder} AS REAL)"),
+            _ => placeholder.to_string(),
+        }
+    }
+
+    fn cast_expression(&self, ty: AttrType, expression: &str) -> String {
+        if ty == AttrType::CiString {
+            return format!("(CAST({expression} AS TEXT) COLLATE NOCASE)");
+        }
+        let target = match ty {
+            AttrType::Integer | AttrType::Boolean => "INTEGER",
+            AttrType::Decimal => "NUMERIC",
+            AttrType::Float => "REAL",
+            AttrType::Binary => "BLOB",
+            _ => "TEXT",
+        };
+        format!("CAST({expression} AS {target})")
+    }
+
+    fn render_string_length(&self, arg: &str) -> String {
+        format!("length({arg})")
+    }
+
+    fn render_array_length(&self, arg: &str) -> String {
+        format!("json_array_length({arg})")
+    }
+
+    fn render_trim(&self, arg: &str) -> String {
+        format!("trim({arg}, ' ' || char(9) || char(10) || char(11) || char(12) || char(13))")
+    }
+
+    fn render_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS NOT {rhs})")
+    }
+
+    fn render_not_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS {rhs})")
+    }
+
+    fn render_string_join(&self, sep: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            return format!(
+                "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE '' END FROM (SELECT ({sep}) AS __s))"
+            );
+        }
+        // Bind `sep` first, then each item in compilation order so positional `?` placeholders match.
+        let mut from_cols = Vec::with_capacity(items.len() + 1);
+        from_cols.push(format!("({sep}) AS __s"));
+        let mut prefixed = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            from_cols.push(format!("({item}) AS __i{i}"));
+            prefixed.push(format!("COALESCE(__s || __i{i}, '')"));
+        }
+        format!(
+            "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE substr({}, length(__s) + 1) END FROM (SELECT {}))",
+            prefixed.join(" || "),
+            from_cols.join(", ")
+        )
+    }
+
+    fn collate_ci(&self, expr: &str) -> String {
+        format!("({expr} COLLATE NOCASE)")
+    }
+
+    fn normalize_utc_datetime(&self, expr: &str) -> String {
+        format!(
+            "(SELECT CASE WHEN __d IS NULL THEN NULL WHEN length(__d) = 20 THEN substr(__d, 1, 19) || '.000000Z' WHEN length(__d) = 24 THEN substr(__d, 1, 23) || '000Z' ELSE __d END FROM (SELECT ({expr}) AS __d))"
+        )
+    }
+
+    fn render_in_array_expr(
+        &self,
+        op: &str,
+        array_expr: &str,
+        elem_ty: Option<AttrType>,
+    ) -> String {
+        let lhs = if elem_ty == Some(AttrType::CiString) {
+            "(__l COLLATE NOCASE)"
+        } else {
+            "__l"
+        };
+        let val = sqlite_json_each_value(elem_ty);
+        format!(
+            "(SELECT CASE WHEN __r IS NULL THEN NULL WHEN json_array_length(__r) = 0 THEN 0 ELSE {lhs} IN (SELECT {val} FROM json_each(__r)) END FROM (SELECT ({op}) AS __l, ({array_expr}) AS __r))"
+        )
+    }
+
+    fn render_dynamic_text_match(
+        &self,
+        op: &str,
+        needle: &str,
+        kind: TextMatch,
+        case_insensitive: bool,
+    ) -> String {
+        let (a, b) = if case_insensitive {
+            (format!("lower({op})"), format!("lower({needle})"))
+        } else {
+            (op.to_string(), needle.to_string())
+        };
+        match kind {
+            TextMatch::Contains => format!("(instr({a}, {b}) > 0)"),
+            TextMatch::StartsWith => format!(
+                "(SELECT substr(__a, 1, length(__b)) = __b FROM (SELECT ({a}) AS __a, ({b}) AS __b))"
+            ),
+            TextMatch::EndsWith => format!(
+                "(SELECT CASE WHEN __a IS NULL OR __b IS NULL THEN NULL WHEN length(__b) = 0 THEN 1 ELSE substr(__a, length(__a) - length(__b) + 1) = __b END FROM (SELECT ({a}) AS __a, ({b}) AS __b))"
+            ),
+            TextMatch::Like => format!("({op} LIKE {needle} ESCAPE '\\')"),
         }
     }
 }
@@ -432,38 +625,25 @@ impl SqlDialect for PostgresDialect {
             AttrType::Binary => "BYTEA".to_string(),
             AttrType::Inet => "INET".to_string(),
             AttrType::Vector { dimensions } => format!("VECTOR({dimensions})"),
-            AttrType::Map | AttrType::Array { .. } | AttrType::Embedded(_) | AttrType::TypedMap { .. } | AttrType::Union { .. } => "JSONB".to_string(),
+            AttrType::Map
+            | AttrType::Array { .. }
+            | AttrType::Embedded(_)
+            | AttrType::TypedMap { .. }
+            | AttrType::Union { .. } => "JSONB".to_string(),
         }
     }
 
-    fn upsert_clause(&self, identity: &IdentityDef, columns: &[&str], update_fields: &[String]) -> String {
+    fn upsert_clause(&self, identity: &IdentityDef, columns: &[&str], assignments: &str) -> String {
         let key_cols = columns
             .iter()
             .map(|k| self.quote_identifier(k))
             .collect::<Vec<_>>()
             .join(", ");
-        // A partial unique index only matches a conflict target that repeats its predicate.
         let target = match identity.predicate {
             Some(predicate) => format!("({key_cols}) WHERE {predicate}"),
             None => format!("({key_cols})"),
         };
-        // `DO NOTHING` returns no row for an existing record, so with nothing to update
-        // we rewrite a key column to itself and `RETURNING *` still yields the record.
-        let fields: Vec<&str> = if update_fields.is_empty() {
-            columns.iter().take(1).copied().collect()
-        } else {
-            update_fields.iter().map(String::as_str).collect()
-        };
-        if fields.is_empty() {
-            format!("ON CONFLICT {target} DO NOTHING")
-        } else {
-            let set_clauses = fields
-                .iter()
-                .map(|f| format!("{} = EXCLUDED.{}", self.quote_identifier(f), self.quote_identifier(f)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("ON CONFLICT {target} DO UPDATE SET {set_clauses}")
-        }
+        format!("ON CONFLICT {target} DO UPDATE SET {assignments}")
     }
 
     fn supports_returning(&self) -> bool {
@@ -475,11 +655,7 @@ impl SqlDialect for PostgresDialect {
     }
 
     fn boolean_literal(&self, val: bool) -> &'static str {
-        if val {
-            "TRUE"
-        } else {
-            "FALSE"
-        }
+        if val { "TRUE" } else { "FALSE" }
     }
 
     fn render_in_list(&self, op: &str, param: &str) -> String {
@@ -509,6 +685,7 @@ impl SqlDialect for PostgresDialect {
             AttrType::Float => format!("{placeholder}::float8[]"),
             AttrType::Date => format!("{placeholder}::date[]"),
             AttrType::CiString => format!("{placeholder}::citext[]"),
+            AttrType::Inet => format!("{placeholder}::inet[]"),
             _ => placeholder.to_string(),
         }
     }
@@ -524,6 +701,68 @@ impl SqlDialect for PostgresDialect {
 
     fn binary_literal(&self, encoded: &str) -> String {
         format!("decode('{}', 'base64')", encoded.replace('\'', "''"))
+    }
+
+    fn render_string_length(&self, arg: &str) -> String {
+        format!("char_length({arg})")
+    }
+
+    fn render_array_length(&self, arg: &str) -> String {
+        format!("jsonb_array_length({arg})")
+    }
+
+    fn render_trim(&self, arg: &str) -> String {
+        format!("REGEXP_REPLACE(REGEXP_REPLACE({arg}, E'\\\\s+$', ''), E'^\\\\s+', '')")
+    }
+
+    fn render_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS DISTINCT FROM {rhs})")
+    }
+
+    fn render_not_distinct_from(&self, lhs: &str, rhs: &str) -> String {
+        format!("({lhs} IS NOT DISTINCT FROM {rhs})")
+    }
+
+    fn render_string_join(&self, sep: &str, items: &[String]) -> String {
+        if items.is_empty() {
+            format!("concat_ws({sep})")
+        } else {
+            format!("concat_ws({sep}, {})", items.join(", "))
+        }
+    }
+
+    fn collate_ci(&self, expr: &str) -> String {
+        format!("CAST({expr} AS CITEXT)")
+    }
+
+    fn render_dynamic_text_match(
+        &self,
+        op: &str,
+        needle: &str,
+        kind: TextMatch,
+        case_insensitive: bool,
+    ) -> String {
+        let (a, b) = if case_insensitive {
+            (format!("lower({op})"), format!("lower({needle})"))
+        } else {
+            (op.to_string(), needle.to_string())
+        };
+        match kind {
+            TextMatch::Contains => format!("(strpos({a}, {b}) > 0)"),
+            TextMatch::StartsWith => format!(
+                "(SELECT left(__a, char_length(__b)) = __b FROM (SELECT ({a}) AS __a, ({b}) AS __b) AS __t)"
+            ),
+            TextMatch::EndsWith => format!(
+                "(SELECT right(__a, char_length(__b)) = __b FROM (SELECT ({a}) AS __a, ({b}) AS __b) AS __t)"
+            ),
+            TextMatch::Like => {
+                if case_insensitive {
+                    format!("({op} ILIKE {needle})")
+                } else {
+                    format!("({op} LIKE {needle})")
+                }
+            }
+        }
     }
 }
 

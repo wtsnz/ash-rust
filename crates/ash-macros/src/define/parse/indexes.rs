@@ -108,7 +108,9 @@ fn parse_one_index(input: ParseStream, errors: &mut Vec<Error>) -> Result<IndexS
     {
         return Err(Error::new_spanned(
             first,
-            format!("`include` needs a btree, gist, or spgist index; Postgres has no INCLUDE for `{method}`"),
+            format!(
+                "`include` needs a btree, gist, or spgist index; Postgres has no INCLUDE for `{method}`"
+            ),
         ));
     }
     require_semi(input, errors, "index");
