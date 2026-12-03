@@ -26,7 +26,29 @@ pub fn scope_read(
     arguments: &FieldMap,
     query: CompiledQuery,
 ) -> Result<CompiledQuery> {
-    scope_discovery(resource, action, actor, arguments, query, false)
+    scope_read_with_filled(resource, action, actor, arguments, query, Vec::new())
+}
+
+/// [`scope_read`] combining additional `already_filled` filters (such as pre-compiled
+/// field-policy `readable_condition` filters) whose raw ASTs were already checked for
+/// literal-null comparisons prior to template substitution.
+pub(crate) fn scope_read_with_filled(
+    resource: &ResourceDef,
+    action: &ActionDef,
+    actor: Option<&Actor>,
+    arguments: &FieldMap,
+    query: CompiledQuery,
+    already_filled: Vec<Filter>,
+) -> Result<CompiledQuery> {
+    scope_discovery_with_filled(
+        resource,
+        action,
+        actor,
+        arguments,
+        query,
+        false,
+        already_filled,
+    )
 }
 
 /// Hard cascade discovery includes archived records, retaining all other read rules.
@@ -35,8 +57,20 @@ pub(crate) fn scope_discovery(
     action: &ActionDef,
     actor: Option<&Actor>,
     arguments: &FieldMap,
+    query: CompiledQuery,
+    hard: bool,
+) -> Result<CompiledQuery> {
+    scope_discovery_with_filled(resource, action, actor, arguments, query, hard, Vec::new())
+}
+
+fn scope_discovery_with_filled(
+    resource: &ResourceDef,
+    action: &ActionDef,
+    actor: Option<&Actor>,
+    arguments: &FieldMap,
     mut query: CompiledQuery,
     hard: bool,
+    already_filled: Vec<Filter>,
 ) -> Result<CompiledQuery> {
     let soft_delete = hard
         .then(|| {
@@ -91,20 +125,20 @@ pub(crate) fn scope_discovery(
     }
     filters.push(crate::read_plan::argument_filter(resource, arguments));
     filters.extend(query.filter.take());
-    let policy_env = crate::expr::TemplateEnv::empty()
-        .with_actor(actor)
-        .with_tenant(query.tenant.as_deref())
-        .with_context(&query.context)
-        .with_arguments(arguments)
-        .with_argument_defs(action.arguments);
-    let policy_filters: Vec<Filter> = compile_read_filter_with_env(resource, action, &policy_env)?
-        .into_iter()
-        .collect();
+    let policy_env =
+        crate::expr::TemplateEnv::from_parts(actor, query.tenant.as_deref(), &query.context)
+            .with_arguments(arguments)
+            .with_argument_defs(action.arguments);
+    let mut filled_filters: Vec<Filter> =
+        compile_read_filter_with_env(resource, action, &policy_env)?
+            .into_iter()
+            .collect();
+    filled_filters.extend(already_filled);
     let planned = crate::read_plan::plan_filter_with_filled(
         resource,
         &policy_env,
         crate::TrustedExpr::Filter(Filter::and(filters)),
-        policy_filters,
+        filled_filters,
     )?;
     let filter = if planned.is_true() {
         None
@@ -157,9 +191,22 @@ pub fn record_visible(
     tenant: Option<&str>,
     record: &FieldMap,
 ) -> bool {
+    let empty = FieldMap::new();
+    record_visible_with_context(resource, actor, tenant, &empty, record)
+}
+
+/// [`record_visible`] with request context metadata (`^context(...)`).
+pub(crate) fn record_visible_with_context(
+    resource: &ResourceDef,
+    actor: Option<&Actor>,
+    tenant: Option<&str>,
+    context: &FieldMap,
+    record: &FieldMap,
+) -> bool {
     let read = resource.default_read();
     let query = CompiledQuery {
         tenant: tenant.map(str::to_string),
+        context: context.clone(),
         ..CompiledQuery::default()
     };
     match scope_read(resource, read, actor, &FieldMap::new(), query) {

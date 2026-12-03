@@ -120,10 +120,11 @@ impl CommittedEvent {
         {
             return Ok(None);
         }
-        if !crate::record_visible(
+        if !crate::engine::record_visible_with_context(
             self.resource,
             reader.context.authorization_actor(),
             reader.context.tenant(),
+            reader.context.metadata(),
             &self.record,
         ) {
             return Ok(None);
@@ -173,10 +174,11 @@ impl CommittedEvent {
             .previous
             .as_ref()
             .filter(|fields| {
-                crate::record_visible(
+                crate::engine::record_visible_with_context(
                     self.resource,
                     ctx.authorization_actor(),
                     ctx.tenant(),
+                    ctx.metadata(),
                     fields,
                 )
             })
@@ -247,15 +249,16 @@ impl<D> Context<D> {
             &FieldMap::new(),
             crate::CompiledQuery {
                 tenant: self.tenant().map(str::to_owned),
+                context: self.metadata().clone(),
                 ..Default::default()
             },
         )?;
+        let env = self.template_env();
         let filter = filter
             .map(|filter| {
-                crate::plan_filter(
+                crate::plan_filter_with_env(
                     resource,
-                    self.authorization_actor(),
-                    self.tenant(),
+                    &env,
                     crate::TrustedExpr::Filter(filter.into_filter()),
                 )
             })
@@ -264,7 +267,7 @@ impl<D> Context<D> {
             predicate.validate_snapshot(resource)?;
         }
         Ok(EventReader {
-            context: self.identity_context(),
+            context: self.reader_context(),
             resource,
             predicate: filter,
             selection: None,

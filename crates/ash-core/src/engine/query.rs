@@ -288,6 +288,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                 row.insert(name.clone(), value);
             }
         }
+        let presenter = this.ctx.presenter(&R::DEF)?;
         let mut records = Vec::with_capacity(rows.len());
         let mut keysets = Vec::new();
         for row in rows {
@@ -300,7 +301,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                     &row,
                 )?);
             }
-            let mut fields = this.ctx.present_fields(&R::DEF, row.into())?;
+            let mut fields = presenter.present_fields(row.into())?;
             for operand in &operands {
                 fields.remove(*operand);
             }

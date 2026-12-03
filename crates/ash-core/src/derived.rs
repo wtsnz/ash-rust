@@ -87,7 +87,9 @@ pub fn calculation_visible_with_env(
                 .attribute(&dependency)
                 .expect("validated dependency");
             let value = row.get(&dependency).cloned().unwrap_or(Value::Null);
-            if crate::presentation::project_value(attribute.ty, env.actor, value)?.has_forbidden() {
+            if crate::presentation::project_value_with_env(attribute.ty, env, value)?
+                .has_forbidden()
+            {
                 return Ok(false);
             }
         }
@@ -130,5 +132,240 @@ pub fn apply_calculation_with_env(
         Value::Null
     };
     row.insert(projected_name(name), projected);
+    Ok(())
+}
+
+/// A calculation pre-resolved once per query (dependencies validated, templates filled with
+/// query-anchored `now()`, and visibility filter compiled) so multi-row reads only evaluate
+/// the expression per row.
+pub struct PreparedCalculation<'a> {
+    resource: &'a ResourceDef,
+    name: &'static str,
+    projected_name: String,
+    trusted: bool,
+    visibility: Option<crate::Filter>,
+    body: PreparedCalcBody,
+    env: TemplateEnv<'a>,
+}
+
+enum PreparedCalcBody {
+    Missing,
+    Expr {
+        expr: std::borrow::Cow<'static, crate::Expr>,
+        siblings: Vec<PreparedSibling>,
+    },
+    Custom {
+        callback: fn(&FieldMap) -> Result<Value>,
+        dependencies: Vec<String>,
+        composite_deps: Vec<(String, crate::AttrType)>,
+    },
+}
+
+struct PreparedSibling {
+    name: &'static str,
+    body: PreparedSiblingBody,
+}
+
+enum PreparedSiblingBody {
+    Expr(std::borrow::Cow<'static, crate::Expr>),
+    Custom {
+        callback: fn(&FieldMap) -> Result<Value>,
+        dependencies: Vec<String>,
+    },
+}
+
+impl<'a> PreparedCalculation<'a> {
+    /// Pre-resolves calculation `name` on `resource` using `env` (caller should anchor `now`
+    /// once per query on `env`).
+    pub fn prepare(
+        resource: &'a ResourceDef,
+        env: TemplateEnv<'a>,
+        name: &str,
+        trusted: bool,
+    ) -> Result<Self> {
+        let Some(calc) = resource.calculation(name) else {
+            return Ok(Self {
+                resource,
+                name: "",
+                projected_name: projected_name(name),
+                trusted,
+                visibility: None,
+                body: PreparedCalcBody::Missing,
+                env,
+            });
+        };
+        let visibility = crate::policy::field_read_condition_with_env(resource, calc.name, &env)?;
+        let dependencies = calc.validate_dependencies(resource)?;
+        let body = match calc.source {
+            crate::CalculationSource::Custom(callback) => {
+                let mut composite_deps = Vec::new();
+                if !calc.declassify {
+                    for dep in &dependencies {
+                        let attr = resource.attribute(dep).expect("validated dependency");
+                        if crate::presentation::is_composite_attr_type(attr.ty) {
+                            composite_deps.push((dep.clone(), attr.ty));
+                        }
+                    }
+                }
+                PreparedCalcBody::Custom {
+                    callback,
+                    dependencies,
+                    composite_deps,
+                }
+            }
+            crate::CalculationSource::Expr(src) => {
+                let mut visiting = vec![calc.name];
+                let mut siblings = Vec::new();
+                // Sibling calculations inherit actor/tenant/context/now, NOT outer calculation args.
+                let sibling_env = TemplateEnv::from_parts(env.actor, env.tenant, env.context);
+                let sibling_env = match env.now.clone() {
+                    Some(now) => sibling_env.with_now(now),
+                    None => sibling_env,
+                };
+                for dep in &dependencies {
+                    if let Some(dep_calc) = resource.calculation(dep) {
+                        prepare_sibling(
+                            resource,
+                            dep_calc,
+                            &sibling_env,
+                            &mut visiting,
+                            &mut siblings,
+                        )?;
+                    }
+                }
+                let calc_env = env.clone().with_argument_defs(calc.arguments);
+                let resolved = src.resolve(&calc_env)?;
+                PreparedCalcBody::Expr {
+                    expr: resolved,
+                    siblings,
+                }
+            }
+        };
+        Ok(Self {
+            resource,
+            name: calc.name,
+            projected_name: projected_name(calc.name),
+            trusted,
+            visibility,
+            body,
+            env,
+        })
+    }
+
+    /// Evaluates this prepared calculation against `row` using `host` (e.g. `MemoryHost` or
+    /// `RecordHost`) and writes both its raw and reader-projected values onto `row`.
+    pub fn apply(&self, row: &mut FieldMap, host: &dyn crate::EvalHost) -> Result<()> {
+        if matches!(self.body, PreparedCalcBody::Missing) {
+            return Ok(());
+        }
+        let mut visible = self
+            .visibility
+            .as_ref()
+            .is_none_or(|cond| cond.matches_on(self.resource, row));
+        if visible && let PreparedCalcBody::Custom { composite_deps, .. } = &self.body {
+            for (dep, ty) in composite_deps {
+                let value = row.get(dep).cloned().unwrap_or(Value::Null);
+                if crate::presentation::project_value_with_env(*ty, &self.env, value)?
+                    .has_forbidden()
+                {
+                    visible = false;
+                    break;
+                }
+            }
+        }
+        if self.trusted || visible {
+            let value = match &self.body {
+                PreparedCalcBody::Missing => unreachable!(),
+                PreparedCalcBody::Custom {
+                    callback,
+                    dependencies,
+                    ..
+                } => {
+                    let inputs = dependencies
+                        .iter()
+                        .filter_map(|dep| row.get(dep).map(|value| (dep.clone(), value.clone())))
+                        .collect();
+                    callback(&inputs)?
+                }
+                PreparedCalcBody::Expr { expr, siblings } => {
+                    for sibling in siblings {
+                        if !row.contains_key(sibling.name) {
+                            let val = match &sibling.body {
+                                PreparedSiblingBody::Expr(expr) => crate::eval_expr(
+                                    expr,
+                                    &crate::EvalContext::new(self.resource, row, host),
+                                )?,
+                                PreparedSiblingBody::Custom {
+                                    callback,
+                                    dependencies,
+                                } => {
+                                    let inputs = dependencies
+                                        .iter()
+                                        .filter_map(|dep| {
+                                            row.get(dep).map(|value| (dep.clone(), value.clone()))
+                                        })
+                                        .collect();
+                                    callback(&inputs)?
+                                }
+                            };
+                            row.insert(sibling.name.to_string(), val);
+                        }
+                    }
+                    crate::eval_expr(expr, &crate::EvalContext::new(self.resource, row, host))?
+                }
+            };
+            row.insert(self.name.to_string(), value);
+        } else {
+            row.insert(self.name.to_string(), Value::Null);
+        }
+        let projected = if visible {
+            row.get(self.name).cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        row.insert(self.projected_name.clone(), projected);
+        Ok(())
+    }
+}
+
+fn prepare_sibling(
+    resource: &ResourceDef,
+    calc: &crate::CalculationDef,
+    env: &TemplateEnv<'_>,
+    visiting: &mut Vec<&'static str>,
+    out: &mut Vec<PreparedSibling>,
+) -> Result<()> {
+    if visiting.contains(&calc.name) {
+        return Err(crate::Error::Invalid(format!(
+            "cyclic calculation reference `{}` on {}",
+            calc.name, resource.name
+        )));
+    }
+    if out.iter().any(|existing| existing.name == calc.name) {
+        return Ok(());
+    }
+    visiting.push(calc.name);
+    let dependencies = calc.validate_dependencies(resource)?;
+    let body = match calc.source {
+        crate::CalculationSource::Custom(callback) => PreparedSiblingBody::Custom {
+            callback,
+            dependencies,
+        },
+        crate::CalculationSource::Expr(src) => {
+            for dep in &dependencies {
+                if let Some(dep_calc) = resource.calculation(dep) {
+                    prepare_sibling(resource, dep_calc, env, visiting, out)?;
+                }
+            }
+            let calc_env = env.clone().with_argument_defs(calc.arguments);
+            let resolved = src.resolve(&calc_env)?;
+            PreparedSiblingBody::Expr(resolved)
+        }
+    };
+    visiting.pop();
+    out.push(PreparedSibling {
+        name: calc.name,
+        body,
+    });
     Ok(())
 }

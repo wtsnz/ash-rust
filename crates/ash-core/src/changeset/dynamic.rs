@@ -323,10 +323,7 @@ impl DynamicChangeset {
         // back, though: a typed record read by that actor holds a redacted null there, not
         // the stored value.
         let existing = changeset.existing.as_ref();
-        let fp_env = crate::TemplateEnv::empty()
-            .with_actor(ctx.authorization_actor())
-            .with_tenant(ctx.tenant())
-            .with_context(ctx.metadata());
+        let fp_env = ctx.template_env();
         for fp in resource.field_policies {
             if !accepted.contains_key(fp.field)
                 && !crate::policy::eval_policy_effects_with_env(
@@ -530,10 +527,8 @@ impl DynamicChangeset {
     /// update or destroy, as in Ash, or the new record for a create.
     pub(crate) fn authorize<D>(&self, ctx: &Context<D>) -> Result<()> {
         let record = self.existing.as_ref().unwrap_or(&self.fields);
-        let env = crate::TemplateEnv::empty()
-            .with_actor(ctx.authorization_actor())
-            .with_tenant(ctx.tenant())
-            .with_context(ctx.metadata())
+        let env = ctx
+            .template_env()
             .with_arguments(&self.arguments)
             .with_argument_defs(self.action.arguments);
         authorize_write_with_env(self.resource, self.action, &env, Some(record))
@@ -978,6 +973,7 @@ impl DynamicChangeset {
                         identity,
                         fields,
                         update_fields,
+                        &self.arguments,
                     )?;
                     ctx.raw_data().upsert(&plan).await
                 }
@@ -1004,6 +1000,7 @@ impl DynamicChangeset {
                     id,
                     &existing,
                     fields,
+                    &self.arguments,
                     cascade,
                 )
                 .await

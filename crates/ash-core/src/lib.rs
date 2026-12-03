@@ -97,7 +97,8 @@ pub use expr::{
     StaticExpr, Template, TemplateEnv, Traversal, TrustLevel, UnaryOp, apply_named,
     apply_named_with_args, apply_named_with_env, bind_and_type, bind_expr, bind_filled_and_type,
     bind_filled_expr, check_literal_null_eq, compare_expr_values, eval_expr, fill_template,
-    promote_numeric_types, synth_type, typecheck_expr, unify_branch_types,
+    promote_numeric_types, strong_lit_type, synth_type, typecheck_expr, unify_branch_types,
+    unify_expr_types,
 };
 pub use extension::ResourceExtension;
 pub use filter::{Filter, like_matches, text_matches};
@@ -114,10 +115,10 @@ pub use policy::{
     redact_fields,
 };
 pub use policy::{field_read_condition, field_read_condition_with_env};
-pub use presentation::{PresentedValue, RawRecord, RelationshipSource, View};
+pub use presentation::{PresentedValue, Presenter, RawRecord, RelationshipSource, View};
 pub use read_plan::{
-    ClientExpr, TrustedExpr, plan_client_sort, plan_filter, related_read_filter,
-    related_read_filter_with_context,
+    ClientExpr, TrustedExpr, plan_client_sort, plan_client_sort_with_env, plan_filled_filter,
+    plan_filter, plan_filter_with_env, related_read_filter, related_read_filter_with_context,
 };
 pub use registry::{BoxFuture, DataLayerRegistry, DynDataLayer, DynSchemaSupport, StoreRegistry};
 pub use rel::Rel;

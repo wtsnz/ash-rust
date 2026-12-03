@@ -19,7 +19,10 @@ pub use bind::{
 pub use eval::{EvalContext, EvalHost, RecordHost, SnapshotHost, compare_expr_values, eval_expr};
 pub use source::{ExprSource, StaticExpr};
 pub use template::{FillReport, TemplateEnv, fill_template};
-pub use typecheck::{promote_numeric_types, synth_type, typecheck_expr, unify_branch_types};
+pub use typecheck::{
+    promote_numeric_types, strong_lit_type, synth_type, typecheck_expr, unify_branch_types,
+    unify_expr_types,
+};
 
 use crate::error::{Error, Result};
 use crate::resource::{AttrType, ResourceDef};
@@ -226,8 +229,7 @@ fn apply_named_inner(
                 callback(&inputs)
             }
             CalculationSource::Expr(src) => {
-                check_literal_null_eq(&src.get().expr)?;
-                // Sibling calculations inherit actor/tenant/context from `env`, but NOT
+                // Sibling calculations inherit actor/tenant/context/now from `env`, but NOT
                 // the outer calculation's arguments.
                 let empty_args = FieldMap::new();
                 let sibling_env = TemplateEnv {

@@ -210,10 +210,7 @@ impl<D> Context<D> {
             after,
         )
         .ok_or_else(invalid)?;
-        let env = crate::expr::TemplateEnv::empty()
-            .with_actor(self.authorization_actor())
-            .with_tenant(self.tenant())
-            .with_context(self.metadata());
+        let env = self.template_env();
         crate::read_plan::plan_filled_filter(resource, &env, filter).map(crate::Filter::keyset)
     }
 }

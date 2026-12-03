@@ -316,10 +316,7 @@ async fn read_visible<D: DataLayer>(
                 by_id,
                 ctx.tenant().map(str::to_owned),
             )?;
-            let env = crate::TemplateEnv::empty()
-                .with_actor(ctx.authorization_actor())
-                .with_tenant(tenant.as_deref())
-                .with_context(ctx.metadata());
+            let env = ctx.template_env().with_tenant(tenant.as_deref());
             let planned = crate::read_plan::plan_filter_with_filled(
                 resource,
                 &env,
@@ -331,10 +328,7 @@ async fn read_visible<D: DataLayer>(
         None => {
             let (filter, tenant) =
                 crate::pipeline::visible_scope(resource, by_id, ctx.tenant().map(str::to_owned))?;
-            let env = crate::TemplateEnv::empty()
-                .with_actor(ctx.authorization_actor())
-                .with_tenant(tenant.as_deref())
-                .with_context(ctx.metadata());
+            let env = ctx.template_env().with_tenant(tenant.as_deref());
             let filter = filter
                 .map(|filter| {
                     crate::read_plan::plan_filter_with_filled(

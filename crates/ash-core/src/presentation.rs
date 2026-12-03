@@ -1,8 +1,11 @@
 //! Reader-specific records. Only core can construct a view from engine data.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use crate::{AttrType, Context, FieldMap, RelationshipDef, Resource, ResourceDef, Result, Value};
+use crate::{
+    AttrType, Context, FieldMap, Filter, RelationshipDef, Resource, ResourceDef, Result, Value,
+};
 
 /// A hook or persistence record. It deliberately does not implement `Serialize`.
 /// Trusted callbacks can inspect and change its fields before core presents it.
@@ -104,7 +107,28 @@ pub struct View {
     nested: HashMap<String, PresentedValue>,
     relationship_keys: FieldMap,
     metadata: FieldMap,
-    reader: Option<std::sync::Arc<crate::Actor>>,
+    reader_env: Option<Arc<ReaderEnv>>,
+}
+
+#[derive(Clone)]
+struct ReaderEnv {
+    actor: Option<crate::Actor>,
+    tenant: Option<String>,
+    context: FieldMap,
+}
+
+impl ReaderEnv {
+    fn from_env(env: &crate::TemplateEnv<'_>) -> Self {
+        Self {
+            actor: env.actor.cloned(),
+            tenant: env.tenant.map(str::to_owned),
+            context: env.context.clone(),
+        }
+    }
+
+    fn as_template_env(&self) -> crate::TemplateEnv<'_> {
+        crate::TemplateEnv::from_parts(self.actor.as_ref(), self.tenant.as_deref(), &self.context)
+    }
 }
 
 #[derive(Clone)]
@@ -187,8 +211,12 @@ impl View {
     /// Present explicitly declared hook metadata for this View's reader. Metadata
     /// has its own type, and may itself contain protected embedded resources.
     pub fn metadata(&self, definition: &crate::MetadataDef) -> Result<Option<PresentedValue>> {
+        let env = match self.reader_env.as_deref() {
+            Some(reader) => reader.as_template_env(),
+            None => crate::TemplateEnv::empty(),
+        };
         crate::get_metadata(&self.metadata, definition.name)
-            .map(|value| project_value(definition.ty, self.reader.as_deref(), value.clone()))
+            .map(|value| project_value_with_env(definition.ty, &env, value.clone()))
             .transpose()
     }
 
@@ -282,7 +310,237 @@ impl serde::Serialize for View {
     }
 }
 
+struct CompiledCalcPolicy {
+    condition: Option<Filter>,
+    composite_deps: Vec<(String, AttrType)>,
+}
+
+/// Pre-compiled field-policy presenter for a batch of records on one resource.
+/// Compiles `resource.field_policies` and anchors `now()` once per batch rather than once
+/// per returned row.
+pub struct Presenter<'a> {
+    resource: &'a ResourceDef,
+    env: crate::TemplateEnv<'a>,
+    reader_env: OnceLock<Arc<ReaderEnv>>,
+    system: bool,
+    sensitive_fields: Vec<&'static str>,
+    field_policies: Vec<(&'static str, Filter)>,
+    calc_policies: Vec<(&'static str, OnceLock<CompiledCalcPolicy>)>,
+}
+
+impl<'a> Presenter<'a> {
+    fn new(resource: &'a ResourceDef, env: crate::TemplateEnv<'a>) -> Result<Self> {
+        let env = env.anchor_now();
+        let system = env.actor.is_some_and(crate::Actor::is_system);
+        let (sensitive_fields, field_policies, calc_policies) = if system {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let sensitive: Vec<_> = resource
+                .attributes
+                .iter()
+                .filter(|attr| resource.sensitive_attribute(attr.name))
+                .map(|attr| attr.name)
+                .collect();
+            let mut policies = Vec::with_capacity(resource.field_policies.len());
+            for fp in resource.field_policies {
+                let filter = crate::policy::effects_to_filter_with_env(resource, fp.checks, &env)?;
+                policies.push((fp.field, filter));
+            }
+            let calcs = resource
+                .calculations
+                .iter()
+                .map(|calc| (calc.name, OnceLock::new()))
+                .collect();
+            (sensitive, policies, calcs)
+        };
+        Ok(Self {
+            resource,
+            env,
+            reader_env: OnceLock::new(),
+            system,
+            sensitive_fields,
+            field_policies,
+            calc_policies,
+        })
+    }
+
+    pub fn present(&self, record: RawRecord, select: Option<&[String]>) -> Result<View> {
+        self.present_with_shape(record, select, Shape::View)
+    }
+
+    pub(crate) fn present_fields(&self, record: RawRecord) -> Result<FieldMap> {
+        self.present_with_shape(record, None, Shape::Fields)
+            .map(View::into_fields)
+    }
+
+    fn hidden_fields(&self, record: &FieldMap) -> Result<HashSet<String>> {
+        if self.system {
+            return Ok(HashSet::new());
+        }
+        let mut hidden = HashSet::new();
+        for &field in &self.sensitive_fields {
+            hidden.insert(field.to_string());
+        }
+        for (field, filter) in &self.field_policies {
+            if !filter.matches_on(self.resource, record) {
+                hidden.insert((*field).to_string());
+            }
+        }
+        for (calc_name, cell) in &self.calc_policies {
+            if !record.contains_key(*calc_name) {
+                continue;
+            }
+            let compiled = if let Some(cached) = cell.get() {
+                cached
+            } else {
+                let built = compile_calc_policy(self.resource, &self.env, calc_name)?;
+                let _ = cell.set(built);
+                cell.get().expect("just initialized")
+            };
+            let visible = compiled
+                .condition
+                .as_ref()
+                .is_none_or(|cond| cond.matches_on(self.resource, record))
+                && !composite_deps_have_forbidden(&compiled.composite_deps, &self.env, record)?;
+            if !visible {
+                hidden.insert((*calc_name).to_string());
+            }
+        }
+        Ok(hidden)
+    }
+
+    fn shared_reader_env(&self) -> Arc<ReaderEnv> {
+        Arc::clone(
+            self.reader_env
+                .get_or_init(|| Arc::new(ReaderEnv::from_env(&self.env))),
+        )
+    }
+
+    fn present_with_shape(
+        &self,
+        record: RawRecord,
+        select: Option<&[String]>,
+        shape: Shape,
+    ) -> Result<View> {
+        let forbidden = self.hidden_fields(record.fields())?;
+        let mut view = View {
+            forbidden,
+            fields: FieldMap::with_capacity(record.fields.len()),
+            ..View::default()
+        };
+        if shape == Shape::View {
+            view.relationship_keys = self
+                .resource
+                .relationships
+                .iter()
+                .flat_map(RelationshipDef::source_columns)
+                .filter_map(|key| {
+                    record
+                        .fields
+                        .get(key)
+                        .map(|value| (key.to_string(), value.clone()))
+                })
+                .collect();
+            view.metadata = record
+                .fields
+                .iter()
+                .filter(|(key, _)| key.starts_with("__metadata__:"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            view.reader_env = Some(self.shared_reader_env());
+            view.nested = HashMap::with_capacity(record.fields.len());
+        }
+        let fields = crate::derived::into_projected_fields(record.fields);
+        for (name, value) in fields {
+            if select.is_some_and(|fields| !fields.contains(&name)) {
+                continue;
+            }
+            let ty = self
+                .resource
+                .attribute(&name)
+                .map(|field| field.ty)
+                .or_else(|| self.resource.calculation(&name).map(|field| field.ty))
+                .or_else(|| self.resource.aggregate(&name).map(|field| field.ty));
+            let projected = if view.is_forbidden(&name) {
+                PresentedValue::Scalar(Value::Null)
+            } else if let Some(ty) = ty {
+                project(ty, &self.env, value, shape)?
+            } else if let Some(rel) = self.resource.relationship(&name) {
+                project_relationship((rel.destination)(), &self.env, value, shape)?
+            } else {
+                // Hook metadata is available to explicit metadata renderers only.
+                continue;
+            };
+            match shape {
+                Shape::View => {
+                    view.fields.insert(name.clone(), projected.to_value());
+                    view.nested.insert(name, projected);
+                }
+                Shape::Fields => {
+                    view.fields.insert(name, projected.into_value());
+                }
+            }
+        }
+        Ok(view)
+    }
+}
+
+pub(crate) fn is_composite_attr_type(ty: AttrType) -> bool {
+    matches!(
+        ty,
+        AttrType::Embedded(_)
+            | AttrType::Array { .. }
+            | AttrType::TypedMap { .. }
+            | AttrType::Union { .. }
+    )
+}
+
+fn compile_calc_policy(
+    resource: &ResourceDef,
+    env: &crate::TemplateEnv<'_>,
+    calc_name: &str,
+) -> Result<CompiledCalcPolicy> {
+    let condition = crate::policy::field_read_condition_with_env(resource, calc_name, env)?;
+    let mut composite_deps = Vec::new();
+    if let Some(calc) = resource.calculation(calc_name)
+        && calc.is_custom()
+        && !calc.declassify
+    {
+        for dependency in calc.validate_dependencies(resource)? {
+            let attribute = resource
+                .attribute(&dependency)
+                .expect("validated dependency");
+            if is_composite_attr_type(attribute.ty) {
+                composite_deps.push((dependency, attribute.ty));
+            }
+        }
+    }
+    Ok(CompiledCalcPolicy {
+        condition,
+        composite_deps,
+    })
+}
+
+fn composite_deps_have_forbidden(
+    deps: &[(String, AttrType)],
+    env: &crate::TemplateEnv<'_>,
+    record: &FieldMap,
+) -> Result<bool> {
+    for (dep, ty) in deps {
+        let value = record.get(dep).cloned().unwrap_or(Value::Null);
+        if project_value_with_env(*ty, env, value)?.has_forbidden() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl<D> Context<D> {
+    /// Pre-compiles field policies once for presenting a batch of records on `resource`.
+    pub fn presenter<'a>(&'a self, resource: &'a ResourceDef) -> Result<Presenter<'a>> {
+        Presenter::new(resource, self.template_env())
+    }
+
     /// Finish an engine record for this context's reader. Selection happens after
     /// all policies have inspected the intact record.
     pub fn present(
@@ -291,34 +549,12 @@ impl<D> Context<D> {
         record: RawRecord,
         select: Option<&[String]>,
     ) -> Result<View> {
-        let env = crate::TemplateEnv::empty()
-            .with_actor(self.authorization_actor())
-            .with_tenant(self.tenant())
-            .with_context(self.metadata());
-        present(resource, &env, record, select, Shape::View)
-    }
-
-    /// The fields of [`Self::present`]'s View, masked and projected the same way,
-    /// without building the rest of the View.
-    pub(crate) fn present_fields(
-        &self,
-        resource: &ResourceDef,
-        record: RawRecord,
-    ) -> Result<FieldMap> {
-        let env = crate::TemplateEnv::empty()
-            .with_actor(self.authorization_actor())
-            .with_tenant(self.tenant())
-            .with_context(self.metadata());
-        present(resource, &env, record, None, Shape::Fields).map(View::into_fields)
+        self.presenter(resource)?.present(record, select)
     }
 
     /// Present an action's typed result, including resources nested in composites.
     pub fn present_value(&self, ty: AttrType, value: Value) -> Result<PresentedValue> {
-        let env = crate::TemplateEnv::empty()
-            .with_actor(self.authorization_actor())
-            .with_tenant(self.tenant())
-            .with_context(self.metadata());
-        project_value_with_env(ty, &env, value)
+        project_value_with_env(ty, &self.template_env(), value)
     }
 }
 
@@ -329,68 +565,7 @@ fn present(
     select: Option<&[String]>,
     shape: Shape,
 ) -> Result<View> {
-    let forbidden: HashSet<String> =
-        crate::policy::hidden_fields_with_env(resource, env, record.fields())?
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-    let mut view = View {
-        forbidden,
-        fields: FieldMap::with_capacity(record.fields.len()),
-        ..View::default()
-    };
-    if shape == Shape::View {
-        view.relationship_keys = resource
-            .relationships
-            .iter()
-            .flat_map(RelationshipDef::source_columns)
-            .filter_map(|key| {
-                record
-                    .fields
-                    .get(key)
-                    .map(|value| (key.to_string(), value.clone()))
-            })
-            .collect();
-        view.metadata = record
-            .fields
-            .iter()
-            .filter(|(key, _)| key.starts_with("__metadata__:"))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        view.reader = env.actor.cloned().map(std::sync::Arc::new);
-        view.nested = HashMap::with_capacity(record.fields.len());
-    }
-    let fields = crate::derived::into_projected_fields(record.fields);
-    for (name, value) in fields {
-        if select.is_some_and(|fields| !fields.contains(&name)) {
-            continue;
-        }
-        let ty = resource
-            .attribute(&name)
-            .map(|field| field.ty)
-            .or_else(|| resource.calculation(&name).map(|field| field.ty))
-            .or_else(|| resource.aggregate(&name).map(|field| field.ty));
-        let projected = if view.is_forbidden(&name) {
-            PresentedValue::Scalar(Value::Null)
-        } else if let Some(ty) = ty {
-            project(ty, env, value, shape)?
-        } else if let Some(rel) = resource.relationship(&name) {
-            project_relationship((rel.destination)(), env, value, shape)?
-        } else {
-            // Hook metadata is available to explicit metadata renderers only.
-            continue;
-        };
-        match shape {
-            Shape::View => {
-                view.fields.insert(name.clone(), projected.to_value());
-                view.nested.insert(name, projected);
-            }
-            Shape::Fields => {
-                view.fields.insert(name, projected.into_value());
-            }
-        }
-    }
-    Ok(view)
+    Presenter::new(resource, env.clone())?.present_with_shape(record, select, shape)
 }
 
 fn project_relationship(
@@ -407,26 +582,25 @@ fn project_relationship(
             None,
             shape,
         )?)),
-        Value::Array(values) => Ok(PresentedValue::Array(
-            values
-                .into_iter()
-                .map(|value| project_relationship(resource, env, value, shape))
-                .collect::<Result<_>>()?,
-        )),
+        Value::Array(values) => {
+            let presenter = Presenter::new(resource, env.clone())?;
+            Ok(PresentedValue::Array(
+                values
+                    .into_iter()
+                    .map(|value| match value {
+                        Value::Map(fields) => Ok(PresentedValue::Record(
+                            presenter.present_with_shape(fields.into(), None, shape)?,
+                        )),
+                        other => project_relationship(resource, env, other, shape),
+                    })
+                    .collect::<Result<_>>()?,
+            ))
+        }
         value => Ok(PresentedValue::Scalar(value)),
     }
 }
 
-pub(crate) fn project_value(
-    ty: AttrType,
-    actor: Option<&crate::Actor>,
-    value: Value,
-) -> Result<PresentedValue> {
-    let env = crate::TemplateEnv::empty().with_actor(actor);
-    project_value_with_env(ty, &env, value)
-}
-
-fn project_value_with_env(
+pub(crate) fn project_value_with_env(
     ty: AttrType,
     env: &crate::TemplateEnv<'_>,
     value: Value,

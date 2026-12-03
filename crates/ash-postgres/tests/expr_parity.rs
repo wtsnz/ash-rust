@@ -2387,3 +2387,606 @@ async fn review_policy_and_calc_context_regressions() {
         run_policy_and_calc_context_cases("postgres", &pg_rt).await;
     }
 }
+
+// =============================================================================
+// Round 2 Review Regression Tests (R2-B1, R2-B2, R2-S1..S5)
+// =============================================================================
+
+fn r2_profile_secret(fields: &FieldMap) -> ash_core::Result<Value> {
+    Ok(match fields.get("profile") {
+        Some(Value::Map(m)) => m.get("secret").cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    })
+}
+
+pub mod r2_profile {
+    use super::*;
+    resource! {
+        embedded R2Profile {
+            attributes {
+                bio: String;
+                secret: Option<String>;
+            }
+            field_policies {
+                field secret {
+                    authorize_if expr(^tenant == "acme" && ^context(zone) == "us");
+                }
+            }
+            actions {
+                create create {
+                    primary;
+                    accept [bio, secret];
+                }
+            }
+        }
+    }
+}
+
+pub mod r2_child {
+    use super::*;
+    resource! {
+        R2Child {
+            table "expr_parity_r2_children";
+
+            actor {
+                role: Option<String>;
+            }
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                parent_id: Uuid;
+                label: String;
+                public: bool;
+                active: bool;
+            }
+
+            policies {
+                policy action_type(create) | action_type(destroy) {
+                    authorize_if always;
+                }
+                policy action_type(read) {
+                    authorize_if always;
+                }
+            }
+
+            field_policies {
+                // R2-B1: row-dependent field policy on FK column with optional ^actor(role).
+                field parent_id {
+                    authorize_if expr(public == true || ^actor(role) == "admin");
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [id, batch_id, parent_id, label, public, active];
+                }
+                read read { primary; }
+                destroy destroy { primary; }
+            }
+        }
+    }
+}
+
+pub mod r2_parent {
+    use super::r2_child::R2Child;
+    use super::r2_profile::R2Profile;
+    use super::*;
+
+    resource! {
+        R2Parent {
+            table "expr_parity_r2_parents";
+
+            actor {
+                role: String;
+            }
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                code: String;
+                label: String;
+                public: bool;
+                score: Option<i64>;
+                amount: Option<Decimal>;
+                rate: Option<Float>;
+                tags: Option<Vec<String>>;
+                dec_tags: Option<Vec<Decimal>>;
+                flt_tags: Option<Vec<Float>>;
+                profile: Option<R2Profile>;
+            }
+
+            identities {
+                identity unique_code: [code];
+            }
+
+            relationships {
+                has_many children: R2Child [fk: parent_id, on_delete: cascade];
+            }
+
+            calculations {
+                // R2-B2: trusted calculation containing exists(...).
+                has_active_child: bool = exists(children, active == true);
+                // R2-S4: custom calculation depending on embedded attribute with tenant/context policy.
+                embedded_secret: Option<String> [depends_on [profile]] = custom(r2_profile_secret);
+                // R2-S5: now() must be anchored once per query across all returned rows.
+                query_now: UtcDateTimeUsec = now();
+            }
+
+            policies {
+                policy action(create) {
+                    authorize_if always;
+                }
+                policy action(upsert_with_arg) {
+                    authorize_if expr(^arg(passcode) == "allow-upsert");
+                }
+                policy action(destroy_with_arg) {
+                    authorize_if expr(^arg(confirm) == "yes");
+                }
+                policy action(read) {
+                    authorize_if always;
+                }
+                policy action(read_ctx_only) {
+                    authorize_if expr(^context(zone) == "us");
+                }
+            }
+
+            field_policies {
+                // R2-S2: unconditionally hidden Array field for non-hr actors.
+                field tags {
+                    authorize_if actor_attribute_equals(role, "hr");
+                }
+                // R2-S3: row-dependent policy on Decimal field.
+                field amount {
+                    authorize_if expr(public == true);
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [
+                        id, batch_id, code, label, public, score, amount, rate,
+                        tags, dec_tags, flt_tags, profile
+                    ];
+                }
+                create upsert_with_arg {
+                    argument passcode: String;
+                    accept [
+                        id, batch_id, code, label, public, score, amount, rate,
+                        tags, dec_tags, flt_tags, profile
+                    ];
+                }
+                read read { primary; }
+                read read_ctx_only {}
+                destroy destroy_with_arg {
+                    argument confirm: String;
+                }
+            }
+        }
+    }
+}
+
+use r2_child::R2Child;
+use r2_parent::R2Parent;
+use r2_profile::R2Profile;
+
+const R2_RESOURCES: &[&ash_core::ResourceDef] = &[&R2Parent::DEF, &R2Child::DEF];
+
+async fn run_r2_regression_cases<D: DataLayer>(backend: &str, runtime: &Runtime<D>) {
+    let batch = Uuid::new_v4();
+    let sys = runtime.system().bootstrap();
+
+    let p1_id = Uuid::new_v4();
+    let p2_id = Uuid::new_v4();
+    let p1_code = format!("p1-{}", p1_id);
+    let p2_code = format!("p2-{}", p2_id);
+
+    R2Parent::create(&sys)
+        .id(p1_id)
+        .batch_id(batch)
+        .code(p1_code.clone())
+        .label("p1")
+        .public(true)
+        .score(Some(10))
+        .amount(Some(Decimal::parse("10.50").unwrap()))
+        .rate(Some(Float::parse("1.5").unwrap()))
+        .tags(Some(vec!["p1".into(), "shared".into()]))
+        .dec_tags(Some(vec![
+            Decimal::parse("11.50").unwrap(),
+            Decimal::parse("20.00").unwrap(),
+        ]))
+        .flt_tags(Some(vec![
+            Float::parse("2.5").unwrap(),
+            Float::parse("9.5").unwrap(),
+        ]))
+        .profile(Some(R2Profile {
+            bio: "bio1".into(),
+            secret: Some("emb-secret".into()),
+        }))
+        .await
+        .unwrap();
+
+    R2Parent::create(&sys)
+        .id(p2_id)
+        .batch_id(batch)
+        .code(p2_code.clone())
+        .label("p2")
+        .public(false)
+        .score(None)
+        .amount(Some(Decimal::parse("10.50").unwrap()))
+        .rate(Some(Float::parse("5.0").unwrap()))
+        .tags(Some(vec!["p2".into()]))
+        .dec_tags(Some(vec![Decimal::parse("99.00").unwrap()]))
+        .flt_tags(Some(vec![Float::parse("99.0").unwrap()]))
+        .profile(None)
+        .await
+        .unwrap();
+
+    // Children of p1: one public+active, one private+active
+    R2Child::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .parent_id(p1_id)
+        .label("c_public_active")
+        .public(true)
+        .active(true)
+        .await
+        .unwrap();
+    R2Child::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .parent_id(p1_id)
+        .label("c_private_active")
+        .public(false)
+        .active(true)
+        .await
+        .unwrap();
+    // Child of p2: public, inactive
+    R2Child::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .parent_id(p2_id)
+        .label("c_p2_inactive")
+        .public(true)
+        .active(false)
+        .await
+        .unwrap();
+
+    let batch_f = Filter::eq("batch_id", batch);
+    // Actor WITHOUT `role` attribute (exercises R2-B1 missing ^actor(role) in preload).
+    let actor_no_role = Actor::new(Uuid::new_v4());
+    let ctx_acme_us = runtime
+        .bind(Some(actor_no_role.clone()), Some("acme".into()))
+        .with_metadata("zone", "us");
+    let ctx_globex_eu = runtime
+        .bind(Some(actor_no_role), Some("globex".into()))
+        .with_metadata("zone", "eu");
+
+    // R2-B1 (Path A): relationship preload with row-dependent field policy on FK and missing ^actor(role)
+    let mut preloaded = R2Parent::query(&ctx_acme_us)
+        .filter(batch_f.clone())
+        .load_rel(R2Parent::children)
+        .all()
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: R2-B1 preload with missing ^actor(role) failed: {e:?}")
+        });
+    preloaded.sort_by(|a, b| a.label.cmp(&b.label));
+    assert_eq!(preloaded.len(), 2);
+    let p1_children: Vec<&str> = preloaded[0]
+        .children
+        .get()
+        .unwrap()
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(
+        p1_children,
+        vec!["c_public_active"],
+        "{backend}: R2-B1 preload must link only public child when actor lacks role"
+    );
+    let counts = ash_core::count_related_query(
+        &ctx_acme_us,
+        &R2Parent::DEF,
+        "children",
+        &[ash_core::RelationshipSource::from(
+            ash_core::fields! { "id" => p1_id },
+        )],
+        &ash_core::RelatedQuery::default(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{backend}: R2-B1 count_related_query failed: {e:?}"));
+    assert_eq!(
+        counts,
+        vec![1],
+        "{backend}: R2-B1 count_related_query must count only public child"
+    );
+
+    // R2-B2: normal read AND client filter on trusted calculation using exists(...)
+    let mut calc_rows = R2Parent::query(&ctx_acme_us)
+        .filter(batch_f.clone())
+        .calc(R2Parent::has_active_child)
+        .all()
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: R2-B2 calc with exists(...) failed on normal read: {e:?}")
+        });
+    calc_rows.sort_by(|a, b| a.label.cmp(&b.label));
+    assert_eq!(
+        calc_rows[0].has_active_child,
+        Some(true),
+        "{backend}: R2-B2 p1 has active child"
+    );
+    assert_eq!(
+        calc_rows[1].has_active_child,
+        Some(false),
+        "{backend}: R2-B2 p2 has no active child"
+    );
+
+    let client_calc_rows = R2Parent::query(&ctx_acme_us)
+        .filter(
+            batch_f.clone()
+                & ClientExpr::new(Filter::from_expr(expr!(has_active_child == true))).into_filter(),
+        )
+        .all()
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{backend}: R2-B2 client filter on calc with exists(...) failed: {e:?}")
+        });
+    let client_calc_labels: Vec<&str> = client_calc_rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        client_calc_labels,
+        vec!["p1"],
+        "{backend}: R2-B2 client filter on exists-calc must return p1"
+    );
+
+    // R2-S1: Coalesce and If with numeric literal promoted against integer column and string literal RHS
+    for (name, f) in [
+        ("coalesce_float_lit", expr!(coalesce(score, 0.5) == "0.5")),
+        ("if_float_lit", expr!(if(public, score, 0.5) == "0.5")),
+    ] {
+        let rows = R2Parent::query(&ctx_acme_us)
+            .filter(batch_f.clone() & Filter::from_expr(f))
+            .all()
+            .await
+            .unwrap_or_else(|e| panic!("{backend}: R2-S1 `{name}` failed: {e:?}"));
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["p2"],
+            "{backend}: R2-S1 `{name}` must match p2"
+        );
+    }
+
+    // R2-S2: Unconditionally hidden Array field in ClientExpr `has` and `in` (must not fail on Postgres)
+    for (name, f) in [
+        ("hidden_array_has", expr!(has(tags, label))),
+        ("hidden_array_in", expr!(label in tags)),
+    ] {
+        let rows = R2Parent::query(&ctx_acme_us)
+            .filter(batch_f.clone() & ClientExpr::new(Filter::from_expr(f)).into_filter())
+            .all()
+            .await
+            .unwrap_or_else(|e| panic!("{backend}: R2-S2 `{name}` failed: {e:?}"));
+        assert!(
+            rows.is_empty(),
+            "{backend}: R2-S2 `{name}` on hidden array field must return 0 rows, got {rows:?}"
+        );
+    }
+
+    // R2-S3: SQLite IN list and array-column IN with Decimal/Float on computed and CASE WHEN LHS
+    for (name, f, client) in [
+        (
+            "computed_dec_in_list",
+            expr!((amount + 1) in ["11.50"]),
+            false,
+        ),
+        ("computed_flt_in_list", expr!((rate + 1) in ["2.5"]), false),
+        (
+            "computed_dec_in_col",
+            expr!((amount + 1) in dec_tags),
+            false,
+        ),
+        ("computed_flt_in_col", expr!((rate + 1) in flt_tags), false),
+        (
+            "case_when_dec_in_list",
+            expr!(if(public, amount, null) in ["10.50"]),
+            true,
+        ),
+    ] {
+        let filter = if client {
+            ClientExpr::new(Filter::from_expr(f)).into_filter()
+        } else {
+            Filter::from_expr(f)
+        };
+        let rows = R2Parent::query(&ctx_acme_us)
+            .filter(batch_f.clone() & filter)
+            .all()
+            .await
+            .unwrap_or_else(|e| panic!("{backend}: R2-S3 `{name}` failed: {e:?}"));
+        let mut labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        labels.sort();
+        let expected = if name == "computed_dec_in_list" {
+            vec!["p1", "p2"]
+        } else {
+            vec!["p1"]
+        };
+        assert_eq!(
+            labels, expected,
+            "{backend}: R2-S3 `{name}` must match {expected:?}"
+        );
+    }
+
+    // R2-S4: Embedded calculation visibility respects tenant & context
+    let ok_emb = R2Parent::query(&ctx_acme_us)
+        .filter(Filter::eq("id", p1_id))
+        .calc(R2Parent::embedded_secret)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_emb[0].embedded_secret.as_deref(),
+        Some("emb-secret"),
+        "{backend}: R2-S4 embedded calc visible when tenant+context match"
+    );
+    let hidden_emb = R2Parent::query(&ctx_globex_eu)
+        .filter(Filter::eq("id", p1_id))
+        .calc(R2Parent::embedded_secret)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        hidden_emb[0].embedded_secret, None,
+        "{backend}: R2-S4 embedded calc hidden when tenant+context mismatch"
+    );
+
+    // R2-S4: EventReader preserves request context metadata (`^context(...)`)
+    let reader_us = ctx_acme_us
+        .event_reader(&R2Parent::DEF, None)
+        .unwrap_or_else(|e| panic!("{backend}: R2-S4 event_reader with context failed: {e:?}"));
+    let _ = reader_us;
+
+    // R2-S4: View::metadata preserves tenant & context when projecting embedded metadata
+    let meta_def = ash_core::MetadataDef::new(
+        "profile_meta",
+        ash_core::AttrType::Embedded(ash_core::EmbeddedType(&R2Profile::DEF)),
+    );
+    let raw_meta = ash_core::fields! {
+        "id" => p2_id,
+        "batch_id" => batch,
+        "code" => p2_code.clone(),
+        "label" => "p2",
+        "public" => false,
+        "__metadata__:profile_meta" => Value::Map(ash_core::fields! {
+            "bio" => "m-bio",
+            "secret" => "m-secret",
+        }),
+    };
+    let view_ok = ctx_acme_us
+        .present(&R2Parent::DEF, raw_meta.clone().into(), None)
+        .unwrap();
+    let meta_ok = view_ok.metadata(&meta_def).unwrap().unwrap().to_value();
+    assert_eq!(
+        meta_ok.as_map().and_then(|m| m.get("secret")),
+        Some(&Value::String("m-secret".into())),
+        "{backend}: R2-S4 View::metadata must expose embedded secret when tenant+context match"
+    );
+    let view_denied = ctx_globex_eu
+        .present(&R2Parent::DEF, raw_meta.into(), None)
+        .unwrap();
+    let meta_denied = view_denied.metadata(&meta_def).unwrap().unwrap().to_value();
+    assert_eq!(
+        meta_denied.as_map().and_then(|m| m.get("secret")),
+        Some(&Value::Null),
+        "{backend}: R2-S4 View::metadata must redact embedded secret when tenant+context mismatch"
+    );
+
+    // R2-S4: UpsertPlan threads action arguments into conflict policy
+    let bad_upsert = R2Parent::upsert_with_arg(&ctx_acme_us)
+        .upsert("unique_code", &["label"])
+        .passcode("wrong")
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .code(p1_code.clone())
+        .label("p1-bad")
+        .public(true)
+        .await;
+    assert!(
+        matches!(bad_upsert, Err(Error::Forbidden)),
+        "{backend}: R2-S4 upsert with wrong arg must forbid, got {bad_upsert:?}"
+    );
+    let ok_upsert = R2Parent::upsert_with_arg(&ctx_acme_us)
+        .upsert("unique_code", &["label"])
+        .passcode("allow-upsert")
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .code(p1_code.clone())
+        .label("p1-upserted")
+        .public(true)
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: R2-S4 upsert with matching arg failed: {e:?}"));
+    assert_eq!(ok_upsert.label, "p1-upserted");
+
+    // R2-S4: persist_destroy (with cascade!) threads action arguments into re-authorization policy
+    let destroy_action = R2Parent::DEF.action("destroy_with_arg").unwrap();
+    let p1_existing = ok_upsert.to_fields();
+    let bad_destroy = ash_core::DynamicChangeset::for_destroy_with(
+        &ctx_acme_us,
+        &R2Parent::DEF,
+        destroy_action,
+        p1_existing.clone(),
+        ash_core::fields! { "confirm" => "no" },
+    )
+    .unwrap()
+    .commit(&ctx_acme_us)
+    .await;
+    assert!(
+        matches!(bad_destroy, Err(Error::Forbidden)),
+        "{backend}: R2-S4 cascade destroy with wrong arg must forbid, got {bad_destroy:?}"
+    );
+    ash_core::DynamicChangeset::for_destroy_with(
+        &ctx_acme_us,
+        &R2Parent::DEF,
+        destroy_action,
+        p1_existing,
+        ash_core::fields! { "confirm" => "yes" },
+    )
+    .unwrap()
+    .commit(&ctx_acme_us)
+    .await
+    .unwrap_or_else(|e| panic!("{backend}: R2-S4 cascade destroy with matching arg failed: {e:?}"));
+
+    // R2-S5: now() calculation anchored once per query across many rows (no per-row drift)
+    let now_batch = Uuid::new_v4();
+    for i in 0..25 {
+        let id = Uuid::new_v4();
+        R2Parent::create(&sys)
+            .id(id)
+            .batch_id(now_batch)
+            .code(format!("now-{id}-{i}"))
+            .label(format!("n{i}"))
+            .public(true)
+            .await
+            .unwrap();
+    }
+    let now_rows = R2Parent::query(&ctx_acme_us)
+        .filter(Filter::eq("batch_id", now_batch))
+        .calc(R2Parent::query_now)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(now_rows.len(), 25);
+    let first_now = now_rows[0]
+        .query_now
+        .as_ref()
+        .expect("query_now must be populated");
+    for (idx, row) in now_rows.iter().enumerate() {
+        assert_eq!(
+            row.query_now.as_ref(),
+            Some(first_now),
+            "{backend}: R2-S5 row {idx} query_now drifted from row 0 ({:?} vs {:?})",
+            row.query_now,
+            first_now
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_r2_regressions() {
+    let mem_rt = Runtime::new(Memory::new());
+    run_r2_regression_cases("memory", &mem_rt).await;
+
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(R2_RESOURCES).await.unwrap();
+    let sqlite_rt = Runtime::new(sqlite);
+    run_r2_regression_cases("sqlite", &sqlite_rt).await;
+
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = Postgres::connect(&url).await.unwrap();
+        pg.install(R2_RESOURCES).await.unwrap();
+        let pg_rt = Runtime::new(pg);
+        run_r2_regression_cases("postgres", &pg_rt).await;
+    }
+}

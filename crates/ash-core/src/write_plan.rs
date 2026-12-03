@@ -11,7 +11,7 @@ use crate::{ActionDef, Context, Error, FieldMap, Filter, IdentityDef, ResourceDe
 /// fn forge(ctx: &ash_core::Context<()>, resource: &ash_core::ResourceDef,
 ///          action: &ash_core::ActionDef, identity: &ash_core::IdentityDef) {
 ///     let _ = ash_core::UpsertPlan::build(ctx, resource, action, identity,
-///         ash_core::FieldMap::new(), &[]);
+///         ash_core::FieldMap::new(), &[], &ash_core::FieldMap::new());
 /// }
 /// ```
 pub struct UpsertPlan<'a> {
@@ -33,11 +33,12 @@ impl<'a> UpsertPlan<'a> {
         identity: &'a IdentityDef,
         fields: FieldMap,
         update_fields: &[String],
+        arguments: &FieldMap,
     ) -> Result<Self> {
-        let env = crate::TemplateEnv::empty()
-            .with_actor(ctx.authorization_actor())
-            .with_tenant(ctx.tenant())
-            .with_context(ctx.metadata());
+        let env = ctx
+            .template_env()
+            .with_arguments(arguments)
+            .with_argument_defs(action.arguments);
         let policy = crate::policy::write_filter_with_env(resource, action, &env)?;
         let lock = crate::engine::lock_of(action, &fields);
         let guard = match &lock {

@@ -522,9 +522,13 @@ impl DataLayer for Sqlite {
         refuse_tenant_schema(resource, query.tenant.as_deref())?;
         let qb = sql::select_query(resource, query)?;
         let rows = self.fetch_all(&qb).await?;
-        rows.iter()
-            .map(|row| sql::read_row(row, resource, query, &query.calculations, &query.aggregates))
-            .collect()
+        sql::read_rows(
+            &rows,
+            resource,
+            query,
+            &query.calculations,
+            &query.aggregates,
+        )
     }
 
     fn can_update_atomically(&self, _resource: &ResourceDef) -> bool {

@@ -165,6 +165,12 @@ pub trait SqlDialect: Send + Sync + 'static {
     /// renders the dialect-specific SQL test.
     fn render_in_list(&self, op: &str, param: &str) -> String;
 
+    /// Type-aware variant of [`Self::render_in_list`] used when `op` may be a computed
+    /// expression without column affinity (e.g. SQLite `Decimal`/`Float` via `json_each`).
+    fn render_in_list_typed(&self, op: &str, param: &str, _elem_ty: Option<AttrType>) -> String {
+        self.render_in_list(op, param)
+    }
+
     /// Cast a bound list parameter so its elements compare as the column type.
     fn cast_list_param(&self, _ty: AttrType, placeholder: &str) -> String {
         placeholder.to_string()
@@ -308,6 +314,14 @@ pub enum AggregateStrategy {
     Grouped,
 }
 
+fn sqlite_json_each_value(elem_ty: Option<AttrType>) -> &'static str {
+    match elem_ty {
+        Some(AttrType::Decimal) => "CAST(value AS NUMERIC)",
+        Some(AttrType::Float) => "CAST(value AS REAL)",
+        _ => "value",
+    }
+}
+
 /// Dialect implementation for SQLite.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SqliteDialect;
@@ -417,6 +431,11 @@ impl SqlDialect for SqliteDialect {
         format!("{op} IN (SELECT value FROM json_each({param}))")
     }
 
+    fn render_in_list_typed(&self, op: &str, param: &str, elem_ty: Option<AttrType>) -> String {
+        let val = sqlite_json_each_value(elem_ty);
+        format!("{op} IN (SELECT {val} FROM json_each({param}))")
+    }
+
     /// `GLOB` is case-sensitive. `LIKE` ignores case, but only for ASCII letters.
     fn text_pattern(&self, kind: TextMatch, needle: &str, case_insensitive: bool) -> String {
         if case_insensitive {
@@ -519,8 +538,9 @@ impl SqlDialect for SqliteDialect {
         } else {
             "__l"
         };
+        let val = sqlite_json_each_value(elem_ty);
         format!(
-            "(SELECT CASE WHEN __r IS NULL THEN NULL WHEN json_array_length(__r) = 0 THEN 0 ELSE {lhs} IN (SELECT value FROM json_each(__r)) END FROM (SELECT ({op}) AS __l, ({array_expr}) AS __r))"
+            "(SELECT CASE WHEN __r IS NULL THEN NULL WHEN json_array_length(__r) = 0 THEN 0 ELSE {lhs} IN (SELECT {val} FROM json_each(__r)) END FROM (SELECT ({op}) AS __l, ({array_expr}) AS __r))"
         )
     }
 

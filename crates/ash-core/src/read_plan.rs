@@ -48,7 +48,16 @@ pub fn plan_filter(
     expression: TrustedExpr,
 ) -> Result<Filter> {
     let env = TemplateEnv::empty().with_actor(actor).with_tenant(tenant);
-    plan_filter_with_filled(resource, &env, expression, Vec::new())
+    plan_filter_with_env(resource, &env, expression)
+}
+
+/// [`plan_filter`] using a full [`TemplateEnv`] (`actor`, `tenant`, `context`, `arguments`).
+pub fn plan_filter_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    expression: TrustedExpr,
+) -> Result<Filter> {
+    plan_filter_with_filled(resource, env, expression, Vec::new())
 }
 
 /// Plans `raw` (checking literal-null comparisons before filling templates) combined with
@@ -92,8 +101,9 @@ pub(crate) fn plan_filter_with_filled(
 }
 
 /// Plans a filter whose raw components were already checked for literal-null comparisons
-/// before template filling (e.g. keyset filters carrying compiled field-policy guards).
-pub(crate) fn plan_filled_filter(
+/// before template filling (e.g. keyset filters carrying compiled field-policy guards, or
+/// pre-resolved `Exists` predicates from calculations).
+pub fn plan_filled_filter(
     resource: &ResourceDef,
     env: &TemplateEnv<'_>,
     filled: Filter,
@@ -140,7 +150,17 @@ pub fn plan_client_sort(
     actor: Option<&Actor>,
     sorts: ClientExpr<Vec<Sort>>,
 ) -> Result<Vec<Sort>> {
-    crate::policy::guard_input_sort(resource, actor, sorts.0)
+    let env = TemplateEnv::empty().with_actor(actor);
+    plan_client_sort_with_env(resource, &env, sorts)
+}
+
+/// [`plan_client_sort`] with full [`TemplateEnv`] (`actor`, `tenant`, `context`).
+pub fn plan_client_sort_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    sorts: ClientExpr<Vec<Sort>>,
+) -> Result<Vec<Sort>> {
+    crate::policy::guard_input_sort_with_env(resource, env, sorts.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,10 +203,7 @@ impl Planner<'_> {
         let (tenant, _) =
             crate::pipeline::apply_tenant_scope(resource, None, self.tenant.map(str::to_owned))?;
         parts.extend(tenant.map(Filter::into_expr));
-        let env = TemplateEnv::empty()
-            .with_actor(self.actor)
-            .with_tenant(self.tenant)
-            .with_context(self.context);
+        let env = TemplateEnv::from_parts(self.actor, self.tenant, self.context);
         if origin == Origin::Client {
             match crate::policy::compile_read_filter_with_env(
                 resource,
@@ -252,10 +269,7 @@ impl Planner<'_> {
         Ok(match expr {
             Expr::Plan(node) => match *node {
                 PlanNode::Client(input) => {
-                    let env = TemplateEnv::empty()
-                        .with_actor(self.actor)
-                        .with_tenant(self.tenant)
-                        .with_context(self.context);
+                    let env = TemplateEnv::from_parts(self.actor, self.tenant, self.context);
                     let guarded =
                         crate::policy::guard_client_expr(resource, &env, input.0, positive)?;
                     self.expr_at(resource, guarded, positive, Origin::Client)?

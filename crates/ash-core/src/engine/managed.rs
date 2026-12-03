@@ -72,10 +72,7 @@ async fn destroy_child<D: DataLayer>(
         None => {
             static HARD_DESTROY: ActionDef = ActionDef::destroy("cascade_destroy");
             let action = primary_action(dest_def, ActionKind::Destroy).unwrap_or(&HARD_DESTROY);
-            let env = crate::TemplateEnv::empty()
-                .with_actor(ctx.authorization_actor())
-                .with_tenant(ctx.tenant())
-                .with_context(ctx.metadata());
+            let env = ctx.template_env();
             crate::policy::authorize_write_with_env(dest_def, action, &env, Some(child_row))?;
             if cascade.enter(dest_def, child_id.clone()) {
                 Box::pin(cascade_deletes(
@@ -146,6 +143,7 @@ pub(crate) async fn cascade_destroy_related<D: DataLayer>(
 /// cascades and then deletes. A soft destroy updates the record first and archives its
 /// children after, as AshArchival does, so a cycle stops at rows already hidden. Returns
 /// what was stored.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_destroy<D: DataLayer>(
     ctx: &Context<D>,
     resource: &'static ResourceDef,
@@ -153,6 +151,7 @@ pub(crate) async fn persist_destroy<D: DataLayer>(
     id: Value,
     existing_fields: &FieldMap,
     fields: FieldMap,
+    arguments: &FieldMap,
     cascade: &Cascade,
 ) -> Result<FieldMap> {
     if !cascade.enter(resource, id.clone()) {
@@ -170,10 +169,10 @@ pub(crate) async fn persist_destroy<D: DataLayer>(
             .into_iter()
             .next()
             .ok_or(Error::NotFound)?;
-        let env = crate::TemplateEnv::empty()
-            .with_actor(ctx.authorization_actor())
-            .with_tenant(ctx.tenant())
-            .with_context(ctx.metadata());
+        let env = ctx
+            .template_env()
+            .with_arguments(arguments)
+            .with_argument_defs(action.arguments);
         crate::policy::authorize_write_with_env(resource, action, &env, Some(&stored))?;
         stored
     } else {
@@ -257,10 +256,7 @@ pub async fn handle_cascading_deletes<D: DataLayer>(
             .ok_or(Error::NotFound)?;
         static DESTROY: ActionDef = ActionDef::destroy("cascade_destroy");
         let action = primary_action(resource, ActionKind::Destroy).unwrap_or(&DESTROY);
-        let env = crate::TemplateEnv::empty()
-            .with_actor(tx.authorization_actor())
-            .with_tenant(tx.tenant())
-            .with_context(tx.metadata());
+        let env = tx.template_env();
         crate::policy::authorize_write_with_env(resource, action, &env, Some(&stored))?;
         let cascade = Cascade::new(true);
         cascade.enter(resource, parent_id.clone());

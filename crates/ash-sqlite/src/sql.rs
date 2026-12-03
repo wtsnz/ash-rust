@@ -86,6 +86,30 @@ pub fn row_to_fields(
     )
 }
 
+/// Rows `query` read, preparing Rust-side custom calculations once per query rather than
+/// once per row.
+pub fn read_rows(
+    rows: &[SqliteRow],
+    resource: &ResourceDef,
+    query: &CompiledQuery,
+    calculations: &[String],
+    aggregates: &[String],
+) -> Result<Vec<FieldMap>> {
+    let custom_calcs = prepare_custom_calculations(resource, query)?;
+    rows.iter()
+        .map(|row| {
+            read_row_with_calcs(
+                row,
+                resource,
+                query,
+                calculations,
+                aggregates,
+                &custom_calcs,
+            )
+        })
+        .collect()
+}
+
 /// A row `query` read: the attributes it selected, and the calculations and aggregates.
 pub fn read_row(
     row: &SqliteRow,
@@ -93,6 +117,46 @@ pub fn read_row(
     query: &CompiledQuery,
     calculations: &[String],
     aggregates: &[String],
+) -> Result<FieldMap> {
+    let custom_calcs = prepare_custom_calculations(resource, query)?;
+    read_row_with_calcs(
+        row,
+        resource,
+        query,
+        calculations,
+        aggregates,
+        &custom_calcs,
+    )
+}
+
+fn prepare_custom_calculations<'q>(
+    resource: &'q ResourceDef,
+    query: &'q CompiledQuery,
+) -> Result<Vec<ash_core::derived::PreparedCalculation<'q>>> {
+    let now = ash_core::UtcDateTimeUsec::now();
+    let mut prepared = Vec::new();
+    for calc in query.custom_calculations(resource) {
+        let mut env = query.template_env().with_now(now.clone());
+        if let Some(args) = query.calculation_args.get(calc.name) {
+            env = env.with_arguments(args);
+        }
+        prepared.push(ash_core::derived::PreparedCalculation::prepare(
+            resource,
+            env,
+            calc.name,
+            query.needs_trusted_value(calc.name),
+        )?);
+    }
+    Ok(prepared)
+}
+
+fn read_row_with_calcs(
+    row: &SqliteRow,
+    resource: &ResourceDef,
+    query: &CompiledQuery,
+    calculations: &[String],
+    aggregates: &[String],
+    custom_calcs: &[ash_core::derived::PreparedCalculation<'_>],
 ) -> Result<FieldMap> {
     let mut map = FieldMap::new();
 
@@ -143,24 +207,8 @@ pub fn read_row(
     }
 
     // What only Rust computes, from the record as read.
-    for calc in query.custom_calculations(resource) {
-        let args = query
-            .calculation_args
-            .get(calc.name)
-            .cloned()
-            .unwrap_or_default();
-        let env = ash_core::TemplateEnv::empty()
-            .with_actor(query.actor.as_ref())
-            .with_tenant(query.tenant.as_deref())
-            .with_context(&query.context)
-            .with_arguments(&args);
-        ash_core::derived::apply_calculation_with_env(
-            resource,
-            &env,
-            &mut map,
-            calc.name,
-            query.needs_trusted_value(calc.name),
-        )?;
+    for calc in custom_calcs {
+        calc.apply(&mut map, &ash_core::RecordHost)?;
     }
 
     Ok(map)
