@@ -173,7 +173,7 @@ fn parse_filter(resource: &'static ResourceDef, json: &Json) -> Result<Filter> {
                     filters.extend(field_filter(resource, name, ty, value)?);
                 } else if let Some(rel) = resource.relationship(name) {
                     let inner = parse_filter((rel.destination)(), value)?;
-                    if inner != Filter::True {
+                    if !inner.is_true() {
                         filters.push(Filter::related(rel.name, inner));
                     }
                 } else {
@@ -220,8 +220,14 @@ fn field_filter(
                 Json::Bool(false) => !Filter::is_nil(field),
                 _ => return Err(invalid(format!("`is_nil` on `{field}` takes a boolean"))),
             },
-            "eq" => Filter::eq(field, value_input(ty, value)?),
-            "not_eq" => Filter::ne(field, value_input(ty, value)?),
+            "eq" => match value_input(ty, value)? {
+                Value::Null => Filter::is_nil(field),
+                v => Filter::eq(field, v),
+            },
+            "not_eq" => match value_input(ty, value)? {
+                Value::Null => !Filter::is_nil(field),
+                v => Filter::ne(field, v),
+            },
             "less_than" => Filter::lt(field, value_input(ty, value)?),
             "greater_than" => Filter::gt(field, value_input(ty, value)?),
             "less_than_or_equal" => Filter::lte(field, value_input(ty, value)?),
@@ -239,14 +245,14 @@ fn field_filter(
                 )
             }
             // Null-safe equality: nulls are equal to each other and to nothing else.
-            "is_distinct_from" => match value_input(ty, value)? {
-                Value::Null => !Filter::is_nil(field),
-                v => Filter::or([Filter::is_nil(field), Filter::ne(field, v)]),
-            },
-            "is_not_distinct_from" => match value_input(ty, value)? {
-                Value::Null => Filter::is_nil(field),
-                v => Filter::eq(field, v),
-            },
+            "is_distinct_from" => Filter::from_expr(
+                crate::Expr::field(field)
+                    .is_distinct_from(crate::Expr::lit(value_input(ty, value)?)),
+            ),
+            "is_not_distinct_from" => Filter::from_expr(
+                crate::Expr::field(field)
+                    .is_not_distinct_from(crate::Expr::lit(value_input(ty, value)?)),
+            ),
             // The list holds the value, cast to the list's item type.
             "has" => match ty {
                 AttrType::Array { of } => Filter::has(field, value_input(*of, value)?),

@@ -1,199 +1,143 @@
-use std::cmp::Ordering;
-
-use crate::resource::{AttrType, ResourceDef};
+use crate::expr::{EvalContext, Expr, KeysetExpr, PlanNode, ProjectedExpr, eval_expr};
+use crate::read_plan::ClientExpr;
+use crate::resource::ResourceDef;
+use crate::trusted_nodes::BoundFragment;
 use crate::value::{FieldMap, Value};
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Filter {
-    DataLayer(Box<crate::BoundFragment>),
-    /// An authenticated page boundary, applied after selecting distinct winners.
-    Keyset(Box<Filter>),
-    Client(Box<crate::ClientExpr<Filter>>),
-    Traversal(Box<crate::Traversal>),
-    /// A planned reference to per-reader derived values. Trusted predicates outside
-    /// this node retain access to stored operands.
-    Projected(Box<Filter>),
-    True,
-    False,
-    Eq(String, Value),
-    Ne(String, Value),
-    Gt(String, Value),
-    Gte(String, Value),
-    Lt(String, Value),
-    Lte(String, Value),
-    In(String, Vec<Value>),
-    IsNil(String),
-    /// Text contains the substring. Case-insensitive on `CiString` attributes.
-    Contains(String, String),
-    /// Text starts with the prefix. Case-insensitive on `CiString` attributes.
-    StartsWith(String, String),
-    /// Text ends with the suffix. Case-insensitive on `CiString` attributes.
-    EndsWith(String, String),
-    /// Text matches a SQL `LIKE` pattern: `%` any run of characters, `_` any one, `\`
-    /// escaping the next. Case-insensitive on `CiString` attributes. Ash's `like/2`.
-    Like(String, String),
-    /// [`Like`](Self::Like), ignoring case. Ash's `ilike/2`.
-    ILike(String, String),
-    /// A list holds the value, as Ash's `has/2`.
-    Has(String, Value),
-    And(Vec<Filter>),
-    Or(Vec<Filter>),
-    Not(Box<Filter>),
-    Related {
-        relationship: String,
-        filter: Box<Filter>,
-    },
-}
+/// A boolean query or policy predicate wrapping the unified [`Expr`] AST,
+/// mirroring Elixir Ash's `Ash.Filter`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Filter(Expr);
 
 impl Filter {
+    pub fn true_() -> Self {
+        Self(Expr::true_())
+    }
+
+    pub fn false_() -> Self {
+        Self(Expr::false_())
+    }
+
+    pub fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    pub fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub fn is_true(&self) -> bool {
+        self.0.is_true()
+    }
+
+    pub fn is_false(&self) -> bool {
+        self.0.is_false()
+    }
+
+    pub(crate) fn data_layer(fragment: BoundFragment) -> Self {
+        Self(Expr::fragment(fragment))
+    }
+
+    pub(crate) fn keyset(inner: Filter) -> Self {
+        Self(Expr::Plan(Box::new(PlanNode::Keyset(KeysetExpr::new(
+            inner.0,
+        )))))
+    }
+
+    pub(crate) fn projected(inner: Filter) -> Self {
+        Self(Expr::Plan(Box::new(PlanNode::Projected(
+            ProjectedExpr::new(inner.0),
+        ))))
+    }
+
+    pub(crate) fn client(client: ClientExpr<Filter>) -> Self {
+        Self(Expr::Plan(Box::new(PlanNode::Client(ClientExpr::new(
+            client.0.0,
+        )))))
+    }
+
     pub fn related(relationship: impl Into<String>, filter: Filter) -> Self {
-        Self::Related {
-            relationship: relationship.into(),
-            filter: Box::new(filter),
-        }
+        Self(Expr::exists([relationship.into()], filter.0))
     }
 
     /// The list `field` holds `value`, as Ash's `has/2`.
     pub fn has(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Has(field.into(), value.into())
+        Self(Expr::field(field).has(Expr::lit(value)))
     }
 
     pub fn eq(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Eq(field.into(), value.into())
+        Self(Expr::field(field).eq(Expr::lit(value)))
     }
 
     pub fn ne(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Ne(field.into(), value.into())
+        Self(Expr::field(field).ne(Expr::lit(value)))
     }
 
     pub fn is_nil(field: impl Into<String>) -> Self {
-        Self::IsNil(field.into())
+        Self(Expr::field(field).is_nil())
     }
 
     pub fn gt(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Gt(field.into(), value.into())
+        Self(Expr::field(field).gt(Expr::lit(value)))
     }
 
     pub fn gte(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Gte(field.into(), value.into())
+        Self(Expr::field(field).gte(Expr::lit(value)))
     }
 
     pub fn lt(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Lt(field.into(), value.into())
+        Self(Expr::field(field).lt(Expr::lit(value)))
     }
 
     pub fn lte(field: impl Into<String>, value: impl Into<Value>) -> Self {
-        Self::Lte(field.into(), value.into())
+        Self(Expr::field(field).lte(Expr::lit(value)))
     }
 
     pub fn contains(field: impl Into<String>, substring: impl Into<String>) -> Self {
-        Self::Contains(field.into(), substring.into())
+        Self(Expr::field(field).contains(Expr::lit(substring.into())))
     }
 
     pub fn starts_with(field: impl Into<String>, prefix: impl Into<String>) -> Self {
-        Self::StartsWith(field.into(), prefix.into())
+        Self(Expr::field(field).starts_with(Expr::lit(prefix.into())))
     }
 
     pub fn ends_with(field: impl Into<String>, suffix: impl Into<String>) -> Self {
-        Self::EndsWith(field.into(), suffix.into())
+        Self(Expr::field(field).ends_with(Expr::lit(suffix.into())))
     }
 
     pub fn like(field: impl Into<String>, pattern: impl Into<String>) -> Self {
-        Self::Like(field.into(), pattern.into())
+        Self(Expr::field(field).like(Expr::lit(pattern.into())))
     }
 
     pub fn ilike(field: impl Into<String>, pattern: impl Into<String>) -> Self {
-        Self::ILike(field.into(), pattern.into())
+        Self(Expr::field(field).ilike(Expr::lit(pattern.into())))
     }
 
     pub fn in_list(
         field: impl Into<String>,
         values: impl IntoIterator<Item = impl Into<Value>>,
     ) -> Self {
-        Self::In(field.into(), values.into_iter().map(Into::into).collect())
+        Self(Expr::field(field).in_list(values))
     }
 
     pub(crate) fn collect_trusted_fields<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            Self::Projected(_) | Self::Client(_) | Self::Traversal(_) | Self::Related { .. } => {}
-            Self::And(parts) | Self::Or(parts) => {
-                for part in parts {
-                    part.collect_trusted_fields(out);
-                }
-            }
-            Self::Not(inner) | Self::Keyset(inner) => inner.collect_trusted_fields(out),
-            leaf => leaf.collect_fields(out),
-        }
+        self.0.collect_trusted_fields(out);
     }
 
     pub fn collect_fields<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            Self::DataLayer(node) => {
-                let mut fields = Vec::new();
-                node.fragment().fields(&mut fields);
-                out.extend(fields);
-            }
-            Self::Keyset(inner) => inner.collect_fields(out),
-            Self::Client(input) => input.0.collect_fields(out),
-            Self::Projected(inner) => inner.collect_fields(out),
-            Self::Traversal(_) => {}
-            Self::True | Self::False => {}
-            Self::Eq(field, _)
-            | Self::Ne(field, _)
-            | Self::Gt(field, _)
-            | Self::Gte(field, _)
-            | Self::Lt(field, _)
-            | Self::Lte(field, _)
-            | Self::In(field, _)
-            | Self::IsNil(field)
-            | Self::Contains(field, _)
-            | Self::StartsWith(field, _)
-            | Self::EndsWith(field, _)
-            | Self::Like(field, _)
-            | Self::ILike(field, _)
-            | Self::Has(field, _) => out.push(field),
-            Self::And(parts) | Self::Or(parts) => {
-                for part in parts {
-                    part.collect_fields(out);
-                }
-            }
-            Self::Not(inner) => inner.collect_fields(out),
-            Self::Related { filter, .. } => filter.collect_fields(out),
-        }
+        self.0.collect_fields(out);
     }
 
     pub fn and(parts: impl IntoIterator<Item = Filter>) -> Self {
-        let mut out = Vec::new();
-        for part in parts {
-            match part {
-                Self::True => {}
-                Self::False => return Self::False,
-                Self::And(mut nested) => out.append(&mut nested),
-                other => out.push(other),
-            }
-        }
-        match out.len() {
-            0 => Self::True,
-            1 => out.remove(0),
-            _ => Self::And(out),
-        }
+        Self(Expr::and(parts.into_iter().map(Filter::into_expr)))
     }
 
     pub fn or(parts: impl IntoIterator<Item = Filter>) -> Self {
-        let mut out = Vec::new();
-        for part in parts {
-            match part {
-                Self::False => {}
-                Self::True => return Self::True,
-                Self::Or(mut nested) => out.append(&mut nested),
-                other => out.push(other),
-            }
-        }
-        match out.len() {
-            0 => Self::False,
-            1 => out.remove(0),
-            _ => Self::Or(out),
-        }
+        Self(Expr::or(parts.into_iter().map(Filter::into_expr)))
     }
 
     /// Evaluates the filter against one record. Without attribute types, text
@@ -201,7 +145,7 @@ impl Filter {
     /// [`Filter::matches_on`] when the resource is known. A comparison with a null
     /// field is unknown, as in SQL, so `NOT` over it does not match either.
     pub fn matches(&self, fields: &FieldMap) -> bool {
-        self.eval(None, fields) == Some(true)
+        eval_expr(&self.0, &EvalContext::untyped(fields)).ok() == Some(Value::Bool(true))
     }
 
     /// Evaluates the filter against one record of `resource`, so text filters on
@@ -209,81 +153,17 @@ impl Filter {
     pub fn matches_on(&self, resource: &ResourceDef, fields: &FieldMap) -> bool {
         self.snapshot_match(resource, fields) == crate::FilterMatch::Match
     }
+}
 
-    /// SQL's three-valued result, with `None` for unknown.
-    pub(crate) fn eval(&self, resource: Option<&ResourceDef>, fields: &FieldMap) -> Option<bool> {
-        let present = |field: &str| fields.get(field).filter(|got| !got.is_null());
-        let text = |field: &str, needle: &str, test: fn(&str, &str) -> bool| {
-            let ci = resource.is_some_and(|resource| {
-                resource
-                    .attribute(field)
-                    .map(|attr| attr.ty)
-                    .or_else(|| resource.calculation(field).map(|calc| calc.ty))
-                    == Some(AttrType::CiString)
-            });
-            present(field).map(|got| text_matches(Some(got), needle, ci, test))
-        };
-        match self {
-            Self::DataLayer(_) => None,
-            Self::Keyset(inner) => inner.eval(resource, fields),
-            Self::Client(_) => None,
-            Self::Projected(inner) => {
-                inner.eval(resource, &crate::derived::projected_fields(fields))
-            }
-            Self::Traversal(node) => Self::related(node.relationship.clone(), *node.filter.clone())
-                .eval(resource, fields),
-            Self::True => Some(true),
-            Self::False => Some(false),
-            Self::Eq(field, value) if value.is_null() => Some(present(field).is_none()),
-            Self::Ne(field, value) if value.is_null() => Some(present(field).is_some()),
-            Self::Eq(field, value) => present(field).map(|got| got == value),
-            Self::Ne(field, value) => present(field).map(|got| got != value),
-            Self::Gt(field, value) => compare(fields.get(field), value, Ordering::Greater, false),
-            Self::Gte(field, value) => compare(fields.get(field), value, Ordering::Greater, true),
-            Self::Lt(field, value) => compare(fields.get(field), value, Ordering::Less, false),
-            Self::Lte(field, value) => compare(fields.get(field), value, Ordering::Less, true),
-            Self::In(_, values) if values.is_empty() => Some(false),
-            Self::In(field, values) => in_list(present(field), values, |got, value| got == value),
-            Self::IsNil(field) => Some(present(field).is_none()),
-            Self::Contains(field, needle) => {
-                text(field, needle, |text, needle| text.contains(needle))
-            }
-            Self::StartsWith(field, needle) => {
-                text(field, needle, |text, needle| text.starts_with(needle))
-            }
-            Self::EndsWith(field, needle) => {
-                text(field, needle, |text, needle| text.ends_with(needle))
-            }
-            Self::Like(field, pattern) => text(field, pattern, like_matches),
-            Self::ILike(field, pattern) => {
-                present(field).map(|got| text_matches(Some(got), pattern, true, like_matches))
-            }
-            Self::Has(field, value) => present(field).map(|got| match got {
-                Value::Array(items) => items.contains(value),
-                _ => false,
-            }),
-            Self::And(parts) => all_of(parts.iter().map(|part| part.eval(resource, fields))),
-            Self::Or(parts) => any_of(parts.iter().map(|part| part.eval(resource, fields))),
-            Self::Not(inner) => inner.eval(resource, fields).map(|matched| !matched),
-            Self::Related {
-                relationship,
-                filter,
-            } => {
-                let destination = resource
-                    .and_then(|resource| resource.relationship(relationship))
-                    .map(|rel| (rel.destination)());
-                let matches = |m: &FieldMap| filter.eval(destination, m) == Some(true);
-                Some(match fields.get(relationship) {
-                    Some(Value::Map(m)) => matches(m),
-                    Some(Value::Array(arr)) => arr.iter().any(|v| match v {
-                        Value::Map(m) => matches(m),
-                        _ => false,
-                    }),
-                    Some(Value::Null) => false,
-                    _ => return None,
-                })
-            }
-        }
+impl From<Expr> for Filter {
+    fn from(expr: Expr) -> Self {
+        Self(expr)
+    }
+}
+
+impl From<Filter> for Expr {
+    fn from(filter: Filter) -> Self {
+        filter.0
     }
 }
 
@@ -332,7 +212,6 @@ pub fn in_list(
     }
 }
 
-/// Applies a text match to a stored value. Non-string and null values never match.
 /// Whether `text` matches the SQL `LIKE` `pattern`: `%` matches any run of characters,
 /// `_` any one character, and `\` makes the next character literal.
 pub fn like_matches(text: &str, pattern: &str) -> bool {
@@ -353,7 +232,6 @@ pub fn like_matches(text: &str, pattern: &str) -> bool {
         });
     }
     let text: Vec<char> = text.chars().collect();
-    // matched[j]: the first i characters of text match the first j tokens.
     let mut matched = vec![false; tokens.len() + 1];
     matched[0] = true;
     for (j, token) in tokens.iter().enumerate() {
@@ -391,26 +269,11 @@ pub fn text_matches(
     }
 }
 
-fn compare(got: Option<&Value>, rhs: &Value, direction: Ordering, equal_ok: bool) -> Option<bool> {
-    let got = got.filter(|got| !got.is_null())?;
-    if rhs.is_null() {
-        return None;
-    }
-    Some(match got.cmp(rhs) {
-        Ordering::Equal => equal_ok,
-        order => order == direction,
-    })
-}
-
 impl std::ops::Not for Filter {
     type Output = Self;
 
     fn not(self) -> Self {
-        match self {
-            Self::True => Self::False,
-            Self::False => Self::True,
-            other => Self::Not(Box::new(other)),
-        }
+        Self(!self.0)
     }
 }
 
@@ -483,6 +346,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::Filter;
+    use crate::expr::Expr;
     use crate::fields;
     use crate::value::Value;
 
@@ -526,7 +390,7 @@ mod tests {
 
         let ne_published = Filter::ne("status", "published");
 
-        // SQL: NULL <> 'published' is false
+        // SQL: NULL <> 'published' is unknown -> does not match
         assert!(!ne_published.matches(&empty));
         assert!(!ne_published.matches(&null));
 
@@ -536,31 +400,35 @@ mod tests {
         // Equal does not match:
         assert!(!ne_published.matches(&published));
 
-        // Filter::ne on null matches non-null (IS NOT NULL):
-        let not_null = Filter::ne("status", Value::Null);
-        assert!(!not_null.matches(&empty));
-        assert!(!not_null.matches(&null));
-        assert!(not_null.matches(&draft));
-        assert!(not_null.matches(&published));
+        // Strict SQL 3VL: `!= null` evaluates to null (never matches); use `!is_nil` instead.
+        let ne_null = Filter::ne("status", Value::Null);
+        assert!(!ne_null.matches(&draft));
+        assert!(!ne_null.matches(&null));
+
+        let not_nil = !Filter::is_nil("status");
+        assert!(!not_nil.matches(&empty));
+        assert!(!not_nil.matches(&null));
+        assert!(not_nil.matches(&draft));
+        assert!(not_nil.matches(&published));
     }
 
     #[test]
     fn and_or_collapse_true_false() {
         assert_eq!(
-            Filter::and([Filter::True, Filter::eq("a", "b")]),
+            Filter::and([Filter::true_(), Filter::eq("a", "b")]),
             Filter::eq("a", "b")
         );
         assert_eq!(
-            Filter::and([Filter::False, Filter::eq("a", "b")]),
-            Filter::False
+            Filter::and([Filter::false_(), Filter::eq("a", "b")]),
+            Filter::false_()
         );
         assert_eq!(
-            Filter::or([Filter::False, Filter::eq("a", "b")]),
+            Filter::or([Filter::false_(), Filter::eq("a", "b")]),
             Filter::eq("a", "b")
         );
         assert_eq!(
-            Filter::or([Filter::True, Filter::eq("a", "b")]),
-            Filter::True
+            Filter::or([Filter::true_(), Filter::eq("a", "b")]),
+            Filter::true_()
         );
     }
 
@@ -642,6 +510,6 @@ mod tests {
         assert_eq!(or_filter, Filter::or([open.clone(), closed.clone()]));
 
         let complex = (open & active) | closed;
-        assert!(matches!(complex, Filter::Or(_)));
+        assert!(matches!(complex.as_expr(), Expr::Or(_)));
     }
 }

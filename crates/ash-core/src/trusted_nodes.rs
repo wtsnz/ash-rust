@@ -38,6 +38,10 @@ impl SqlFragment {
         })
     }
 
+    pub fn into_expr(self) -> Expr {
+        Expr::sql_fragment(self)
+    }
+
     pub fn validate(&self, resource: &ResourceDef, layer: DataLayerKind) -> Result<()> {
         if layer == DataLayerKind::Memory || !self.layers.contains(&layer) {
             return Err(Error::UnsupportedPlanNode {
@@ -149,85 +153,20 @@ pub struct DistinctOn {
 impl crate::TrustedExpr {
     pub fn into_filter(self) -> Filter {
         match self {
+            Self::Expr(expr) => Filter::from_expr(expr),
             Self::Filter(filter) => filter,
-            Self::DataLayer(fragment) => Filter::DataLayer(Box::new(fragment)),
+            Self::DataLayer(fragment) => Filter::data_layer(fragment),
         }
     }
-}
 
-impl Expr {
-    /// Validate every branch, even when no rows or only a fallback would be read.
-    pub fn validate_data_layer(&self, resource: &ResourceDef, layer: DataLayerKind) -> Result<()> {
-        match self {
-            Self::Fragment(fragment) => fragment.validate(resource, layer),
-            Self::Length(e) | Self::Lower(e) | Self::Upper(e) => {
-                e.validate_data_layer(resource, layer)
-            }
-            Self::Concat(parts) | Self::Coalesce(parts) => parts
-                .iter()
-                .try_for_each(|e| e.validate_data_layer(resource, layer)),
-            Self::Add(a, b)
-            | Self::Sub(a, b)
-            | Self::Mul(a, b)
-            | Self::Div(a, b)
-            | Self::Eq(a, b)
-            | Self::Ne(a, b)
-            | Self::Gt(a, b)
-            | Self::Gte(a, b)
-            | Self::Lt(a, b)
-            | Self::Lte(a, b) => {
-                a.validate_data_layer(resource, layer)?;
-                b.validate_data_layer(resource, layer)
-            }
-            Self::IfElse {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                cond.validate_data_layer(resource, layer)?;
-                then_expr.validate_data_layer(resource, layer)?;
-                else_expr.validate_data_layer(resource, layer)
-            }
-            _ => Ok(()),
-        }
+    pub fn into_expr(self) -> Expr {
+        self.into_filter().into_expr()
     }
 }
 
 impl Filter {
     pub fn validate_data_layer(&self, resource: &ResourceDef, layer: DataLayerKind) -> Result<()> {
-        match self {
-            Self::DataLayer(node) => node.fragment.validate(resource, layer)?,
-            Self::And(parts) | Self::Or(parts) => {
-                for part in parts {
-                    part.validate_data_layer(resource, layer)?;
-                }
-            }
-            Self::Not(inner) | Self::Projected(inner) | Self::Keyset(inner) => {
-                inner.validate_data_layer(resource, layer)?
-            }
-            Self::Client(input) => input.0.validate_data_layer(resource, layer)?,
-            Self::Traversal(node) => {
-                let rel = resource
-                    .relationship(node.relationship())
-                    .ok_or_else(|| Error::Invalid("unknown traversal".into()))?;
-                node.filter()
-                    .validate_data_layer((rel.destination)(), layer)?;
-                if let Some(join) = node.join_filter()
-                    && let Some(through) = rel.through
-                {
-                    join.validate_data_layer(through(), layer)?;
-                }
-            }
-            _ => {}
-        }
-        let mut fields = Vec::new();
-        self.collect_fields(&mut fields);
-        for name in fields {
-            if let Some(calc) = resource.calculation(name) {
-                calc.expr.validate_data_layer(resource, layer)?;
-            }
-        }
-        Ok(())
+        self.as_expr().validate_data_layer(resource, layer)
     }
 }
 
@@ -279,8 +218,10 @@ impl crate::CompiledQuery {
             filter.collect_fields(&mut names);
         }
         for name in names {
-            if let Some(calc) = resource.calculation(name) {
-                calc.expr.validate_data_layer(resource, layer)?;
+            if let Some(calc) = resource.calculation(name)
+                && let Some(src) = calc.expr_source()
+            {
+                src.get().expr.validate_data_layer(resource, layer)?;
             }
             if let Some(aggregate) = resource.aggregate(name) {
                 let relationship =
@@ -293,6 +234,12 @@ impl crate::CompiledQuery {
                             ))
                         })?;
                 let destination = (relationship.destination)();
+                if let Some(agg_filter) = aggregate.filter {
+                    agg_filter
+                        .get()
+                        .expr
+                        .validate_data_layer(destination, layer)?;
+                }
                 crate::related_read_filter(
                     destination,
                     self.actor.as_ref(),

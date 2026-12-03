@@ -22,8 +22,8 @@ pub struct TemplateEnv<'a> {
     /// Declared argument metadata (for typing null/missing arguments in SQL, e.g. `$1::bigint`).
     pub argument_defs: &'a [ArgumentDef],
     pub context: &'a FieldMap,
-    /// Optional lookup for `Template::AtomicRef(field)` during atomic update planning.
-    pub atomic_lookup: Option<&'a dyn Fn(&str) -> Expr>,
+    /// Present only during atomic update planning (for `Template::AtomicRef`).
+    pub atomic_update: Option<&'a crate::atomic::AtomicUpdate>,
     /// Anchored timestamp for `Now` / `Today` (computed lazily once per `fill_template` call).
     pub now: Option<UtcDateTimeUsec>,
 }
@@ -42,7 +42,7 @@ impl<'a> TemplateEnv<'a> {
             arguments: &EMPTY_FIELDS,
             argument_defs: &[],
             context: &EMPTY_FIELDS,
-            atomic_lookup: None,
+            atomic_update: None,
             now: None,
         }
     }
@@ -72,8 +72,8 @@ impl<'a> TemplateEnv<'a> {
         self
     }
 
-    pub fn with_atomic_lookup(mut self, lookup: &'a dyn Fn(&str) -> Expr) -> Self {
-        self.atomic_lookup = Some(lookup);
+    pub fn with_atomic_update(mut self, update: &'a crate::atomic::AtomicUpdate) -> Self {
+        self.atomic_update = Some(update);
         self
     }
 
@@ -183,8 +183,8 @@ fn fill_inner(
                 Some(t) => Expr::Lit(Value::String(t.to_owned())),
                 None => Expr::Lit(Value::Null),
             },
-            Template::AtomicRef(field) => match env.atomic_lookup {
-                Some(lookup) => lookup(field),
+            Template::AtomicRef(field) => match env.atomic_update {
+                Some(update) => update.value_of(field),
                 None => {
                     return Err(Error::Invalid(
                         "`atomic_ref` is only valid inside atomic updates".into(),

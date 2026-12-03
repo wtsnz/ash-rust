@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use crate::expr::Expr;
 use crate::filter::Filter;
 use crate::value::Value;
 
@@ -20,6 +21,40 @@ impl<R, T> Attr<R, T> {
 
     pub const fn name(self) -> &'static str {
         self.name
+    }
+
+    pub fn expr(self) -> Expr {
+        Expr::field(self.name)
+    }
+
+    pub fn eq_field(self, other: Attr<R, T>) -> Filter {
+        Filter::from_expr(self.expr().eq(other.expr()))
+    }
+
+    pub fn ne_field(self, other: Attr<R, T>) -> Filter {
+        Filter::from_expr(self.expr().ne(other.expr()))
+    }
+
+    pub fn gt_field(self, other: Attr<R, T>) -> Filter {
+        Filter::from_expr(self.expr().gt(other.expr()))
+    }
+
+    pub fn gte_field(self, other: Attr<R, T>) -> Filter {
+        Filter::from_expr(self.expr().gte(other.expr()))
+    }
+
+    pub fn lt_field(self, other: Attr<R, T>) -> Filter {
+        Filter::from_expr(self.expr().lt(other.expr()))
+    }
+
+    pub fn lte_field(self, other: Attr<R, T>) -> Filter {
+        Filter::from_expr(self.expr().lte(other.expr()))
+    }
+}
+
+impl<R, T> From<Attr<R, T>> for Expr {
+    fn from(attr: Attr<R, T>) -> Self {
+        attr.expr()
     }
 }
 
@@ -94,6 +129,16 @@ impl<R, T> Calc<R, T> {
 
     pub const fn name(self) -> &'static str {
         self.name
+    }
+
+    pub fn expr(self) -> Expr {
+        Expr::field(self.name)
+    }
+}
+
+impl<R, T> From<Calc<R, T>> for Expr {
+    fn from(calc: Calc<R, T>) -> Self {
+        calc.expr()
     }
 }
 
@@ -232,6 +277,16 @@ impl<R, T> Aggregate<R, T> {
     pub const fn name(self) -> &'static str {
         self.name
     }
+
+    pub fn expr(self) -> Expr {
+        Expr::field(self.name)
+    }
+}
+
+impl<R, T> From<Aggregate<R, T>> for Expr {
+    fn from(agg: Aggregate<R, T>) -> Self {
+        agg.expr()
+    }
 }
 
 impl<R, T> Aggregate<R, T>
@@ -294,4 +349,3 @@ impl<R, T> AggregateName<R> for Aggregate<R, T> {
         self.name
     }
 }
-

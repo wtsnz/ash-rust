@@ -174,66 +174,165 @@ pub struct CalculationSpec {
     pub ident: Ident,
     pub arguments: Vec<ArgumentSpec>,
     pub ty: Type,
-    pub expr: CalculationExprSpec,
+    pub expr: CalculationBodySpec,
     pub dependencies: Option<Vec<Ident>>,
     pub declassify: bool,
 }
 
 #[derive(Clone, Debug)]
-pub enum CalculationExprSpec {
-    Arg(Ident),
-    StringLength(Ident),
-    Field(Ident),
-    LitInt(i64),
-    LitString(String),
-    LitBool(bool),
-    Null,
-    Add(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Sub(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Mul(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Div(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Eq(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Ne(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Gt(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Gte(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Lt(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Lte(Box<CalculationExprSpec>, Box<CalculationExprSpec>),
-    Concat(Vec<CalculationExprSpec>),
-    Coalesce(Vec<CalculationExprSpec>),
-    Lower(Box<CalculationExprSpec>),
-    Upper(Box<CalculationExprSpec>),
-    Length(Box<CalculationExprSpec>),
-    IfElse {
-        cond: Box<CalculationExprSpec>,
-        then_expr: Box<CalculationExprSpec>,
-        else_expr: Box<CalculationExprSpec>,
-    },
-    Fragment(syn::Path),
+pub enum CalculationBodySpec {
+    Expr(ExprSpec),
     Custom(syn::Path),
 }
 
-impl CalculationExprSpec {
+impl CalculationBodySpec {
     pub fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOpSpec {
+    Not,
+    IsNil,
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOpSpec {
+    Eq,
+    Ne,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    IsDistinctFrom,
+    IsNotDistinctFrom,
+    In,
+    Has,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Concat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinFnSpec {
+    Coalesce,
+    Lower,
+    Upper,
+    Trim,
+    StringLength,
+    Length,
+    Concat,
+    StringJoin,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Like,
+    ILike,
+    Now,
+    Today,
+}
+
+/// Unified macro-time AST for all DSL expressions (calculations, aggregates,
+/// policy `expr(...)`, `prepare filter(...)`, `atomic_update(...)`, and `expr!(...)`).
+#[derive(Clone, Debug)]
+pub enum ExprSpec {
+    LitInt(i64, proc_macro2::Span),
+    LitFloat(f64, proc_macro2::Span),
+    LitString(String, proc_macro2::Span),
+    LitBool(bool, proc_macro2::Span),
+    Null(proc_macro2::Span),
+    Array(Vec<ExprSpec>, proc_macro2::Span),
+    /// Qualified Rust value path such as `ReservationStatus::Active`.
+    RustValue(syn::Path),
+    /// Local field or dotted relationship path (`status` or `author.org.name`).
+    Ref {
+        path: Vec<Ident>,
+        field: Ident,
+    },
+    /// `^actor(id)` or `^actor(org.id)`.
+    Actor(Vec<Ident>, proc_macro2::Span),
+    /// `^arg(name)` or deprecated bare `arg(name)`.
+    Arg {
+        name: Ident,
+    },
+    /// `^context(key)` or `^context(a.b)`.
+    Context(Vec<Ident>, proc_macro2::Span),
+    /// `^tenant`.
+    Tenant(proc_macro2::Span),
+    /// `^atomic_ref(field)`.
+    AtomicRef(Ident, proc_macro2::Span),
+    Unary {
+        op: UnaryOpSpec,
+        expr: Box<ExprSpec>,
+        span: proc_macro2::Span,
+    },
+    Binary {
+        op: BinaryOpSpec,
+        left: Box<ExprSpec>,
+        right: Box<ExprSpec>,
+        span: proc_macro2::Span,
+    },
+    And(Vec<ExprSpec>, proc_macro2::Span),
+    Or(Vec<ExprSpec>, proc_macro2::Span),
+    Call {
+        func: BuiltinFnSpec,
+        args: Vec<ExprSpec>,
+        span: proc_macro2::Span,
+    },
+    If {
+        cond: Box<ExprSpec>,
+        then_expr: Box<ExprSpec>,
+        else_expr: Box<ExprSpec>,
+        span: proc_macro2::Span,
+    },
+    Cast {
+        expr: Box<ExprSpec>,
+        ty: Type,
+        span: proc_macro2::Span,
+    },
+    Exists {
+        path: Vec<Ident>,
+        predicate: Box<ExprSpec>,
+        span: proc_macro2::Span,
+    },
+    Parent {
+        expr: Box<ExprSpec>,
+        span: proc_macro2::Span,
+    },
+    Fragment(syn::Path, proc_macro2::Span),
+}
+
+impl ExprSpec {
+    pub fn span(&self) -> proc_macro2::Span {
         match self {
-            Self::Custom(_) => true,
-            Self::Length(e) | Self::Lower(e) | Self::Upper(e) => e.is_custom(),
-            Self::Concat(parts) | Self::Coalesce(parts) => parts.iter().any(Self::is_custom),
-            Self::Add(a, b)
-            | Self::Sub(a, b)
-            | Self::Mul(a, b)
-            | Self::Div(a, b)
-            | Self::Eq(a, b)
-            | Self::Ne(a, b)
-            | Self::Gt(a, b)
-            | Self::Gte(a, b)
-            | Self::Lt(a, b)
-            | Self::Lte(a, b) => a.is_custom() || b.is_custom(),
-            Self::IfElse {
-                cond,
-                then_expr,
-                else_expr,
-            } => cond.is_custom() || then_expr.is_custom() || else_expr.is_custom(),
-            _ => false,
+            Self::LitInt(_, s)
+            | Self::LitFloat(_, s)
+            | Self::LitString(_, s)
+            | Self::LitBool(_, s)
+            | Self::Null(s)
+            | Self::Array(_, s)
+            | Self::Actor(_, s)
+            | Self::Context(_, s)
+            | Self::Tenant(s)
+            | Self::AtomicRef(_, s)
+            | Self::Unary { span: s, .. }
+            | Self::Binary { span: s, .. }
+            | Self::And(_, s)
+            | Self::Or(_, s)
+            | Self::Call { span: s, .. }
+            | Self::If { span: s, .. }
+            | Self::Cast { span: s, .. }
+            | Self::Exists { span: s, .. }
+            | Self::Parent { span: s, .. }
+            | Self::Fragment(_, s) => *s,
+            Self::RustValue(p) => syn::spanned::Spanned::span(p),
+            Self::Ref { field, .. } => field.span(),
+            Self::Arg { name, .. } => name.span(),
         }
     }
 }
@@ -244,7 +343,7 @@ pub struct AggregateSpec {
     pub ty: Type,
     pub relationship: Ident,
     pub kind: AggregateKindSpec,
-    pub filter: Option<AggregateFilterSpec>,
+    pub filter: Option<ExprSpec>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -256,16 +355,10 @@ pub enum AggregateKindSpec {
 }
 
 #[derive(Clone)]
-pub enum AggregateFilterSpec {
-    Eq { field: Ident, value: Lit },
-    Ne { field: Ident, value: Lit },
-}
-
-#[derive(Clone)]
 pub enum PreparationSpec {
     TrustedFilter(syn::Path),
     Filter {
-        expr: Expr,
+        expr: ExprSpec,
     },
     Sort {
         field: Ident,
@@ -398,7 +491,7 @@ pub enum ChangeSpec {
     /// `atomic_update(field, expr)`: the field set to an expression over the record.
     AtomicUpdate {
         field: Ident,
-        expr: crate::define::ast::CalculationExprSpec,
+        expr: ExprSpec,
     },
     /// `optimistic_lock(field)`: the action writes only at the version it read.
     OptimisticLock {
@@ -456,9 +549,8 @@ pub enum PolicyCheckExpr {
     Always,
     ActorPresent,
     RelatesToActor(Ident),
-    IsNil(Ident),
     ActorAttributeEquals { attr: Ident, value: Lit },
-    Eq { field: Ident, value: Lit },
+    Expr(ExprSpec),
     And(Vec<PolicyCheckExpr>),
     Or(Vec<PolicyCheckExpr>),
 }

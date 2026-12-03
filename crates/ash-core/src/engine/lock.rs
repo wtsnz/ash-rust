@@ -4,10 +4,11 @@
 //! gone isn't found.
 
 use crate::action::ActionDef;
-use crate::atomic::{AtomicExpr, AtomicUpdate};
+use crate::atomic::AtomicUpdate;
 use crate::context::Context;
 use crate::data_layer::{CompiledQuery, DataLayer};
 use crate::error::{Error, Result};
+use crate::expr::Expr;
 use crate::filter::Filter;
 use crate::pipeline::{apply_tenant_scope, pk_name};
 use crate::resource::ResourceDef;
@@ -162,7 +163,7 @@ pub(crate) async fn update_guarded<D: DataLayer>(
     if ctx.raw_data().can_update_atomically(resource) {
         let mut update = AtomicUpdate::default();
         for (name, value) in fields {
-            update.set(name, AtomicExpr::Value(value));
+            update.set(name, Expr::Lit(value));
         }
         return match ctx
             .raw_data()

@@ -66,9 +66,9 @@ pub use action::{
     apply_argument_defaults,
 };
 pub use actor::{Actor, ActorId};
-pub use aggregate::{AggregateDef, AggregateFilter, AggregateKind};
+pub use aggregate::{AggregateDef, AggregateKind};
 pub use ash_macros::{AshEnum, AshTypedMap, AshUnion, Resource, define, domain, resource};
-pub use atomic::{Atomic, AtomicCondition, AtomicContext, AtomicExpr, AtomicUpdate};
+pub use atomic::{Atomic, AtomicCondition, AtomicContext, AtomicUpdate};
 pub use bulk::{
     BulkCreateOptions, BulkDestroyOptions, BulkResult, BulkTransaction, BulkUpdateOptions,
     bulk_create, bulk_destroy, bulk_update,
@@ -91,7 +91,14 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use event::{CommittedEvent, EventReader, NotifierGrant, ScopedNotifier, SubscriptionScope};
-pub use expr::{CalculationDef, Expr, apply_named, apply_named_with_args, eval};
+pub use expr::{
+    BinaryOp, BuiltinFn, CalculationDef, CalculationSource, EvalContext, EvalHost, Expr, ExprRef,
+    ExprSource, FillReport, KeysetExpr, PlanNode, ProjectedExpr, RecordHost, SnapshotHost,
+    StaticExpr, Template, TemplateEnv, Traversal, TrustLevel, UnaryOp, apply_named,
+    apply_named_with_args, bind_and_type, bind_expr, bind_filled_and_type, bind_filled_expr,
+    check_literal_null_eq, compare_expr_values, eval_expr, fill_template, synth_type,
+    typecheck_expr,
+};
 pub use extension::ResourceExtension;
 pub use filter::{Filter, all_of, any_of, in_list, like_matches, text_matches};
 pub use guarded::Guarded;
@@ -108,9 +115,7 @@ pub use policy::{
     redact_fields,
 };
 pub use presentation::{PresentedValue, RawRecord, RelationshipSource, View};
-pub use read_plan::{
-    ClientExpr, Traversal, TrustedExpr, plan_client_sort, plan_filter, related_read_filter,
-};
+pub use read_plan::{ClientExpr, TrustedExpr, plan_client_sort, plan_filter, related_read_filter};
 pub use registry::{BoxFuture, DataLayerRegistry, DynDataLayer, DynSchemaSupport, StoreRegistry};
 pub use rel::Rel;
 pub use resource::{
@@ -142,6 +147,16 @@ pub struct InputUnset;
 /// Typestate marker: a required action input has been set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputSet;
+
+#[macro_export]
+macro_rules! static_expr {
+    ($expr:expr) => {
+        $crate::ExprSource::cached(|| {
+            static CACHE: ::std::sync::OnceLock<$crate::StaticExpr> = ::std::sync::OnceLock::new();
+            CACHE.get_or_init(|| $crate::StaticExpr::new($expr))
+        })
+    };
+}
 
 #[macro_export]
 macro_rules! fields {

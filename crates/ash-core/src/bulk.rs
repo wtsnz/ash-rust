@@ -629,7 +629,7 @@ pub async fn bulk_destroy<R: Resource, D: TransactionSupport + 'static, I: Clone
     in_scope(ctx, scope, ids.len(), move |ctx| async move {
         // Fetch existing records for authorization, cascading deletes, and notifications.
         // Tenant scope must match Query::load so knowing a UUID is not enough to delete across tenants.
-        let id_filter = Filter::In(pk.to_string(), ids);
+        let id_filter = Filter::in_list(pk, ids);
         let (filter, tenant) =
             visible_scope(&R::DEF, Some(id_filter), ctx.tenant().map(str::to_owned))?;
         let rows = ctx
@@ -957,7 +957,10 @@ where
                         || plan.update.set.iter().any(|(name, expr)| {
                             Some(name.as_str()) != updated_at
                                 && !(name == pk
-                                    && matches!(expr, crate::AtomicExpr::Field(f) if f == pk))
+                                    && matches!(
+                                        expr,
+                                        crate::Expr::Ref(r) if r.path.is_empty() && r.field == pk
+                                    ))
                                 && expr.known().is_none()
                         })
                 })

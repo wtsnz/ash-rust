@@ -1,9 +1,10 @@
 use syn::parse::ParseStream;
 use syn::parse::discouraged::Speculative;
-use syn::{Error, Ident, Lit, Result, Token, Type};
+use syn::{Error, Ident, Result, Token, Type};
 
-use crate::define::ast::{AggregateFilterSpec, AggregateKindSpec, AggregateSpec};
+use crate::define::ast::{AggregateKindSpec, AggregateSpec, BinaryOpSpec, ExprSpec};
 
+use super::expr::parse_expr;
 use super::helpers::require_semi;
 
 pub fn parse_aggregates(input: ParseStream, errors: &mut Vec<Error>) -> Vec<AggregateSpec> {
@@ -88,9 +89,7 @@ fn parse_one_aggregate(input: ParseStream, errors: &mut Vec<Error>) -> Result<Ag
     })
 }
 
-pub fn parse_optional_aggregate_filter(
-    content: ParseStream,
-) -> Result<Option<AggregateFilterSpec>> {
+pub fn parse_optional_aggregate_filter(content: ParseStream) -> Result<Option<ExprSpec>> {
     if content.is_empty() {
         return Ok(None);
     }
@@ -109,26 +108,30 @@ pub fn parse_optional_aggregate_filter(
     } else if content.peek(Token![=]) {
         let _: Token![=] = content.parse()?;
     }
-    let field: Ident = content.parse()?;
-    let is_ne = if content.peek(Token![!=]) {
-        let _: Token![!=] = content.parse()?;
-        true
-    } else if content.peek(Token![==]) {
-        let _: Token![==] = content.parse()?;
-        false
-    } else if content.peek(Token![=]) {
-        let _: Token![=] = content.parse()?;
-        false
-    } else {
-        return Err(Error::new_spanned(
-            field,
-            "expected `==`, `!=`, or `=` in filter",
-        ));
-    };
-    let value: Lit = content.parse()?;
-    if is_ne {
-        Ok(Some(AggregateFilterSpec::Ne { field, value }))
-    } else {
-        Ok(Some(AggregateFilterSpec::Eq { field, value }))
+
+    // Legacy compatibility: `filter: status = "open"` (single `=` instead of `==`).
+    let fork = content.fork();
+    if let Ok(field) = fork.parse::<Ident>()
+        && fork.peek(Token![=])
+        && !fork.peek(Token![==])
+    {
+        let _: Ident = content.parse()?;
+        let eq: Token![=] = content.parse()?;
+        let rhs = parse_expr(content)?;
+        return Ok(Some(ExprSpec::Binary {
+            op: BinaryOpSpec::Eq,
+            left: Box::new(ExprSpec::Ref {
+                path: Vec::new(),
+                field,
+            }),
+            right: Box::new(rhs),
+            span: eq.span,
+        }));
     }
+
+    let expr = parse_expr(content)?;
+    if !content.is_empty() {
+        return Err(content.error("unexpected token in aggregate filter expression"));
+    }
+    Ok(Some(expr))
 }

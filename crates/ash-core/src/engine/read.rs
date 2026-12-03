@@ -52,7 +52,14 @@ pub(crate) fn scope_discovery(
         match *preparation {
             PreparationDef::Filter(build) => {
                 let filter = build().into_filter();
-                if !matches!(&filter, Filter::IsNil(field) if Some(field.as_str()) == soft_delete) {
+                let is_soft_delete = matches!(
+                    filter.as_expr(),
+                    crate::expr::Expr::Unary {
+                        op: crate::expr::UnaryOp::IsNil,
+                        expr,
+                    } if matches!(expr.as_ref(), crate::expr::Expr::Ref(r) if r.path.is_empty() && Some(r.field.as_str()) == soft_delete)
+                );
+                if !is_soft_delete {
                     filters.push(filter);
                 }
             }
@@ -91,9 +98,10 @@ pub(crate) fn scope_discovery(
         query.tenant.as_deref(),
         crate::TrustedExpr::Filter(Filter::and(filters)),
     )?;
-    let filter = match planned {
-        Filter::True => None,
-        filter => Some(filter),
+    let filter = if planned.is_true() {
+        None
+    } else {
+        Some(planned)
     };
     let (filter, tenant) = apply_tenant_scope(resource, filter, query.tenant.take())?;
     query.filter = filter;

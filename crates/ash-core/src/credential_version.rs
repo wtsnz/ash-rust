@@ -1,6 +1,6 @@
 //! Resource-level credential versioning, applied within each backend write.
 
-use crate::{AtomicExpr, AtomicUpdate, FieldMap, ResourceDef, Value};
+use crate::{AtomicUpdate, Expr, FieldMap, ResourceDef, Value};
 
 /// A password hash and the version invalidating JWT sessions when that hash changes.
 #[derive(Clone, Copy, Debug)]
@@ -39,27 +39,21 @@ impl CredentialVersionRule {
             let hash = hash.clone();
             update.set(
                 rule.version_field,
-                AtomicExpr::If {
-                    condition: Box::new(AtomicExpr::DistinctFrom(
-                        Box::new(AtomicExpr::field(rule.hash_field)),
-                        Box::new(hash),
-                    )),
-                    then: Box::new(AtomicExpr::Add(
-                        Box::new(AtomicExpr::field(rule.version_field)),
-                        Box::new(AtomicExpr::value(1i64)),
-                    )),
-                    otherwise: Box::new(AtomicExpr::field(rule.version_field)),
-                },
+                Expr::if_else(
+                    Expr::field(rule.hash_field).is_distinct_from(hash),
+                    Expr::field(rule.version_field) + Expr::lit(1i64),
+                    Expr::field(rule.version_field),
+                ),
             );
         } else if supplied_version {
-            update.set(rule.version_field, AtomicExpr::field(rule.version_field));
+            update.set(rule.version_field, Expr::field(rule.version_field));
         }
     }
 
     pub fn update(resource: &ResourceDef, fields: &FieldMap) -> AtomicUpdate {
         let mut update = AtomicUpdate::default();
         for (name, value) in fields {
-            update.set(name.clone(), AtomicExpr::Value(value.clone()));
+            update.set(name.clone(), Expr::Lit(value.clone()));
         }
         Self::apply(resource, &mut update);
         update

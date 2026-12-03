@@ -69,14 +69,14 @@ pub fn calculation_visible(
         return Ok(false);
     }
     if let Some(calc) = resource.calculation(name)
-        && calc.expr.is_custom()
+        && calc.is_custom()
         && !calc.declassify
     {
         for dependency in calc.validate_dependencies(resource)? {
             let attribute = resource
-                .attribute(dependency)
+                .attribute(&dependency)
                 .expect("validated dependency");
-            let value = row.get(dependency).cloned().unwrap_or(Value::Null);
+            let value = row.get(&dependency).cloned().unwrap_or(Value::Null);
             if crate::presentation::project_value(attribute.ty, actor, value)?.has_forbidden() {
                 return Ok(false);
             }

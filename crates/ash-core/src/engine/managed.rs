@@ -495,7 +495,8 @@ async fn manage<D: DataLayer>(
                         .access()
                         .related_rows(
                             dest,
-                            rel.destination_filter(&parent).unwrap_or(Filter::False),
+                            rel.destination_filter(&parent)
+                                .unwrap_or_else(Filter::false_),
                             false,
                         )
                         .await?
