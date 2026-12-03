@@ -192,7 +192,7 @@ impl CommittedEvent {
             tenant: self.context.tenant().map(str::to_owned),
             metadata: allowed,
             actor_id: actor_id
-                .then(|| self.context.actor().map(|actor| actor.id))
+                .then(|| self.context.actor().map(|actor| actor.id.clone()))
                 .flatten(),
         })
     }

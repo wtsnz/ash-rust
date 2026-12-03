@@ -772,6 +772,25 @@ policies {
 }
 ```
 
+### Actors and their keys
+An `Actor`'s `id` is the primary key of the record it acts as, of any scalar key type,
+as Ash's `^actor(:id)` is: `Actor::new(uuid)`, `Actor::new(42_i64)` or
+`Actor::new("alice")` give an `ActorId::Uuid`, `Int` or `String`.
+`relates_to_actor(field)` compares the field with that key as the field's type, in the
+data layer, and `change relate_actor(field)` writes it, on create and on atomic
+updates. An actor whose key has another type than the field (a UUID actor and an
+integer column) relates to no record, and `relate_actor` fails the field's type check.
+A field policy can relate the record's own key to the actor:
+
+```rust
+field_policies {
+    field email {
+        authorize_if relates_to_actor(id);
+        authorize_if actor_attribute_equals(role, "admin");
+    }
+}
+```
+
 ### Expressive Negative Primitives
 - `forbid_if(check)`: Immediately denies authorization if the check evaluates to `true`.
 - `forbid_unless(check)`: Immediately denies authorization if the check evaluates to `false`.

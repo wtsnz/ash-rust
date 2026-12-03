@@ -65,7 +65,7 @@ pub use action::{
     MetadataDef, Pagination, PersistKind, PreparationDef, Validation, ValidationContext,
     apply_argument_defaults,
 };
-pub use actor::Actor;
+pub use actor::{Actor, ActorId};
 pub use aggregate::{AggregateDef, AggregateFilter, AggregateKind};
 pub use ash_macros::{AshEnum, AshTypedMap, AshUnion, Resource, define, domain, resource};
 pub use atomic::{Atomic, AtomicCondition, AtomicContext, AtomicExpr, AtomicUpdate};

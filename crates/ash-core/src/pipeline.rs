@@ -197,7 +197,9 @@ pub fn apply_changes_with_context(
             },
             Change::RelateActor { field } => {
                 let actor = actor.ok_or(Error::Forbidden)?;
-                fields.insert((*field).to_string(), Value::Uuid(actor.id));
+                // Its value is the actor's key; an attribute of another key type fails
+                // validation.
+                fields.insert((*field).to_string(), actor.id.to_value());
             }
             Change::SetFromArgument { field, argument } => {
                 if let Some(val) = arguments.get(*argument) {

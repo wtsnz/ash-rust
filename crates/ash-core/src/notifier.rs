@@ -20,7 +20,7 @@ pub struct Notification {
     pub tenant: Option<String>,
     pub metadata: FieldMap,
     /// Present only when a bootstrap notifier grant explicitly requests actor IDs.
-    pub actor_id: Option<uuid::Uuid>,
+    pub actor_id: Option<crate::ActorId>,
 }
 
 impl Notification {

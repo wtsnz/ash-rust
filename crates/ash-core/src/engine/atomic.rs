@@ -322,7 +322,7 @@ pub(crate) fn plan_update(
             }
             Change::RelateActor { field } => {
                 let actor = actor.ok_or(Error::Forbidden)?;
-                update.set(*field, AtomicExpr::value(actor.id));
+                update.set(*field, AtomicExpr::value(actor.id.to_value()));
             }
             Change::SetFromArgument { field, argument } => {
                 if let Some(value) = arguments.get(*argument) {

@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use ash_core::{
-    Context, DataLayer, Inet, Notification, Notifier, Result, UtcDateTime, Value, resource,
+    ActorId, Context, DataLayer, Inet, Notification, Notifier, Result, UtcDateTime, Value, resource,
 };
 use uuid::Uuid;
 
@@ -73,7 +73,8 @@ impl<D: DataLayer + Send + Sync + 'static> Notifier for AuditNotifier<D> {
             };
             OpsEvent::record(&self.store)
                 .line(notification.tenant.clone())
-                .actor_id(notification.actor_id)
+                // Crew and transponders have UUID keys.
+                .actor_id(notification.actor_id.as_ref().and_then(ActorId::as_uuid))
                 .resource(notification.resource)
                 .action(notification.action.clone())
                 // Every resource the line audits has a UUID key.

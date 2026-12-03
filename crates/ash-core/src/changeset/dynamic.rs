@@ -307,6 +307,7 @@ impl DynamicChangeset {
         for fp in resource.field_policies {
             if !accepted.contains_key(fp.field)
                 && !crate::policy::eval_policy_effects(
+                    resource,
                     fp.checks,
                     ctx.authorization_actor(),
                     existing,
