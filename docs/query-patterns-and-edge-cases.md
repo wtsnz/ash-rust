@@ -47,10 +47,11 @@ E-commerce catalogs, issue trackers, and customer portals allow users to filter 
 When rendering collections of parents with their children (e.g. 50 tickets with their representatives and tags), issuing a query per parent yields the classic $N+1$ query disaster.
 
 * **Pattern**:
-  * **PostgreSQL**: `SELECT * FROM comments WHERE post_id = ANY($1)` (single array parameter).
-  * **SQLite**: `SELECT * FROM comments WHERE post_id IN (SELECT value FROM json_each(?))` (single JSON array parameter).
+  * **PostgreSQL**: `SELECT * FROM comments WHERE post_id = ANY($1)` (single array parameter), or `CROSS JOIN LATERAL (...) AS "__ash_d"` when a nested relationship is paged per parent (`limit`/`offset`).
+  * **SQLite**: `SELECT * FROM comments WHERE post_id IN (SELECT value FROM json_each(?))` (single JSON array parameter), with per-parent paging applied after grouping.
 * **Ash-Rust Solution**:
-  * `ash-graphql` uses `AshBatchLoader` via `DataLoader` to batch-resolve relationship keys.
+  * `ash-core` owns one recursive breadth-first relationship loader (`RelatedQuery`, typed `Load<R>`, `Query::load_rel_with`, `Query::with_load`, `Load::load_on` / `Load::load_one`, `load_on` / `load_one_on`, and `load_views`): every level issues a single batched query across all parent records (or two batched queries — join table then destination — for unpaged `many_to_many` or when the join action defines `after_action` hooks), running sibling loads concurrently and applying the destination read action's preparations (`filter`, `sort`, `limit`, `offset`, `after_action`), read policies, tenancy, and field-policy redaction at every depth.
+  * Both `ash-graphql` preloading and `ash-typescript` RPC nested loading delegate their non-paged relationship trees to `ash_core::load_views` (and `ash-graphql` also retains `AshBatchLoader` via `DataLoader` for fallback resolvers).
   * `Filter::in_list` compiles via `SqlDialect::render_in_list` into high-performance single-parameter statements on both database engines (falling back to explicit `IN (...)` when the list contains `NULL` to preserve SQL 3VL parity).
 
 ---
@@ -205,3 +206,5 @@ Every pattern and edge case is tested continuously in CI:
    - `crates/ash-sql/tests/compiler_tests.rs` (`test_text_filters_escape_wildcards_per_dialect`).
    - `crates/ash-core/tests/text_filters.rs` (`text_filters_match_in_memory_and_sqlite`).
    - `crates/cargo-ash/tests/migrations/queries.rs` (`text_filters_match_literally_and_respect_case`, SQLite and Postgres).
+9. **Typed Nested & Shaped Relationship Loads (`Load<R>`, `load_rel_with`, `load_on`)**:
+   - `crates/ash-postgres/tests/typed_nested_loads.rs` (`typed_nested_loads_in_memory`, `typed_nested_loads_in_sqlite`, `typed_nested_loads_in_postgres`): Chirper `Chirp -> author -> chirps_count`, 3-level filtered/sorted/paged loads with calculations, aggregates, M2M tags, explicit destination actions and `after_action` hooks, query-count batching checks, multi-depth read/field policies & tenancy, and `load_on` / `load_with`.

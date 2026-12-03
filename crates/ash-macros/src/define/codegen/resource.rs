@@ -807,85 +807,98 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
             });
         }
     }
+    let mut merge_loaded_stmts = Vec::new();
     for c in &def.calculations {
         let id = &c.ident;
         let name_str = id.to_string();
         let inner = option_inner(&c.ty).unwrap_or(&c.ty);
-        if is_integer(inner) {
+        let parse_expr = if is_integer(inner) {
             let conv = try_from_i64(inner, quote!(n));
-            from_inits.push(quote! {
-                #id: match ::ash_core::optional_int(fields, #name_str)? {
+            quote! {
+                match ::ash_core::optional_int(fields, #name_str)? {
                     ::std::option::Option::Some(n) => ::std::option::Option::Some(#conv),
                     ::std::option::Option::None => ::std::option::Option::None,
                 }
-            });
+            }
         } else if is_string(inner) {
-            from_inits.push(quote! {
-                #id: match fields.get(#name_str) {
+            quote! {
+                match fields.get(#name_str) {
                     ::std::option::Option::Some(::ash_core::Value::String(s)) => ::std::option::Option::Some(s.clone()),
                     _ => ::std::option::Option::None,
                 }
-            });
+            }
         } else if is_bool(inner) {
-            from_inits.push(quote! {
-                #id: match fields.get(#name_str) {
+            quote! {
+                match fields.get(#name_str) {
                     ::std::option::Option::Some(::ash_core::Value::Bool(b)) => ::std::option::Option::Some(*b),
                     _ => ::std::option::Option::None,
                 }
-            });
+            }
         } else if is_uuid(inner) {
-            from_inits.push(quote! { #id: ::ash_core::optional_uuid(fields, #name_str)? });
+            quote! { ::ash_core::optional_uuid(fields, #name_str)? }
         } else {
-            from_inits.push(quote! {
-                #id: match fields.get(#name_str) {
+            quote! {
+                match fields.get(#name_str) {
                     ::std::option::Option::Some(::ash_core::Value::Null)
                     | ::std::option::Option::None => ::std::option::Option::None,
                     ::std::option::Option::Some(v) => {
                         ::std::option::Option::Some(<#inner as ::ash_core::AshType>::from_value(v)?)
                     }
                 }
-            });
-        }
+            }
+        };
+        from_inits.push(quote! { #id: #parse_expr });
+        merge_loaded_stmts.push(quote! {
+            if fields.contains_key(#name_str) {
+                self.#id = #parse_expr;
+            }
+        });
     }
     for agg in &def.aggregates {
         let id = &agg.ident;
         let name_str = id.to_string();
         let inner = option_inner(&agg.ty).unwrap_or(&agg.ty);
-        if is_integer(inner) {
+        let parse_expr = if is_integer(inner) {
             let conv = try_from_i64(inner, quote!(n));
-            from_inits.push(quote! {
-                #id: match ::ash_core::optional_int(fields, #name_str)? {
+            quote! {
+                match ::ash_core::optional_int(fields, #name_str)? {
                     ::std::option::Option::Some(n) => ::std::option::Option::Some(#conv),
                     ::std::option::Option::None => ::std::option::Option::None,
                 }
-            });
+            }
         } else if is_bool(inner) {
-            from_inits.push(quote! {
-                #id: match fields.get(#name_str) {
+            quote! {
+                match fields.get(#name_str) {
                     ::std::option::Option::Some(::ash_core::Value::Bool(b)) => ::std::option::Option::Some(*b),
                     _ => ::std::option::Option::None,
                 }
-            });
+            }
         } else if is_string(inner) {
-            from_inits.push(quote! {
-                #id: match fields.get(#name_str) {
+            quote! {
+                match fields.get(#name_str) {
                     ::std::option::Option::Some(::ash_core::Value::String(s)) => ::std::option::Option::Some(s.clone()),
                     _ => ::std::option::Option::None,
                 }
-            });
+            }
         } else if is_uuid(inner) {
-            from_inits.push(quote! { #id: ::ash_core::optional_uuid(fields, #name_str)? });
+            quote! { ::ash_core::optional_uuid(fields, #name_str)? }
         } else {
-            from_inits.push(quote! {
-                #id: match fields.get(#name_str) {
+            quote! {
+                match fields.get(#name_str) {
                     ::std::option::Option::Some(::ash_core::Value::Null)
                     | ::std::option::Option::None => ::std::option::Option::None,
                     ::std::option::Option::Some(v) => {
                         ::std::option::Option::Some(<#inner as ::ash_core::AshType>::from_value(v)?)
                     }
                 }
-            });
-        }
+            }
+        };
+        from_inits.push(quote! { #id: #parse_expr });
+        merge_loaded_stmts.push(quote! {
+            if fields.contains_key(#name_str) {
+                self.#id = #parse_expr;
+            }
+        });
     }
     for r in &def.relationships {
         let id = &r.ident;
@@ -902,8 +915,8 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
             RelType::BelongsTo | RelType::HasOne => {
                 attach_arms.push(quote! {
                     #name_str => {
-                        self.#id = ::ash_core::Rel::of(match related.first() {
-                            ::std::option::Option::Some(row) => ::std::option::Option::Some(<#dest as ::ash_core::Resource>::from_fields(row)?),
+                        self.#id = ::ash_core::Rel::of(match related.into_iter().next() {
+                            ::std::option::Option::Some(row) => ::std::option::Option::Some(<#dest as ::ash_core::Resource>::from_loaded(row)?),
                             ::std::option::Option::None => ::std::option::Option::None,
                         });
                         Ok(())
@@ -915,8 +928,8 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
                     #name_str => {
                         self.#id = ::ash_core::Rel::of(
                             related
-                                .iter()
-                                .map(<#dest as ::ash_core::Resource>::from_fields)
+                                .into_iter()
+                                .map(<#dest as ::ash_core::Resource>::from_loaded)
                                 .collect::<::ash_core::Result<::std::vec::Vec<_>>>()?,
                         );
                         Ok(())
@@ -1482,8 +1495,9 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
             fn attach(
                 &mut self,
                 name: &str,
-                related: ::std::vec::Vec<::ash_core::FieldMap>,
+                related: ::std::vec::Vec<::ash_core::LoadedRow>,
             ) -> ::ash_core::Result<()> {
+                let _ = &related;
                 match name {
                     #(#attach_arms)*
                     other => Err(::ash_core::Error::Invalid(::std::format!(
@@ -1491,6 +1505,15 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
                         stringify!(#resource)
                     ))),
                 }
+            }
+
+            fn merge_loaded_fields(
+                &mut self,
+                fields: &::ash_core::FieldMap,
+            ) -> ::ash_core::Result<()> {
+                let _ = fields;
+                #(#merge_loaded_stmts)*
+                Ok(())
             }
 
             #run_generic

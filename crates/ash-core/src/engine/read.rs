@@ -1,6 +1,8 @@
 //! What a read sees. Typed queries, relationship loads, and the GraphQL resolvers all
 //! build their reads here, so they agree on preparations, policies and tenancy.
 
+use std::borrow::Cow;
+
 use crate::action::{ActionDef, PreparationDef};
 use crate::actor::Actor;
 use crate::data_layer::{CompiledQuery, Sort};
@@ -63,6 +65,22 @@ pub(crate) fn scope_discovery(
     scope_discovery_with_filled(resource, action, actor, arguments, query, hard, Vec::new())
 }
 
+/// Applies default values for any omitted arguments on `action` without cloning when
+/// every defaulted argument is already present.
+fn resolve_read_arguments<'a>(action: &ActionDef, arguments: &'a FieldMap) -> Cow<'a, FieldMap> {
+    if action
+        .arguments
+        .iter()
+        .any(|arg| arg.default.is_some() && !arguments.contains_key(arg.name))
+    {
+        let mut effective = arguments.clone();
+        crate::apply_argument_defaults(action.arguments, &mut effective);
+        Cow::Owned(effective)
+    } else {
+        Cow::Borrowed(arguments)
+    }
+}
+
 fn scope_discovery_with_filled(
     resource: &ResourceDef,
     action: &ActionDef,
@@ -72,6 +90,8 @@ fn scope_discovery_with_filled(
     hard: bool,
     already_filled: Vec<Filter>,
 ) -> Result<CompiledQuery> {
+    let arguments = resolve_read_arguments(action, arguments);
+    let arguments = arguments.as_ref();
     let soft_delete = hard
         .then(|| {
             resource
@@ -167,6 +187,15 @@ pub fn after_read(
     arguments: &FieldMap,
     records: &mut [FieldMap],
 ) -> Result<()> {
+    if !action
+        .preparations
+        .iter()
+        .any(|p| matches!(p, PreparationDef::AfterAction(_)))
+    {
+        return Ok(());
+    }
+    let arguments = resolve_read_arguments(action, arguments);
+    let arguments = arguments.as_ref();
     let mut raw: Vec<crate::RawRecord> = records
         .iter_mut()
         .map(|fields| std::mem::take(fields).into())
