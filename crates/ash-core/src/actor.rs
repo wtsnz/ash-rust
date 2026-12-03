@@ -250,8 +250,10 @@ impl Actor {
         self.system
     }
 
-    pub(crate) fn cursor_identity(&self) -> (&ActorId, &HashMap<String, Value>) {
-        (&self.id, &self.attributes)
+    pub(crate) fn cursor_identity(
+        &self,
+    ) -> (&ActorId, Option<&'static str>, &HashMap<String, Value>) {
+        (&self.id, self.resource, &self.attributes)
     }
 
     pub fn with(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
