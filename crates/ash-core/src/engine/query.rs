@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -16,8 +16,8 @@ use crate::value::{FieldMap, Value};
 use super::pagination::{Page, keyset_sort};
 use super::read::scope_read;
 use super::relations::{
-    RelatedQuery, load_related_loaded, push_load, validate_related_query,
-    validate_related_query_rel,
+    RelatedQuery, load_related_loaded_unchecked, merge_action_and_args, merge_sorts, push_load,
+    validate_related_query, validate_related_query_rel,
 };
 
 /// Typed load plan for resource `R`.
@@ -200,6 +200,16 @@ impl<R: Resource> Load<R> {
     pub fn merge(mut self, other: Load<R>) -> Self {
         self.query.merge(other.query);
         self
+    }
+
+    /// Executes this load plan on a batch of already-fetched records, matching `Ash.load/3`.
+    pub async fn load_on<D: DataLayer>(&self, ctx: &Context<D>, records: Vec<R>) -> Result<Vec<R>> {
+        load_on(ctx, records, self.clone()).await
+    }
+
+    /// Executes this load plan on a single already-fetched record, matching `Ash.load/3`.
+    pub async fn load_one<D: DataLayer>(&self, ctx: &Context<D>, record: R) -> Result<R> {
+        load_one_on(ctx, record, self.clone()).await
     }
 }
 
@@ -397,16 +407,16 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
     /// Applies a reusable [`Load<R>`] plan onto this query.
     pub fn with_load(mut self, plan: Load<R>) -> Self {
         let query = plan.query;
-        if let Some(action) = query.action {
-            self.action = Some(action);
-        }
-        self.arguments.extend(query.arguments);
+        merge_action_and_args(
+            &mut self.action,
+            &mut self.arguments,
+            query.action,
+            query.arguments,
+        );
         if let Some(filter) = query.filter {
             self = self.filter(filter);
         }
-        for sort in query.sort {
-            self.sort.push(sort);
-        }
+        merge_sorts(&mut self.sort, query.sort);
         if let Some(limit) = query.limit {
             self.limit = Some(limit);
         }
@@ -482,7 +492,7 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
         }
 
         for (rel_name, rel_query) in &this.loads {
-            validate_related_query_rel(&R::DEF, rel_name, rel_query, 0)?;
+            validate_related_query_rel(&R::DEF, rel_name, rel_query, 1)?;
         }
 
         // The calculations and aggregates the field policies check load too, so the
@@ -529,38 +539,43 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
             .await?;
         super::read::after_read(action, &this.arguments, &mut rows)?;
 
+        let presenter = this.ctx.presenter(&R::DEF)?;
         let mut row_related: Vec<Vec<(String, Vec<LoadedRow>)>> = vec![Vec::new(); rows.len()];
+        let mut precomputed_hidden: Option<Vec<HashSet<String>>> = None;
         if !this.loads.is_empty() && !rows.is_empty() {
-            let env = this.ctx.template_env();
-            let hidden_per_row: Vec<Vec<&'static str>> = if R::DEF.field_policies.is_empty() {
-                vec![Vec::new(); rows.len()]
-            } else {
-                rows.iter()
-                    .map(|row| crate::policy::hidden_fields_with_env(&R::DEF, &env, row))
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let check_rel_policies = this
+                .loads
+                .iter()
+                .any(|(rel_name, _)| presenter.has_field_policy(rel_name));
+            if check_rel_policies {
+                let hidden = rows
+                    .iter()
+                    .map(|row| presenter.hidden_fields_for(row))
+                    .collect::<Result<Vec<_>>>()?;
+                precomputed_hidden = Some(hidden);
+            }
             let rows_ref: &[FieldMap] = &rows;
-            let hidden_ref: &[Vec<&'static str>] = &hidden_per_row;
+            let hidden_ref: Option<&[HashSet<String>]> = precomputed_hidden.as_deref();
             let loaded_rels =
                 try_join_all(this.loads.iter().map(|(rel_name, rel_query)| async move {
-                    let sources: Vec<FieldMap> = if R::DEF.field_policies.is_empty() {
-                        rows_ref.to_vec()
-                    } else {
-                        rows_ref
+                    let sources: Vec<Option<&FieldMap>> = match hidden_ref {
+                        None => rows_ref.iter().map(Some).collect(),
+                        Some(hidden_rows) => rows_ref
                             .iter()
-                            .zip(hidden_ref)
+                            .zip(hidden_rows)
                             .map(|(row, hidden)| {
-                                if hidden.contains(&rel_name.as_str()) {
-                                    FieldMap::new()
-                                } else {
-                                    row.clone()
-                                }
+                                (!hidden.contains(rel_name.as_str())).then_some(row)
                             })
-                            .collect()
+                            .collect(),
                     };
-                    let groups =
-                        load_related_loaded(this.ctx, &R::DEF, rel_name, &sources, rel_query)
-                            .await?;
+                    let groups = load_related_loaded_unchecked(
+                        this.ctx,
+                        &R::DEF,
+                        rel_name,
+                        &sources,
+                        rel_query,
+                    )
+                    .await?;
                     Ok::<_, Error>((rel_name.clone(), groups))
                 }))
                 .await?;
@@ -571,24 +586,45 @@ impl<'a, R: Resource, D: DataLayer> Query<'a, R, D> {
                 }
             }
         }
-        let presenter = this.ctx.presenter(&R::DEF)?;
         let mut records = Vec::with_capacity(rows.len());
         let mut keysets = Vec::new();
-        for (row, related) in rows.into_iter().zip(row_related) {
-            if let Some(sort) = keyset_sort {
-                keysets.push(this.ctx.seal_keyset_with_distinct(
-                    &R::DEF,
-                    action.name,
-                    sort,
-                    query.distinct_on.as_ref(),
-                    &row,
-                )?);
+        match precomputed_hidden {
+            Some(hidden_rows) => {
+                for ((row, related), hidden) in rows.into_iter().zip(row_related).zip(hidden_rows) {
+                    if let Some(sort) = keyset_sort {
+                        keysets.push(this.ctx.seal_keyset_with_distinct(
+                            &R::DEF,
+                            action.name,
+                            sort,
+                            query.distinct_on.as_ref(),
+                            &row,
+                        )?);
+                    }
+                    let mut fields = presenter.present_fields_with_hidden(row.into(), hidden)?;
+                    for operand in &operands {
+                        fields.remove(*operand);
+                    }
+                    records.push(R::from_loaded(LoadedRow { fields, related })?);
+                }
             }
-            let mut fields = presenter.present_fields(row.into())?;
-            for operand in &operands {
-                fields.remove(*operand);
+            None => {
+                for (row, related) in rows.into_iter().zip(row_related) {
+                    if let Some(sort) = keyset_sort {
+                        keysets.push(this.ctx.seal_keyset_with_distinct(
+                            &R::DEF,
+                            action.name,
+                            sort,
+                            query.distinct_on.as_ref(),
+                            &row,
+                        )?);
+                    }
+                    let mut fields = presenter.present_fields(row.into())?;
+                    for operand in &operands {
+                        fields.remove(*operand);
+                    }
+                    records.push(R::from_loaded(LoadedRow { fields, related })?);
+                }
             }
-            records.push(R::from_loaded(LoadedRow { fields, related })?);
         }
         Ok((records, keysets))
     }
@@ -857,20 +893,38 @@ pub fn query<R: Resource, D: DataLayer>(ctx: &Context<D>) -> Query<'_, R, D> {
 /// Loads calculations, aggregates, and nested relationships onto already-fetched records,
 /// matching Elixir Ash's `Ash.load/3`.
 ///
-/// - When `plan` only loads relationships (and no field policy hides a required source key
-///   or relationship field on `R`), no root query is issued — only one batched query per
-///   relationship level.
-/// - When `plan` loads calculations or aggregates on `R` (or must recover a field-policy
-///   hidden foreign key), `R` is re-read once by primary key through `plan`'s read action
-///   (applying read policies, preparations, tenancy, and field-policy redaction), and the
-///   newly computed values are merged into the caller's records in their original order,
-///   preserving already-loaded relationships.
+/// - Root `filter`, `sort`, `limit`, and `offset` clauses on `plan` are rejected with
+///   [`Error::Invalid`]: apply query shaping to nested relationship loads or use
+///   [`Query::with_load`].
+/// - When `plan` only loads relationships (with no explicit root `action`/`arguments`,
+///   and no field policy hiding a required source key or relationship field on `R`), no
+///   root query is issued — only one batched query per relationship level.
+/// - When `plan` loads calculations or aggregates on `R`, specifies a root `action` or
+///   `arguments`, or must recover a field-policy hidden foreign key / evaluate a
+///   relationship field policy, `R` is re-read once by primary key through `plan`'s read
+///   action with `limit`, `offset`, and `sort` cleared (matching Ash's `reselect_and_load`),
+///   applying read policies, filter preparations, `after_action` hooks, tenancy, and
+///   field-policy redaction. Newly computed values are merged into the caller's records in
+///   their original order, preserving already-loaded relationships.
+/// - Records missing from the re-select (e.g., deleted between the initial read and
+///   `load_on`, or excluded by the re-select action's read policies) are left untouched,
+///   matching Ash's `reselect_and_load`, and no related rows are loaded for them.
 pub async fn load_on<R: Resource, D: DataLayer>(
     ctx: &Context<D>,
     mut records: Vec<R>,
     plan: Load<R>,
 ) -> Result<Vec<R>> {
     let query = plan.into_related_query();
+    if query.filter.is_some()
+        || !query.sort.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
+        return Err(Error::Invalid(format!(
+            "load_on on `{}` does not accept root filter, sort, limit, or offset; apply them to nested relationship loads or use `Query::with_load`",
+            R::DEF.name
+        )));
+    }
     validate_related_query(&R::DEF, &query, 0)?;
 
     if records.is_empty()
@@ -894,12 +948,18 @@ pub async fn load_on<R: Resource, D: DataLayer>(
             });
             rel_policy || hidden_source_col
         });
-
-    let env = ctx.template_env();
-
-    let (raw_sources, hidden_per_row): (Vec<FieldMap>, Vec<Vec<&'static str>>) = if need_derived
+    let need_reselect = need_derived
         || need_reselect_for_rel
-    {
+        || query.action.is_some()
+        || !query.arguments.is_empty();
+
+    let by_pk: BTreeMap<Vec<Value>, FieldMap>;
+    let record_pks: Vec<Vec<Value>>;
+    let direct_fields: Vec<FieldMap>;
+    let present_in_reselect: Vec<bool>;
+    let mut precomputed_hidden: Option<Vec<Option<HashSet<String>>>> = None;
+
+    if need_reselect {
         let pk_cols: Vec<&'static str> = R::DEF
             .attributes
             .iter()
@@ -909,7 +969,7 @@ pub async fn load_on<R: Resource, D: DataLayer>(
         if pk_cols.is_empty() {
             return Err(Error::NoPrimaryKey(R::DEF.name));
         }
-        let record_pks: Vec<Vec<Value>> = records
+        record_pks = records
             .iter()
             .map(|record| {
                 if pk_cols.len() == 1 {
@@ -946,8 +1006,7 @@ pub async fn load_on<R: Resource, D: DataLayer>(
         };
 
         let action = read_action(&R::DEF, query.action.as_deref())?;
-        let mut arguments = query.arguments.clone();
-        crate::apply_argument_defaults(action.arguments, &mut arguments);
+        let arguments = &query.arguments;
 
         let mut calculations = query.calculations.clone();
         let mut aggregates = query.aggregates.clone();
@@ -966,11 +1025,11 @@ pub async fn load_on<R: Resource, D: DataLayer>(
             }
         }
 
-        let scoped = scope_read(
+        let mut scoped = scope_read(
             &R::DEF,
             action,
             ctx.authorization_actor(),
-            &arguments,
+            arguments,
             CompiledQuery {
                 filter: Some(pk_filter),
                 select: None,
@@ -982,13 +1041,19 @@ pub async fn load_on<R: Resource, D: DataLayer>(
                 ..CompiledQuery::default()
             },
         )?;
+        // Match Ash's `reselect_and_load`: PK re-select never drops records due to the
+        // read action's default limit, offset, or sort preparations.
+        scoped.limit = None;
+        scoped.offset = None;
+        scoped.sort.clear();
+
         let mut reloaded = ctx
             .raw_data()
             .run_query(&crate::QueryPlan::new(ctx, &R::DEF, &scoped))
             .await?;
-        super::read::after_read(action, &arguments, &mut reloaded)?;
+        super::read::after_read(action, arguments, &mut reloaded)?;
 
-        let by_pk: BTreeMap<Vec<Value>, FieldMap> = reloaded
+        by_pk = reloaded
             .into_iter()
             .map(|row| {
                 let key = pk_cols
@@ -998,14 +1063,30 @@ pub async fn load_on<R: Resource, D: DataLayer>(
                 (key, row)
             })
             .collect();
+        direct_fields = Vec::new();
 
-        let presenter = need_derived.then(|| ctx.presenter(&R::DEF)).transpose()?;
-        let mut sources = Vec::with_capacity(records.len());
-        let mut hidden_rows = Vec::with_capacity(records.len());
-        for (record, pk) in records.iter_mut().zip(record_pks) {
-            if let Some(raw_row) = by_pk.get(&pk) {
-                if let Some(ref presenter) = presenter {
-                    let mut presented = presenter.present_fields(raw_row.clone().into())?;
+        let presenter = ctx.presenter(&R::DEF)?;
+        let check_rel_policies = query
+            .loads
+            .iter()
+            .any(|(rel_name, _)| presenter.has_field_policy(rel_name));
+        let mut hidden_rows = check_rel_policies.then(|| Vec::with_capacity(records.len()));
+        let mut present = Vec::with_capacity(records.len());
+
+        for (record, pk) in records.iter_mut().zip(&record_pks) {
+            if let Some(raw_row) = by_pk.get(pk) {
+                present.push(true);
+                let hidden = if check_rel_policies {
+                    Some(presenter.hidden_fields_for(raw_row)?)
+                } else {
+                    None
+                };
+                if need_derived {
+                    let mut presented = match &hidden {
+                        Some(h) => presenter
+                            .present_fields_with_hidden(raw_row.clone().into(), h.clone())?,
+                        None => presenter.present_fields(raw_row.clone().into())?,
+                    };
                     for operand in &operands {
                         presented.remove(*operand);
                     }
@@ -1015,61 +1096,64 @@ pub async fn load_on<R: Resource, D: DataLayer>(
                     }
                     record.merge_loaded_fields(&derived)?;
                 }
-                let hidden = if R::DEF.field_policies.is_empty() {
-                    Vec::new()
-                } else {
-                    crate::policy::hidden_fields_with_env(&R::DEF, &env, raw_row)?
-                };
-                sources.push(raw_row.clone());
-                hidden_rows.push(hidden);
-            } else {
-                if need_derived {
-                    let mut derived = FieldMap::new();
-                    for name in query.calculations.iter().chain(&query.aggregates) {
-                        derived.insert(name.clone(), Value::Null);
-                    }
-                    record.merge_loaded_fields(&derived)?;
+                if let Some(rows) = &mut hidden_rows {
+                    rows.push(hidden);
                 }
-                sources.push(FieldMap::new());
-                hidden_rows.push(Vec::new());
+            } else {
+                // Record was deleted or excluded by the re-select policy/filter:
+                // leave existing fields and relationships untouched (matching Ash).
+                present.push(false);
+                if let Some(rows) = &mut hidden_rows {
+                    rows.push(None);
+                }
             }
         }
-        (sources, hidden_rows)
+        present_in_reselect = present;
+        precomputed_hidden = hidden_rows;
     } else {
-        let sources: Vec<FieldMap> = records.iter().map(Resource::to_fields).collect();
-        let hidden = vec![Vec::new(); sources.len()];
-        (sources, hidden)
-    };
+        by_pk = BTreeMap::new();
+        record_pks = Vec::new();
+        direct_fields = records.iter().map(Resource::to_fields).collect();
+        present_in_reselect = vec![true; records.len()];
+    }
 
     if !query.loads.is_empty() {
-        let sources_ref: &[FieldMap] = &raw_sources;
-        let hidden_ref: &[Vec<&'static str>] = &hidden_per_row;
+        let base_sources: Vec<Option<&FieldMap>> = if need_reselect {
+            record_pks.iter().map(|pk| by_pk.get(pk)).collect()
+        } else {
+            direct_fields.iter().map(Some).collect()
+        };
+        let base_ref: &[Option<&FieldMap>] = &base_sources;
+        let hidden_ref: Option<&[Option<HashSet<String>>]> = precomputed_hidden.as_deref();
         let loaded_rels =
             try_join_all(query.loads.iter().map(|(rel_name, rel_query)| async move {
-                let rel_sources: Vec<FieldMap> = if R::DEF.field_policies.is_empty() {
-                    sources_ref.to_vec()
-                } else {
-                    sources_ref
+                let rel_sources: Vec<Option<&FieldMap>> = match hidden_ref {
+                    None => base_ref.to_vec(),
+                    Some(hidden_rows) => base_ref
                         .iter()
-                        .zip(hidden_ref)
-                        .map(|(row, hidden)| {
-                            if hidden.contains(&rel_name.as_str()) {
-                                FieldMap::new()
-                            } else {
-                                row.clone()
-                            }
+                        .zip(hidden_rows)
+                        .map(|(&row, hidden)| {
+                            let forbidden = hidden
+                                .as_ref()
+                                .is_some_and(|h| h.contains(rel_name.as_str()));
+                            if forbidden { None } else { row }
                         })
-                        .collect()
+                        .collect(),
                 };
                 let groups =
-                    load_related_loaded(ctx, &R::DEF, rel_name, &rel_sources, rel_query).await?;
+                    load_related_loaded_unchecked(ctx, &R::DEF, rel_name, &rel_sources, rel_query)
+                        .await?;
                 Ok::<_, Error>((rel_name.clone(), groups))
             }))
             .await?;
 
         for (rel_name, groups) in loaded_rels {
-            for (record, children) in records.iter_mut().zip(groups) {
-                record.attach(&rel_name, children)?;
+            for ((record, children), &present) in
+                records.iter_mut().zip(groups).zip(&present_in_reselect)
+            {
+                if present {
+                    record.attach(&rel_name, children)?;
+                }
             }
         }
     }

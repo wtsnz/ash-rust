@@ -1070,6 +1070,16 @@ pub trait ResourceExt: Resource {
         Box::pin(async move { crate::engine::load_on(ctx, records, plan).await })
     }
 
+    /// Loads calculations, aggregates, and nested relationships onto a single
+    /// already-fetched record, matching `Ash.load/3`.
+    fn load_one<'a, D: DataLayer>(
+        ctx: &'a Context<D>,
+        record: Self,
+        plan: crate::engine::Load<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<Self>> + Send + 'a>> {
+        Box::pin(async move { crate::engine::load_one_on(ctx, record, plan).await })
+    }
+
     /// Loads calculations, aggregates, and nested relationships onto this record,
     /// matching `Ash.load/3` on a single struct.
     fn load_with<'a, D: DataLayer>(
