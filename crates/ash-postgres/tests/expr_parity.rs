@@ -1112,3 +1112,338 @@ async fn expr_parity_three_way_differential() {
         assert_capability_gaps(pg_rt, ids.batch).await;
     }
 }
+
+pub mod guarded_secret_child {
+    use super::*;
+
+    resource! {
+        GuardedSecretChild {
+            table "expr_parity_guarded_children";
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                parent_id: Uuid;
+                visible: bool;
+            }
+
+            policies {
+                policy action_type(create) {
+                    authorize_if always;
+                }
+                policy action_type(read) {
+                    authorize_if expr(visible == true);
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [id, batch_id, parent_id, visible];
+                }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+pub mod guarded_parent {
+    use super::guarded_secret_child::GuardedSecretChild;
+    use super::*;
+
+    #[derive(Debug)]
+    struct SensitivePassword;
+    impl ash_core::ResourceExtension for SensitivePassword {
+        fn name(&self) -> &'static str {
+            "sensitive_password"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn sensitive_attribute(&self, field: &str) -> bool {
+            field == "password_hash"
+        }
+    }
+    static SENSITIVE_PASSWORD: SensitivePassword = SensitivePassword;
+
+    resource! {
+        GuardedParent {
+            table "expr_parity_guarded_parents";
+
+            actor {
+                role: Option<String>;
+            }
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                label: String;
+                department: Option<String>;
+                salary: Option<i64>;
+                password_hash: Option<String>;
+            }
+
+            extensions [&SENSITIVE_PASSWORD]
+
+            relationships {
+                has_many secret_children: GuardedSecretChild [fk: parent_id];
+            }
+
+            policies {
+                policy action_type(create) {
+                    authorize_if always;
+                }
+                policy action_type(read) {
+                    authorize_if always;
+                }
+            }
+
+            field_policies {
+                field salary {
+                    authorize_if expr(department == "eng");
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [id, batch_id, label, department, salary, password_hash];
+                }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+use guarded_parent::GuardedParent;
+use guarded_secret_child::GuardedSecretChild;
+
+const GUARDED_RESOURCES: &[&ash_core::ResourceDef] = &[&GuardedParent::DEF, &GuardedSecretChild::DEF];
+
+async fn run_security_and_planner_cases<D: DataLayer>(
+    backend: &str,
+    runtime: &Runtime<D>,
+    ids: &SeedIds,
+) {
+    let batch = Uuid::new_v4();
+    let sys = runtime.system().bootstrap();
+
+    // Seed GuardedParent + GuardedSecretChild
+    let p_hidden_child = Uuid::new_v4();
+    let p_visible_child = Uuid::new_v4();
+    let p_null_dept_with_salary = Uuid::new_v4();
+    let p_null_dept_no_salary = Uuid::new_v4();
+    let p_eng_with_salary = Uuid::new_v4();
+
+    for (id, label, dept, salary) in [
+        (p_hidden_child, "hidden_child", Some("sales"), Some(100)),
+        (p_visible_child, "visible_child", Some("sales"), Some(200)),
+        (p_null_dept_with_salary, "null_dept_sal", None, Some(50000)),
+        (p_null_dept_no_salary, "null_dept_nil", None, None),
+        (p_eng_with_salary, "eng_sal", Some("eng"), Some(90000)),
+    ] {
+        GuardedParent::create(&sys)
+            .id(id)
+            .batch_id(batch)
+            .label(label)
+            .department(dept.map(str::to_string))
+            .salary(salary)
+            .password_hash(Some("hash".into()))
+            .await
+            .unwrap();
+    }
+    // Hidden child (visible=false) under p_hidden_child; visible child (visible=true) under p_visible_child
+    GuardedSecretChild::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .parent_id(p_hidden_child)
+        .visible(false)
+        .await
+        .unwrap();
+    GuardedSecretChild::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .parent_id(p_visible_child)
+        .visible(true)
+        .await
+        .unwrap();
+
+    let actor = Actor::new(Uuid::new_v4()).with_attr("secret", "eng");
+    let ctx = runtime.bind(Some(actor), Some("acme".into()));
+    let batch_f = Filter::eq("batch_id", batch);
+
+    // B1: ClientExpr must reject ^actor, ^tenant, ^context, ^arg before template filling.
+    for (name, bad_expr) in [
+        ("actor", Expr::field("department").eq(Expr::actor("secret"))),
+        ("tenant", Expr::field("label").eq(Expr::tenant())),
+        ("context", Expr::field("label").eq(Expr::context("zone"))),
+        ("arg", Expr::field("label").eq(Expr::arg("x"))),
+    ] {
+        let res = GuardedParent::query(&ctx)
+            .filter(batch_f.clone() & ClientExpr::new(Filter::from_expr(bad_expr)).into_filter())
+            .all()
+            .await;
+        assert!(
+            matches!(res, Err(Error::Invalid(_))),
+            "{backend}: B1 client template `{name}` must be rejected with Error::Invalid, got {res:?}"
+        );
+    }
+
+    // B2: Client Exists wrapped in Binary/If must still enforce destination read policies.
+    let exists_eq_true = Filter::from_expr(
+        Expr::exists(["secret_children"], Expr::true_()).eq(Expr::true_()),
+    );
+    let exists_in_if = Filter::from_expr(Expr::if_else(
+        Expr::exists(["secret_children"], Expr::true_()),
+        Expr::true_(),
+        Expr::false_(),
+    ));
+    for (name, client_filter) in [
+        ("exists_eq_true", exists_eq_true),
+        ("exists_in_if", exists_in_if),
+    ] {
+        let mut labels: Vec<String> = GuardedParent::query(&ctx)
+            .filter(batch_f.clone() & ClientExpr::new(client_filter).into_filter())
+            .all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.label)
+            .collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            vec!["visible_child"],
+            "{backend}: B2 client `{name}` must enforce destination read policy"
+        );
+    }
+
+    // B3: Row-dependent read policy with missing ^actor(role) fills to null without false-positive literal-null error.
+    let actor_no_role = Actor::new(ids.owner); // present actor, NO `role` attribute
+    let no_role_ctx = runtime.bind(Some(actor_no_role), None);
+    let mut visible_labels: Vec<String> = ParityItem::query(&no_role_ctx)
+        .filter(Filter::eq("batch_id", ids.batch))
+        .all()
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: B3 read policy with missing actor attr failed: {e:?}"))
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    visible_labels.sort();
+    assert_eq!(
+        visible_labels,
+        vec!["alpha", "nulls", "private", "unicode", "zero_div"],
+        "{backend}: B3 owner without role attr must see public + owned rows"
+    );
+
+    // B7: Field-policy guard fail-closed when condition evaluates to NULL (department IS NULL).
+    let mut is_nil_labels: Vec<String> = GuardedParent::query(&ctx)
+        .filter(batch_f.clone() & ClientExpr::new(Filter::is_nil("salary")).into_filter())
+        .all()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    is_nil_labels.sort();
+    assert_eq!(
+        is_nil_labels,
+        vec!["hidden_child", "null_dept_nil", "null_dept_sal", "visible_child"],
+        "{backend}: B7 is_nil(salary) must include rows where department IS NULL regardless of hidden salary"
+    );
+
+    let mut not_nil_labels: Vec<String> = GuardedParent::query(&ctx)
+        .filter(batch_f.clone() & ClientExpr::new(!Filter::is_nil("salary")).into_filter())
+        .all()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    not_nil_labels.sort();
+    assert_eq!(
+        not_nil_labels,
+        vec!["eng_sal"],
+        "{backend}: B7 !is_nil(salary) must exclude rows where department IS NULL"
+    );
+
+    let mut not_gte_labels: Vec<String> = GuardedParent::query(&ctx)
+        .filter(batch_f.clone() & ClientExpr::new(!Filter::gte("salary", 100000)).into_filter())
+        .all()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    not_gte_labels.sort();
+    assert_eq!(
+        not_gte_labels,
+        vec!["eng_sal"],
+        "{backend}: B7 !(salary >= 100000) must exclude rows where department IS NULL"
+    );
+
+    // S1: `sensitive IN []` and `fragment IN []` in ClientExpr must be rejected, not folded to false.
+    let sens_in_empty = Filter::in_list("password_hash", Vec::<Value>::new());
+    let res = GuardedParent::query(&ctx)
+        .filter(batch_f.clone() & ClientExpr::new(sens_in_empty).into_filter())
+        .all()
+        .await;
+    assert!(
+        matches!(res, Err(Error::Invalid(_))),
+        "{backend}: S1 sensitive IN [] must be rejected with Error::Invalid, got {res:?}"
+    );
+
+    static ANY_FRAG: SqlFragment = SqlFragment::new(
+        &[
+            ash_core::DataLayerKind::Postgres,
+            ash_core::DataLayerKind::Sqlite,
+            ash_core::DataLayerKind::Memory,
+        ],
+        &[FragmentPart::Sql("1")],
+    );
+    let frag_in_empty = Filter::from_expr(
+        Expr::sql_fragment(ANY_FRAG).in_list(Vec::<Value>::new()),
+    );
+    let res = GuardedParent::query(&ctx)
+        .filter(batch_f & ClientExpr::new(frag_in_empty).into_filter())
+        .all()
+        .await;
+    assert!(
+        matches!(res, Err(Error::Invalid(_))),
+        "{backend}: S1 fragment IN [] must be rejected with Error::Invalid, got {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_security_and_planner_regressions() {
+    let ids = SeedIds {
+        batch: Uuid::new_v4(),
+        owner: Uuid::new_v4(),
+        other: Uuid::new_v4(),
+        r_alpha: Uuid::new_v4(),
+        r_zero_div: Uuid::new_v4(),
+        r_nulls: Uuid::new_v4(),
+        r_unicode: Uuid::new_v4(),
+        r_private: Uuid::new_v4(),
+    };
+
+    let mem_rt = Runtime::new(Memory::new());
+    seed_store(&mem_rt, &ids).await;
+    run_security_and_planner_cases("memory", &mem_rt, &ids).await;
+
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(RESOURCES).await.unwrap();
+    sqlite.install(GUARDED_RESOURCES).await.unwrap();
+    let sqlite_rt = Runtime::new(sqlite);
+    seed_store(&sqlite_rt, &ids).await;
+    run_security_and_planner_cases("sqlite", &sqlite_rt, &ids).await;
+
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = Postgres::connect(&url).await.unwrap();
+        pg.install(RESOURCES).await.unwrap();
+        pg.install(GUARDED_RESOURCES).await.unwrap();
+        let pg_rt = Runtime::new(pg);
+        seed_store(&pg_rt, &ids).await;
+        run_security_and_planner_cases("postgres", &pg_rt, &ids).await;
+    }
+}

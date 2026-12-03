@@ -1,7 +1,8 @@
 //! Expression provenance and resolved relationship reads shared by all data layers.
 
 use crate::expr::{
-    Expr, PlanNode, TemplateEnv, Traversal, UnaryOp, check_literal_null_eq, fill_template,
+    Expr, KeysetExpr, PlanNode, ProjectedExpr, TemplateEnv, Traversal, UnaryOp,
+    check_literal_null_eq, fill_template,
 };
 use crate::{Actor, Error, FieldMap, Filter, ResourceDef, Result, Sort};
 
@@ -46,14 +47,38 @@ pub fn plan_filter(
     tenant: Option<&str>,
     expression: TrustedExpr,
 ) -> Result<Filter> {
-    let raw = expression.into_filter().into_expr();
+    plan_filter_with_filled(resource, actor, tenant, expression, Vec::new())
+}
+
+/// Plans `raw` (checking literal-null comparisons before filling templates) combined with
+/// `already_filled` filters (such as compiled policy filters whose raw AST was already
+/// checked for literal nulls prior to template substitution).
+pub(crate) fn plan_filter_with_filled(
+    resource: &ResourceDef,
+    actor: Option<&Actor>,
+    tenant: Option<&str>,
+    raw_expression: TrustedExpr,
+    already_filled: Vec<Filter>,
+) -> Result<Filter> {
+    let raw = raw_expression.into_filter().into_expr();
     check_literal_null_eq(&raw)?;
-    let expr = if raw.has_templates() {
-        let env = TemplateEnv::empty().with_actor(actor).with_tenant(tenant);
+    let env = TemplateEnv::empty().with_actor(actor).with_tenant(tenant);
+    let filled_raw = if raw.has_templates() {
         fill_template(&raw, &env)?.0
     } else {
         raw
     };
+    let mut parts = vec![filled_raw];
+    for extra in already_filled {
+        let e = extra.into_expr();
+        let e = if e.has_templates() {
+            fill_template(&e, &env)?.0
+        } else {
+            e
+        };
+        parts.push(e);
+    }
+    let expr = Expr::and(parts);
     let planned = Planner {
         actor,
         tenant,
@@ -64,6 +89,23 @@ pub fn plan_filter(
     .expr(resource, expr)?;
     crate::typecheck_expr(resource, &planned, Some(crate::AttrType::Boolean))?;
     Ok(Filter::from_expr(planned))
+}
+
+/// Plans a filter whose raw components were already checked for literal-null comparisons
+/// before template filling (e.g. keyset filters carrying compiled field-policy guards).
+pub(crate) fn plan_filled_filter(
+    resource: &ResourceDef,
+    actor: Option<&Actor>,
+    tenant: Option<&str>,
+    filled: Filter,
+) -> Result<Filter> {
+    plan_filter_with_filled(
+        resource,
+        actor,
+        tenant,
+        TrustedExpr::Filter(Filter::true_()),
+        vec![filled],
+    )
 }
 
 /// The condition for a destination or join's default read, also used by aggregates.
@@ -198,7 +240,13 @@ impl Planner<'_> {
                         crate::policy::guard_client_expr(resource, self.actor, input.0, positive)?;
                     self.expr_at(resource, guarded, positive, Origin::Client)?
                 }
-                other => Expr::Plan(Box::new(other)),
+                PlanNode::Projected(p) => Expr::Plan(Box::new(PlanNode::Projected(
+                    ProjectedExpr::new(self.expr_at(resource, p.0, positive, origin)?),
+                ))),
+                PlanNode::Keyset(k) => Expr::Plan(Box::new(PlanNode::Keyset(KeysetExpr::new(
+                    self.expr_at(resource, k.0, positive, origin)?,
+                )))),
+                PlanNode::Traversal(t) => Expr::Plan(Box::new(PlanNode::Traversal(t))),
             },
             Expr::And(parts) => Expr::and(
                 parts
@@ -216,6 +264,35 @@ impl Planner<'_> {
                 op: UnaryOp::Not,
                 expr,
             } => !self.expr_at(resource, *expr, !positive, origin)?,
+            Expr::Unary { op, expr } => Expr::Unary {
+                op,
+                expr: Box::new(self.expr_at(resource, *expr, true, origin)?),
+            },
+            Expr::Binary { op, left, right } => Expr::Binary {
+                op,
+                left: Box::new(self.expr_at(resource, *left, true, origin)?),
+                right: Box::new(self.expr_at(resource, *right, true, origin)?),
+            },
+            Expr::Call { func, args } => Expr::Call {
+                func,
+                args: args
+                    .into_iter()
+                    .map(|arg| self.expr_at(resource, arg, true, origin))
+                    .collect::<Result<Vec<_>>>()?,
+            },
+            Expr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => Expr::If {
+                cond: Box::new(self.expr_at(resource, *cond, true, origin)?),
+                then_expr: Box::new(self.expr_at(resource, *then_expr, true, origin)?),
+                else_expr: Box::new(self.expr_at(resource, *else_expr, true, origin)?),
+            },
+            Expr::Cast { expr, ty } => Expr::Cast {
+                expr: Box::new(self.expr_at(resource, *expr, true, origin)?),
+                ty,
+            },
             Expr::Exists { path, predicate } => {
                 if path.is_empty() {
                     return Err(Error::Invalid(
@@ -249,8 +326,10 @@ impl Planner<'_> {
                     self.actor.cloned(),
                 ))))
             }
-            // Resolved or leaf nodes pass through intact.
-            other => other,
+            Expr::Parent(inner) => {
+                Expr::Parent(Box::new(self.expr_at(resource, *inner, true, origin)?))
+            }
+            leaf @ (Expr::Lit(_) | Expr::Ref(_) | Expr::Template(_) | Expr::Fragment(_)) => leaf,
         })
     }
 }

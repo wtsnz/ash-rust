@@ -3,7 +3,6 @@ use std::sync::LazyLock;
 use crate::action::ArgumentDef;
 use crate::actor::Actor;
 use crate::error::{Error, Result};
-use crate::read_plan::ClientExpr;
 use crate::resource::AttrType;
 use crate::trusted_nodes::BoundFragment;
 use crate::types::UtcDateTimeUsec;
@@ -279,12 +278,14 @@ fn fill_inner(
             Expr::Parent(Box::new(fill_inner(inner, env, report, anchored_now)?))
         }
         Expr::Plan(node) => Expr::Plan(Box::new(match node.as_ref() {
-            PlanNode::Client(c) => PlanNode::Client(ClientExpr::new(fill_inner(
-                &c.0,
-                env,
-                report,
-                anchored_now,
-            )?)),
+            PlanNode::Client(c) => {
+                if c.0.has_templates() {
+                    return Err(Error::Invalid(
+                        "client expressions cannot contain templates".into(),
+                    ));
+                }
+                PlanNode::Client(c.clone())
+            }
             PlanNode::Projected(p) => PlanNode::Projected(ProjectedExpr::new(fill_inner(
                 p.inner(),
                 env,

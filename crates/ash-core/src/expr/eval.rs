@@ -255,6 +255,12 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalContext<'_>) -> Result<Value> {
             eval_cast(val, *ty)
         }
         Expr::Exists { path, predicate } => {
+            if ctx.projected {
+                return Err(Error::Invalid(
+                    "unplanned `exists` cannot be evaluated in a client-projected expression"
+                        .into(),
+                ));
+            }
             if path.is_empty() {
                 return Err(Error::Invalid(
                     "exists requires a non-empty relationship path".into(),

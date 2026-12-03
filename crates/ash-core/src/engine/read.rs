@@ -91,12 +91,15 @@ pub(crate) fn scope_discovery(
     }
     filters.push(crate::read_plan::argument_filter(resource, arguments));
     filters.extend(query.filter.take());
-    filters.extend(compile_read_filter(resource, action, actor)?);
-    let planned = crate::plan_filter(
+    let policy_filters: Vec<Filter> = compile_read_filter(resource, action, actor)?
+        .into_iter()
+        .collect();
+    let planned = crate::read_plan::plan_filter_with_filled(
         resource,
         actor,
         query.tenant.as_deref(),
         crate::TrustedExpr::Filter(Filter::and(filters)),
+        policy_filters,
     )?;
     let filter = if planned.is_true() {
         None
