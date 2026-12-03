@@ -74,7 +74,10 @@ fn parse_one_statement(input: ParseStream, errors: &mut Vec<Error>) -> Result<St
         }
     }
     let Some(up) = up else {
-        return Err(Error::new_spanned(name, "statement requires an `up` clause"));
+        return Err(Error::new_spanned(
+            name,
+            "statement requires an `up` clause",
+        ));
     };
     optional_semi(input)?;
     Ok(StatementSpec {

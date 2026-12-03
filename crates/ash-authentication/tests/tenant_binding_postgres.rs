@@ -1,11 +1,11 @@
-//! Authentication audit item 3 on Postgres with schema-per-tenant tenancy: does the auth
+//! Authentication on Postgres with schema-per-tenant tenancy: does the auth
 //! strategy read users from the request's tenant schema?
 //!
 //! Needs a local Postgres. DATABASE_URL defaults to
 //! postgres://postgres:postgres@localhost/ashrust_audit_auth.
 
 use ash_authentication::{ApiKeyService, AshToken, JwtService, authentication};
-use ash_core::{Context, Resource};
+use ash_core::Resource;
 use ash_postgres::Postgres;
 use uuid::Uuid;
 
@@ -37,25 +37,37 @@ ash_core::resource! {
     }
 }
 
-async fn db() -> Postgres {
+async fn db() -> (Postgres, String) {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost/ashrust_audit_auth".into());
-    let db = Postgres::connect(&url).await.expect("local postgres");
+    let admin = Postgres::connect(&url).await.expect("local postgres");
+    let schema = format!("auth_schema_{}", Uuid::new_v4().simple());
+    admin
+        .execute_sql(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let db = Postgres::connect(&format!(
+        "{url}{separator}options=-c%20search_path%3D{schema}%2Cpublic"
+    ))
+    .await
+    .unwrap();
     db.install(&[&User::DEF, &AshToken::DEF]).await.unwrap();
-    db
+    (db, schema)
 }
 
 #[tokio::test]
 async fn credential_lookups_use_the_tenant_schema() {
-    let db = db().await;
+    let (db, storage_schema) = db().await;
     let tenant = format!("audit_t_{}", Uuid::new_v4().simple());
     let other_tenant = format!("audit_t_{}", Uuid::new_v4().simple());
     db.install_tenant(&tenant, &[&User::DEF]).await.unwrap();
     db.install_tenant(&other_tenant, &[&User::DEF])
         .await
         .unwrap();
-    let root = Context::new(db.clone());
-    let a = root.with_tenant(tenant.clone());
+    let root_runtime = ash_core::Runtime::new(db.clone());
+    let root = root_runtime.bootstrap();
+    let a = root_runtime.bind(root.actor().cloned(), Some(tenant.clone()));
 
     let alice = User::register_with_password(&a)
         .email("alice@a.example")
@@ -70,7 +82,7 @@ async fn credential_lookups_use_the_tenant_schema() {
         "control: User::get in tenant {tenant}: {found:?}"
     );
 
-    let strategy = User::auth_strategy().with_jwt_service(JwtService::new(SECRET));
+    let strategy = User::auth_strategy(&root_runtime).with_jwt_service(JwtService::new(SECRET));
     let signed_in = strategy
         .sign_in_with_password(&a, "alice@a.example", "alice-password-1")
         .await;
@@ -81,7 +93,7 @@ async fn credential_lookups_use_the_tenant_schema() {
         signed_in.map(|u| u.id),
         by_id.map(|u| u.id)
     );
-    let b = root.clone().with_tenant(&other_tenant);
+    let b = root_runtime.bind(root.actor().cloned(), Some((&other_tenant).into()));
     assert!(
         strategy
             .sign_in_with_password(&b, "alice@a.example", "alice-password-1")
@@ -126,7 +138,7 @@ async fn credential_lookups_use_the_tenant_schema() {
             .is_ok()
     );
     db.execute_sql(&format!(
-        "DROP SCHEMA {tenant} CASCADE; DROP SCHEMA {other_tenant} CASCADE"
+        "DROP SCHEMA {tenant} CASCADE; DROP SCHEMA {other_tenant} CASCADE; DROP SCHEMA {storage_schema} CASCADE"
     ))
     .await
     .unwrap();

@@ -1,38 +1,38 @@
-use ash_core::{Context, Error, Resource, TransactionSupport, resource};
+use ash_core::{Error, Resource, TransactionSupport, resource};
 use ash_memory::Memory;
 use uuid::Uuid;
 
 resource! {
-    ConcurrentUser {
-        table "concurrent_users";
+ConcurrentUser {
+    table "concurrent_users";
 
-    attributes {
-        id: Uuid [pk];
-        name: String;
-        email: String;
+attributes {
+    id: Uuid [pk];
+    name: String;
+    email: String;
+}
+
+actions {
+    create create {
+        primary;
+        accept [name, email];
     }
 
-    actions {
-        create create {
-            primary;
-            accept [name, email];
-        }
-
-        read read {
-            primary;
-        }
-
-        update update {
-            primary;
-            accept [name, email];
-        }
+    read read {
+        primary;
     }
-    }}
+
+    update update {
+        primary;
+        accept [name, email];
+    }
+}
+}}
 
 #[tokio::test]
 async fn test_memory_transaction_does_not_discard_concurrent_writes() {
     let mem = Memory::new();
-    let ctx = Context::new(mem.clone());
+    let ctx = ash_core::Runtime::new(mem.clone()).bootstrap();
 
     // 1. Initial user
     let alice = ConcurrentUser::create(&ctx)
@@ -51,7 +51,7 @@ async fn test_memory_transaction_does_not_discard_concurrent_writes() {
             .transaction(|tx_mem| {
                 let tx_mem = tx_mem.clone();
                 async move {
-                    let tx_ctx = Context::new(tx_mem);
+                    let tx_ctx = ash_core::Runtime::new(tx_mem).bootstrap();
                     // In-transaction write: create Carol
                     let carol = ConcurrentUser::create(&tx_ctx)
                         .name("Carol")
@@ -84,22 +84,20 @@ async fn test_memory_transaction_does_not_discard_concurrent_writes() {
     // Signal tx to commit
     write_done_tx.send(()).unwrap();
 
-    let carol = tx_handle.await.unwrap().expect("tx should commit successfully");
-
-    // Invariant: ALL THREE users must exist in memory! Bob must NOT be discarded!
+    let result = tx_handle.await.unwrap();
+    assert!(matches!(result, Err(Error::DataLayer(ref msg)) if msg.contains("conflict")));
     let all = ConcurrentUser::query(&ctx).all().await.unwrap();
-    assert_eq!(all.len(), 3, "must contain Alice, Bob, and Carol");
-
+    assert_eq!(all.len(), 2);
     let ids: Vec<Uuid> = all.iter().map(Resource::id).collect();
-    assert!(ids.contains(&alice.id), "Alice must be present");
-    assert!(ids.contains(&bob.id), "Bob must NOT have been discarded by tx commit");
-    assert!(ids.contains(&carol.id), "Carol must be present from tx commit");
+    assert!(ids.contains(&alice.id));
+    assert!(ids.contains(&bob.id));
+    assert!(!all.iter().any(|user| user.name == "Carol"));
 }
 
 #[tokio::test]
 async fn test_memory_transaction_detects_concurrent_write_conflict_on_same_record() {
     let mem = Memory::new();
-    let ctx = Context::new(mem.clone());
+    let ctx = ash_core::Runtime::new(mem.clone()).bootstrap();
 
     // 1. Initial user Dave
     let dave = ConcurrentUser::create(&ctx)
@@ -118,7 +116,7 @@ async fn test_memory_transaction_detects_concurrent_write_conflict_on_same_recor
             .transaction(|tx_mem| {
                 let tx_mem = tx_mem.clone();
                 async move {
-                    let tx_ctx = Context::new(tx_mem);
+                    let tx_ctx = ash_core::Runtime::new(tx_mem).bootstrap();
                     // Update Dave in transaction
                     ConcurrentUser::update(&tx_ctx, dave_id)
                         .name("Dave from Tx")
@@ -151,6 +149,54 @@ async fn test_memory_transaction_detects_concurrent_write_conflict_on_same_recor
     );
 
     // Dave's live record must remain "Dave Concurrent"
-    let dave_live = ash_core::get::<ConcurrentUser, _>(&ctx, dave.id).await.unwrap();
+    let dave_live = ash_core::get::<ConcurrentUser, _>(&ctx, dave.id)
+        .await
+        .unwrap();
     assert_eq!(dave_live.name, "Dave Concurrent");
+}
+
+#[tokio::test]
+async fn test_memory_read_only_transaction_ignores_concurrent_writes() {
+    let mem = Memory::new();
+    let ctx = ash_core::Runtime::new(mem.clone()).bootstrap();
+
+    ConcurrentUser::create(&ctx)
+        .name("Erin")
+        .email("erin@example.com")
+        .await
+        .unwrap();
+
+    let (read_done_tx, read_done_rx) = tokio::sync::oneshot::channel();
+    let (write_done_tx, write_done_rx) = tokio::sync::oneshot::channel();
+
+    let mem_clone = mem.clone();
+    let tx_handle = tokio::spawn(async move {
+        mem_clone
+            .transaction(|tx_mem| {
+                let tx_mem = tx_mem.clone();
+                async move {
+                    let tx_ctx = ash_core::Runtime::new(tx_mem).bootstrap();
+                    let seen = ConcurrentUser::query(&tx_ctx).all().await.unwrap();
+                    read_done_tx.send(()).unwrap();
+                    write_done_rx.await.unwrap();
+                    Ok(seen.len())
+                }
+            })
+            .await
+    });
+
+    read_done_rx.await.unwrap();
+
+    // A write outside the transaction while it is still open.
+    ConcurrentUser::create(&ctx)
+        .name("Frank")
+        .email("frank@example.com")
+        .await
+        .unwrap();
+
+    write_done_tx.send(()).unwrap();
+
+    // The transaction only read, so it keeps its snapshot and doesn't conflict.
+    assert_eq!(tx_handle.await.unwrap().unwrap(), 1);
+    assert_eq!(ConcurrentUser::query(&ctx).all().await.unwrap().len(), 2);
 }

@@ -136,7 +136,8 @@ fn parse_one_attribute(input: ParseStream, errors: &mut Vec<Error>) -> Result<At
                 }
                 let list;
                 syn::bracketed!(list in flags_content);
-                let values = syn::punctuated::Punctuated::<syn::LitStr, Token![,]>::parse_terminated(&list)?;
+                let values =
+                    syn::punctuated::Punctuated::<syn::LitStr, Token![,]>::parse_terminated(&list)?;
                 atom = Some(values.iter().map(syn::LitStr::value).collect());
             } else if flag_ident == "atom" {
                 errors.push(Error::new_spanned(

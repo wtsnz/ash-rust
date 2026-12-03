@@ -1,9 +1,12 @@
-use syn::parse::ParseStream;
 use syn::parse::discouraged::Speculative;
-use syn::{Error, Expr, Ident, Result, Token, Type};
+use syn::parse::{Parse, ParseStream};
+use syn::{Error, Ident, Result, Token, Type};
 
-use crate::define::ast::{ArgumentSpec, CalculationExprSpec, CalculationSpec};
+use crate::define::ast::{
+    ArgumentSpec, BuiltinFnSpec, CalculationBodySpec, CalculationSpec, ExprSpec,
+};
 
+use super::expr::parse_expr;
 use super::helpers::ident_from_string;
 
 pub fn parse_calculations(input: ParseStream, errors: &mut Vec<Error>) -> Vec<CalculationSpec> {
@@ -55,26 +58,78 @@ fn parse_one_calculation(input: ParseStream, errors: &mut Vec<Error>) -> Result<
     }
     let _: Token![:] = input.parse()?;
     let ty: Type = input.parse()?;
+    let mut dependencies = None;
+    let mut declassify = false;
+    if input.peek(syn::token::Bracket) {
+        let options;
+        syn::bracketed!(options in input);
+        while !options.is_empty() {
+            let option: Ident = options.parse()?;
+            match option.to_string().as_str() {
+                "declassify" if !declassify => declassify = true,
+                "depends_on" if dependencies.is_none() => {
+                    let fields;
+                    syn::bracketed!(fields in options);
+                    dependencies = Some(
+                        fields
+                            .parse_terminated(Ident::parse, Token![,])?
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                _ => {
+                    return Err(Error::new_spanned(
+                        option,
+                        "expected `declassify` or `depends_on [fields]`, without duplicates",
+                    ));
+                }
+            }
+            if !options.is_empty() {
+                let _: Token![,] = options.parse()?;
+            }
+        }
+    }
     let _: Token![=] = input.parse()?;
 
     let expr = if input.peek(syn::LitStr) {
-        let lit: syn::LitStr = input.parse()?;
+        // Legacy helpful diagnostic for quoted `"string_length(subject)"`, while still allowing
+        // normal string literal expressions like `"hello" <> name`.
+        let fork = input.fork();
+        let lit: syn::LitStr = fork.parse()?;
         let val = lit.value();
-        errors.push(Error::new_spanned(
-            &lit,
-            "use unquoted `string_length(subject)`, not a quoted string",
-        ));
-        if let Some(stripped) = val
-            .strip_prefix("string_length(")
-            .and_then(|s| s.strip_suffix(')'))
+        if (fork.peek(Token![;]) || fork.peek(Token![,]) || fork.is_empty())
+            && let Some(stripped) = val
+                .strip_prefix("string_length(")
+                .and_then(|s| s.strip_suffix(')'))
         {
-            CalculationExprSpec::StringLength(ident_from_string(stripped.trim(), lit.span())?)
+            input.advance_to(&fork);
+            errors.push(Error::new_spanned(
+                &lit,
+                "use unquoted `string_length(subject)`, not a quoted string",
+            ));
+            let field = ident_from_string(stripped.trim(), lit.span())?;
+            CalculationBodySpec::Expr(ExprSpec::Call {
+                func: BuiltinFnSpec::StringLength,
+                args: vec![ExprSpec::Ref {
+                    path: Vec::new(),
+                    field,
+                }],
+                span: lit.span(),
+            })
         } else {
-            CalculationExprSpec::LitString(val)
+            CalculationBodySpec::Expr(parse_expr(input)?)
         }
+    } else if is_top_level_custom(input) {
+        let _kw: Ident = input.parse()?;
+        let content;
+        syn::parenthesized!(content in input);
+        let path: syn::Path = content.parse()?;
+        if !content.is_empty() {
+            return Err(content.error("expected `custom(function_path)`"));
+        }
+        CalculationBodySpec::Custom(path)
     } else {
-        let syn_expr: Expr = input.parse()?;
-        parse_calc_expr(&syn_expr)?
+        CalculationBodySpec::Expr(parse_expr(input)?)
     };
 
     if input.peek(Token![,]) {
@@ -95,191 +150,20 @@ fn parse_one_calculation(input: ParseStream, errors: &mut Vec<Error>) -> Result<
         arguments,
         ty,
         expr,
+        dependencies,
+        declassify,
     })
 }
 
-pub fn parse_calc_expr(expr: &syn::Expr) -> Result<CalculationExprSpec> {
-    match expr {
-        syn::Expr::Binary(b) => {
-            let left = Box::new(parse_calc_expr(&b.left)?);
-            let right = Box::new(parse_calc_expr(&b.right)?);
-            match b.op {
-                syn::BinOp::Add(_) => Ok(CalculationExprSpec::Add(left, right)),
-                syn::BinOp::Sub(_) => Ok(CalculationExprSpec::Sub(left, right)),
-                syn::BinOp::Mul(_) => Ok(CalculationExprSpec::Mul(left, right)),
-                syn::BinOp::Div(_) => Ok(CalculationExprSpec::Div(left, right)),
-                syn::BinOp::Eq(_) => Ok(CalculationExprSpec::Eq(left, right)),
-                syn::BinOp::Ne(_) => Ok(CalculationExprSpec::Ne(left, right)),
-                syn::BinOp::Gt(_) => Ok(CalculationExprSpec::Gt(left, right)),
-                syn::BinOp::Ge(_) => Ok(CalculationExprSpec::Gte(left, right)),
-                syn::BinOp::Lt(_) => Ok(CalculationExprSpec::Lt(left, right)),
-                syn::BinOp::Le(_) => Ok(CalculationExprSpec::Lte(left, right)),
-                _ => Err(Error::new_spanned(
-                    b,
-                    "unsupported binary operator in calculation",
-                )),
-            }
+fn is_top_level_custom(input: ParseStream) -> bool {
+    fn check(fork: ParseStream) -> syn::Result<bool> {
+        let kw: Ident = fork.parse()?;
+        if kw != "custom" || !fork.peek(syn::token::Paren) {
+            return Ok(false);
         }
-        syn::Expr::Call(call) => {
-            let func_ident = match &*call.func {
-                syn::Expr::Path(p) => p.path.get_ident().cloned(),
-                _ => None,
-            }
-            .ok_or_else(|| {
-                Error::new_spanned(&call.func, "expected function name in calculation")
-            })?;
-
-            let name = func_ident.to_string();
-            match name.as_str() {
-                "arg" => {
-                    let first = call
-                        .args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(call, "expected argument name"))?;
-                    match first {
-                        syn::Expr::Path(p) => {
-                            let f = p
-                                .path
-                                .get_ident()
-                                .ok_or_else(|| Error::new_spanned(p, "expected identifier"))?
-                                .clone();
-                            Ok(CalculationExprSpec::Arg(f))
-                        }
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }) => Ok(CalculationExprSpec::Arg(ident_from_string(
-                            &s.value(),
-                            s.span(),
-                        )?)),
-                        other => Err(Error::new_spanned(
-                            other,
-                            "expected argument identifier or string literal",
-                        )),
-                    }
-                }
-                "string_length" => {
-                    let first = call
-                        .args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(call, "expected argument"))?;
-                    match first {
-                        syn::Expr::Path(p) => {
-                            let f = p
-                                .path
-                                .get_ident()
-                                .ok_or_else(|| Error::new_spanned(p, "expected field"))?
-                                .clone();
-                            Ok(CalculationExprSpec::StringLength(f))
-                        }
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }) => Ok(CalculationExprSpec::StringLength(ident_from_string(
-                            &s.value(),
-                            s.span(),
-                        )?)),
-                        other => {
-                            let inner = parse_calc_expr(other)?;
-                            Ok(CalculationExprSpec::Length(Box::new(inner)))
-                        }
-                    }
-                }
-                "length" => {
-                    let first = call
-                        .args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(call, "expected argument"))?;
-                    let inner = parse_calc_expr(first)?;
-                    Ok(CalculationExprSpec::Length(Box::new(inner)))
-                }
-                "concat" => {
-                    let mut args = Vec::new();
-                    for a in &call.args {
-                        args.push(parse_calc_expr(a)?);
-                    }
-                    Ok(CalculationExprSpec::Concat(args))
-                }
-                "coalesce" => {
-                    let mut args = Vec::new();
-                    for a in &call.args {
-                        args.push(parse_calc_expr(a)?);
-                    }
-                    Ok(CalculationExprSpec::Coalesce(args))
-                }
-                "lower" => {
-                    let first = call
-                        .args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(call, "expected argument"))?;
-                    Ok(CalculationExprSpec::Lower(Box::new(parse_calc_expr(
-                        first,
-                    )?)))
-                }
-                "upper" => {
-                    let first = call
-                        .args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(call, "expected argument"))?;
-                    Ok(CalculationExprSpec::Upper(Box::new(parse_calc_expr(
-                        first,
-                    )?)))
-                }
-                "if_else" => {
-                    if call.args.len() != 3 {
-                        return Err(Error::new_spanned(
-                            call,
-                            "if_else expects 3 arguments: (condition, then_expr, else_expr)",
-                        ));
-                    }
-                    let mut it = call.args.iter();
-                    let cond = Box::new(parse_calc_expr(it.next().unwrap())?);
-                    let then_expr = Box::new(parse_calc_expr(it.next().unwrap())?);
-                    let else_expr = Box::new(parse_calc_expr(it.next().unwrap())?);
-                    Ok(CalculationExprSpec::IfElse {
-                        cond,
-                        then_expr,
-                        else_expr,
-                    })
-                }
-                "custom" => {
-                    let first = call
-                        .args
-                        .first()
-                        .ok_or_else(|| Error::new_spanned(call, "expected function path"))?;
-                    let path = match first {
-                        syn::Expr::Path(p) => p.path.clone(),
-                        _ => return Err(Error::new_spanned(first, "expected function path")),
-                    };
-                    Ok(CalculationExprSpec::Custom(path))
-                }
-                other => Err(Error::new_spanned(
-                    func_ident,
-                    format!("unknown calculation function `{other}`"),
-                )),
-            }
-        }
-        syn::Expr::Path(p) if p.path.get_ident().is_some() => {
-            let id = p.path.get_ident().unwrap().clone();
-            if id == "null" {
-                Ok(CalculationExprSpec::Null)
-            } else {
-                Ok(CalculationExprSpec::Field(id))
-            }
-        }
-        syn::Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
-            syn::Lit::Int(n) => Ok(CalculationExprSpec::LitInt(n.base10_parse()?)),
-            syn::Lit::Str(s) => Ok(CalculationExprSpec::LitString(s.value())),
-            syn::Lit::Bool(b) => Ok(CalculationExprSpec::LitBool(b.value)),
-            _ => Err(Error::new_spanned(
-                lit,
-                "unsupported literal in calculation",
-            )),
-        },
-        syn::Expr::Paren(p) => parse_calc_expr(&p.expr),
-        other => Err(Error::new_spanned(
-            other,
-            "unsupported calculation expression",
-        )),
+        let _content;
+        syn::parenthesized!(_content in fork);
+        Ok(fork.peek(Token![;]) || fork.peek(Token![,]) || fork.is_empty())
     }
+    check(&input.fork()).unwrap_or(false)
 }

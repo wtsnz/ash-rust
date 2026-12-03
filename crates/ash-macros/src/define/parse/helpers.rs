@@ -1,5 +1,5 @@
 use syn::parse::ParseStream;
-use syn::{Error, Expr, ExprPath, Ident, Lit, Result, Token};
+use syn::{Error, Expr, ExprPath, Ident, Result, Token};
 
 pub fn require_semi(input: ParseStream, errors: &mut Vec<Error>, what: &str) {
     if input.peek(Token![;]) {
@@ -40,34 +40,6 @@ pub fn ident_from_string(name: &str, span: proc_macro2::Span) -> Result<Ident> {
     let parsed: Ident = syn::parse_str(name)
         .map_err(|_| Error::new(span, format!("`{name}` is not a valid identifier")))?;
     Ok(Ident::new(&parsed.to_string(), span))
-}
-
-/// Recover a field identifier, recording an error for quoted names so later
-/// validation/codegen can still run.
-pub fn expr_to_field_ident_recover(expr: &Expr, errors: &mut Vec<Error>) -> Result<Ident> {
-    match expr {
-        Expr::Path(ExprPath { path, .. }) => path
-            .get_ident()
-            .cloned()
-            .ok_or_else(|| Error::new_spanned(expr, "expected field identifier")),
-        Expr::Lit(syn::ExprLit {
-            lit: Lit::Str(s), ..
-        }) => {
-            errors.push(Error::new_spanned(
-                s,
-                format!("use `{}`, not a string literal", s.value()),
-            ));
-            ident_from_string(&s.value(), s.span())
-        }
-        other => Err(Error::new_spanned(other, "expected field identifier")),
-    }
-}
-
-pub fn expr_to_lit(expr: &Expr) -> Result<Lit> {
-    match expr {
-        Expr::Lit(syn::ExprLit { lit, .. }) => Ok(lit.clone()),
-        other => Err(Error::new_spanned(other, "expected literal value")),
-    }
 }
 
 pub fn optional_semi(input: ParseStream) -> Result<()> {

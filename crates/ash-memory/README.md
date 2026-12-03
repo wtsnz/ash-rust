@@ -14,8 +14,7 @@ It enables lightning-fast unit testing, local prototyping, and embedded executio
 
 - **`Memory` Data Layer**: Implements `ash_core::DataLayer` backed by `Arc<Mutex<HashMap<String, HashMap<Uuid, FieldMap>>>>>`.
 - **Full In-Memory Query Engine**:
-  - Filter evaluation (`Eq`, `Gt`, `Gte`, `Lt`, `Lte`, `Nil`, `And`, `Or`, `Not`).
-  - Expression and calculations evaluation.
+  - Unified `Expr` evaluation for filters, calculations, policy checks, aggregate filters, and atomic updates via `ash_core::eval_expr` and `EvalHost`.
   - Multi-attribute sorting.
   - Relationships resolution (`belongs_to`, `has_one`, `has_many`, `many_to_many` via join tables).
   - Aggregates computation (`count`, `exists`, `sum`, `first`) with custom filter predicates.
@@ -31,7 +30,7 @@ It enables lightning-fast unit testing, local prototyping, and embedded executio
 ## Quick Example
 
 ```rust
-use ash_core::{Context, resource};
+use ash_core::{resource};
 use ash_memory::Memory;
 use uuid::Uuid;
 
@@ -62,7 +61,7 @@ resource! {
 async fn main() -> ash_core::Result<()> {
     // Initialize an in-memory data layer
     let storage = Memory::new();
-    let ctx = Context::new(storage);
+    let ctx = ash_core::Runtime::new(storage).bootstrap();
 
     // Create records
     let item = Item::create(&ctx)
