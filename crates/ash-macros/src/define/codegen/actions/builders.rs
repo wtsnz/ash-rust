@@ -1091,6 +1091,15 @@ pub fn expand_action_builders(def: &ResourceDefinition, has_primary_read: bool) 
                                 return ::ash_core::update::<#resource, D>(ctx, #act_name_str, id, fields).await;
                             }
 
+                            ::ash_core::__preflight_update::<#resource, D>(
+                                ctx,
+                                #act_name_str,
+                                &fields,
+                                true,
+                                !before_actions.is_empty(),
+                                !managed_relationships.is_empty(),
+                            )?;
+
                             let existing = match self.target {
                                 #target_enum::Id(id) => ::ash_core::get::<#resource, D>(ctx, id).await?,
                                 #target_enum::Existing(record) => record,

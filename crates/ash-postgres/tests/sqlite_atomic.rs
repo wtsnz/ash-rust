@@ -141,6 +141,123 @@ async fn what_must_raise_from_the_record_isnt_atomic() {
     );
     let updated = counter.set_hits_on(&ctx).hits(2).await.unwrap();
     assert_eq!(updated.hits, 2);
+    // Setting a validated field to its current value (idempotent update) must not
+    // degrade into a stored-record condition and fail with MustBeAtomic on SQLite.
+    let idempotent = updated.set_hits_on(&ctx).hits(2).await.unwrap();
+    assert_eq!(idempotent.hits, 2);
+}
+
+mod berth {
+    use ash_core::resource;
+    use uuid::Uuid;
+
+    resource! {
+        Berth {
+            table "atomic_berths";
+
+            attributes {
+                id: Uuid [pk];
+                code: String;
+                version: i64 [default: 1];
+            }
+
+            actions {
+                create build {
+                    primary;
+                    accept [code];
+                    validate string_length(code, min: 1, max: 12);
+                }
+                read read { primary; }
+                update recode {
+                    change optimistic_lock(version);
+                    accept [code];
+                    validate string_length(code, min: 1, max: 12);
+                }
+            }
+        }
+    }
+}
+use berth::Berth;
+
+#[tokio::test]
+async fn idempotent_validated_update_with_optimistic_lock_succeeds_on_sqlite() {
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(&[&Berth::DEF]).await.unwrap();
+    let ctx = ash_core::Runtime::new(sqlite).bootstrap();
+
+    let berth = Berth::build(&ctx).code("BERTH-01").await.unwrap();
+    assert_eq!(berth.version, 1);
+
+    // Setting `code` to its existing value must validate upfront and run atomically on
+    // SQLite (the lagrange `Berth::recode` case).
+    let recoded = berth
+        .recode_on(&ctx)
+        .code(berth.code.clone())
+        .await
+        .unwrap();
+    assert_eq!(recoded.code, "BERTH-01");
+    assert_eq!(recoded.version, 2);
+}
+
+#[tokio::test]
+async fn bulk_update_preflight_respects_sqlite_can_raise() {
+    let ctx = sqlite().await;
+    let c1 = Counter::create(&ctx).hits(1).await.unwrap();
+    let c2 = Counter::create(&ctx).hits(2).await.unwrap();
+
+    // Empty input on a stored-record validation action (`capped_hit`) still fails
+    // preflight on SQLite with MustBeAtomic.
+    let empty_capped =
+        Counter::bulk_update(&ctx, "capped_hit", Vec::<(Counter, FieldMap)>::new()).await;
+    assert!(
+        matches!(
+            empty_capped,
+            Err(Error::MustBeAtomic {
+                action: "capped_hit",
+                ..
+            })
+        ),
+        "{empty_capped:?}"
+    );
+
+    // Invalid field on row 0 must not mask MustBeAtomic for `capped_hit` on SQLite.
+    let bogus = FieldMap::from([("not_a_field".to_string(), ash_core::Value::from(1i64))]);
+    let invalid_first = Counter::bulk_update(
+        &ctx,
+        "capped_hit",
+        vec![(c1.clone(), bogus), (c2.clone(), FieldMap::new())],
+    )
+    .await;
+    assert!(
+        matches!(
+            invalid_first,
+            Err(Error::MustBeAtomic {
+                action: "capped_hit",
+                ..
+            })
+        ),
+        "{invalid_first:?}"
+    );
+
+    // Empty input on `set_hits` (where `hits` is accepted) succeeds because callers can
+    // provide `hits` upfront.
+    let empty_set = Counter::bulk_update(&ctx, "set_hits", Vec::<(Counter, FieldMap)>::new())
+        .await
+        .unwrap();
+    assert_eq!(empty_set.count, 0);
+
+    // Idempotent accepted input in bulk_update also succeeds on SQLite.
+    let bulk_same = Counter::bulk_update(
+        &ctx,
+        "set_hits",
+        vec![(
+            c2.clone(),
+            FieldMap::from([("hits".to_string(), ash_core::Value::from(2i64))]),
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_same.count, 1);
 }
 
 mod memo {

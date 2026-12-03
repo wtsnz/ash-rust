@@ -32,12 +32,17 @@ pub async fn create<R: Resource, D: DataLayer>(
         .await
 }
 
-pub async fn update<R: Resource, D: DataLayer>(
+/// Pre-flight atomicity check for generated update builders before reading by id or
+/// running `for_update_on` change/validation callbacks.
+#[doc(hidden)]
+pub fn __preflight_update<R: Resource, D: DataLayer>(
     ctx: &Context<D>,
     action: &str,
-    id: impl Into<Value>,
-    input: FieldMap,
-) -> Result<R> {
+    input: &FieldMap,
+    defer_optimistic_lock: bool,
+    has_before_actions: bool,
+    has_managed_relationships: bool,
+) -> Result<()> {
     let action_def = crate::pipeline::action_named(&R::DEF, action)?;
     expect_kind(action_def, ActionKind::Update)?;
     if super::atomic::requires_atomic(action_def) {
@@ -48,20 +53,24 @@ pub async fn update<R: Resource, D: DataLayer>(
             &R::DEF,
             action_def,
             super::atomic::AtomicScope::Preflight {
-                defer_optimistic_lock: true,
+                defer_optimistic_lock,
+                has_before_actions,
+                has_managed_relationships,
+                assume_accepted_known: false,
             },
-            super::atomic::PlanInput {
-                actor: ctx.actor(),
-                authorization_actor: ctx.authorization_actor(),
-                tenant: ctx.tenant(),
-                sets: accepted,
-                arguments: &arguments,
-                expected_versions: None,
-                collect_hooks: false,
-                can_raise: ctx.raw_data().can_raise_atomically(&R::DEF),
-            },
+            super::atomic::PlanInput::for_ctx(ctx, &R::DEF, accepted, &arguments),
         )?;
     }
+    Ok(())
+}
+
+pub async fn update<R: Resource, D: DataLayer>(
+    ctx: &Context<D>,
+    action: &str,
+    id: impl Into<Value>,
+    input: FieldMap,
+) -> Result<R> {
+    __preflight_update::<R, D>(ctx, action, &input, true, false, false)?;
     let id: Value = id.into();
     let existing = get::<R, D>(ctx, id).await?;
     Changeset::for_update_on(ctx, action, existing, input)?
@@ -93,19 +102,8 @@ pub async fn destroy<R: Resource, D: DataLayer>(
             ctx,
             &R::DEF,
             action_def,
-            super::atomic::AtomicScope::Preflight {
-                defer_optimistic_lock: true,
-            },
-            super::atomic::PlanInput {
-                actor: ctx.actor(),
-                authorization_actor: ctx.authorization_actor(),
-                tenant: ctx.tenant(),
-                sets: FieldMap::new(),
-                arguments: &empty,
-                expected_versions: None,
-                collect_hooks: false,
-                can_raise: ctx.raw_data().can_raise_atomically(&R::DEF),
-            },
+            super::atomic::AtomicScope::preflight(true),
+            super::atomic::PlanInput::for_ctx(ctx, &R::DEF, FieldMap::new(), &empty),
         )?;
     }
     let id: Value = id.into();
@@ -235,16 +233,8 @@ pub async fn destroy_dynamic_via<D: DataLayer>(
                 resource,
                 action,
                 super::atomic::AtomicScope::ById,
-                super::atomic::PlanInput {
-                    actor: ctx.actor(),
-                    authorization_actor: ctx.authorization_actor(),
-                    tenant: ctx.tenant(),
-                    sets: accepted,
-                    arguments: &arguments,
-                    expected_versions: None,
-                    collect_hooks: true,
-                    can_raise: ctx.raw_data().can_raise_atomically(resource),
-                },
+                super::atomic::PlanInput::for_ctx(ctx, resource, accepted, &arguments)
+                    .collect_hooks(),
             )?;
             Ok((decision, arguments))
         },
@@ -407,16 +397,8 @@ pub async fn update_dynamic_via<D: DataLayer>(
                 resource,
                 action,
                 super::atomic::AtomicScope::ById,
-                super::atomic::PlanInput {
-                    actor: ctx.actor(),
-                    authorization_actor: ctx.authorization_actor(),
-                    tenant: ctx.tenant(),
-                    sets: accepted,
-                    arguments: &arguments,
-                    expected_versions: None,
-                    collect_hooks: true,
-                    can_raise: ctx.raw_data().can_raise_atomically(resource),
-                },
+                super::atomic::PlanInput::for_ctx(ctx, resource, accepted, &arguments)
+                    .collect_hooks(),
             )?;
             Ok((decision, arguments))
         },

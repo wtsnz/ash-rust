@@ -165,9 +165,9 @@ pub trait DataLayer: Send + Sync {
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send;
 
     /// Whether this data layer runs updates as one statement, as Ash's data layers that can
-    /// `update_query`. One that can't refuses updates and soft destroys whose `require_atomic`
-    /// is true (the default) with [`Error::MustBeAtomic`], and reads the record first when
-    /// `require_atomic` is false.
+    /// `update_query`. One that can't falls back to reading the record first, matching
+    /// Elixir Ash (`Ash.Actions.Update` only enforces `require_atomic?` on atomic-capable
+    /// data layers).
     fn can_update_atomically(&self, _resource: &ResourceDef) -> bool {
         false
     }
@@ -368,19 +368,11 @@ impl DataLayer for NoDataLayer {
         no_data_layer(plan.resource())
     }
 
-    fn can_update_atomically(&self, _resource: &ResourceDef) -> bool {
-        true
-    }
-
     fn update_atomic(
         &self,
         plan: &crate::AtomicUpdatePlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
         no_data_layer(plan.resource())
-    }
-
-    fn can_destroy_atomically(&self, _resource: &ResourceDef) -> bool {
-        true
     }
 
     fn destroy_atomic(

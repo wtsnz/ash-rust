@@ -1,8 +1,10 @@
-//! Strict `require_atomic` enforcement across Memory, SQLite, Postgres, and a non-atomic
-//! data layer wrapper:
-//! - Updates and soft destroys with `require_atomic` (true by default) fail with
-//!   `Error::MustBeAtomic` before any write, hook, callback, or notification whenever
-//!   either the action or the data layer cannot run atomically.
+//! `require_atomic` enforcement across Memory, SQLite, Postgres, and a non-atomic data
+//! layer wrapper:
+//! - On atomic-capable data layers (Memory, SQLite, Postgres), updates and soft destroys
+//!   with `require_atomic` (true by default) fail with `Error::MustBeAtomic` before any
+//!   read, write, hook, callback, or notification whenever the action cannot run atomically.
+//! - On data layers without atomic update support (`can_update_atomically() == false`),
+//!   updates and soft destroys fall back to read-then-write and succeed, matching Elixir Ash.
 //! - Actions with `require_atomic false` keep the read-then-write fallback.
 //! - Hard destroys are not governed by `require_atomic`, matching Ash.
 
@@ -11,10 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ash_archival::archival;
 use ash_core::{
-    BulkDestroyOptions, BulkTransaction, BulkUpdateOptions, ChangeContext, CustomChange, DataLayer,
-    Error, FieldMap, Filter, Resource, Result, Runtime, SyncFnNotifier, TransactionSupport,
-    ValidationContext, Value, destroy_dynamic_by_id, resource, update_dynamic, update_existing,
-    update_existing_dynamic,
+    Actor, Atomic, AtomicContext, AtomicExpr, BulkDestroyOptions, BulkTransaction,
+    BulkUpdateOptions, ChangeContext, CustomChange, DataLayer, Error, FieldMap, Filter,
+    NoDataLayer, Resource, Result, Runtime, StoreRegistry, StoreTag, SyncFnNotifier,
+    TransactionSupport, ValidationContext, Value, destroy_dynamic_by_id, resource, update_dynamic,
+    update_existing, update_existing_dynamic,
 };
 use ash_memory::Memory;
 use ash_postgres::Postgres;
@@ -24,6 +27,8 @@ use uuid::Uuid;
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static CHANGE_FN_CALLS: AtomicUsize = AtomicUsize::new(0);
 static CUSTOM_CHANGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ATOMIC_CUSTOM_CALLS: AtomicUsize = AtomicUsize::new(0);
+static SET_FN_CALLS: AtomicUsize = AtomicUsize::new(0);
 static VAL_FN_CALLS: AtomicUsize = AtomicUsize::new(0);
 static BEFORE_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
 static AFTER_ACTION_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -32,6 +37,8 @@ static AFTER_TX_CALLS: AtomicUsize = AtomicUsize::new(0);
 struct Counters {
     change_fn: usize,
     custom_change: usize,
+    atomic_custom: usize,
+    set_fn: usize,
     val_fn: usize,
     before_hook: usize,
     after_action: usize,
@@ -43,6 +50,8 @@ impl Counters {
         Self {
             change_fn: CHANGE_FN_CALLS.load(Ordering::SeqCst),
             custom_change: CUSTOM_CHANGE_CALLS.load(Ordering::SeqCst),
+            atomic_custom: ATOMIC_CUSTOM_CALLS.load(Ordering::SeqCst),
+            set_fn: SET_FN_CALLS.load(Ordering::SeqCst),
             val_fn: VAL_FN_CALLS.load(Ordering::SeqCst),
             before_hook: BEFORE_HOOK_CALLS.load(Ordering::SeqCst),
             after_action: AFTER_ACTION_CALLS.load(Ordering::SeqCst),
@@ -57,6 +66,11 @@ impl Counters {
             now.custom_change, self.custom_change,
             "{label}: CustomChange::apply ran"
         );
+        assert_eq!(
+            now.atomic_custom, self.atomic_custom,
+            "{label}: Atomic CustomChange ran"
+        );
+        assert_eq!(now.set_fn, self.set_fn, "{label}: SetAttributeFn ran");
         assert_eq!(now.val_fn, self.val_fn, "{label}: Validation::Func ran");
         assert_eq!(
             now.before_hook, self.before_hook,
@@ -72,6 +86,32 @@ impl Counters {
         );
     }
 }
+
+fn record_set_fn() -> String {
+    SET_FN_CALLS.fetch_add(1, Ordering::SeqCst);
+    "from_set_fn".to_string()
+}
+
+struct AtomicCustomChange;
+
+impl CustomChange for AtomicCustomChange {
+    fn apply(&self, ctx: &mut ChangeContext<'_>) -> Result<()> {
+        ATOMIC_CUSTOM_CALLS.fetch_add(1, Ordering::SeqCst);
+        ctx.fields
+            .insert("name".into(), Value::from("atomic_custom"));
+        Ok(())
+    }
+
+    fn atomic(&self, _ctx: &AtomicContext<'_>) -> Atomic {
+        ATOMIC_CUSTOM_CALLS.fetch_add(1, Ordering::SeqCst);
+        Atomic::Atomic {
+            set: vec![("name".into(), AtomicExpr::value("atomic_custom"))],
+            conditions: Vec::new(),
+        }
+    }
+}
+
+static ATOMIC_CUSTOM: AtomicCustomChange = AtomicCustomChange;
 
 fn record_change_fn(ctx: &mut ChangeContext<'_>) -> Result<()> {
     CHANGE_FN_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -186,10 +226,26 @@ mod widget {
                     require_atomic false;
                 }
 
+                update update_locked {
+                    accept [name];
+                    change optimistic_lock(version);
+                }
+
                 update update_locked_func_strict {
                     accept [name];
                     change optimistic_lock(version);
                     change func(record_change_fn);
+                }
+
+                update update_set_fn_then_func {
+                    change set(name = record_set_fn());
+                    change func(record_change_fn);
+                }
+
+                update update_atomic_custom_then_val_func {
+                    accept [name];
+                    change custom(&ATOMIC_CUSTOM);
+                    validate func(record_val_fn);
                 }
 
                 update update_fallback_plain {
@@ -201,6 +257,31 @@ mod widget {
 
                 destroy hard_destroy_func {
                     change func(record_change_fn);
+                }
+            }
+        }
+    }
+}
+
+mod nullable_lock {
+    use super::*;
+
+    resource! {
+        NullableLockWidget {
+            table "req_atomic_nullable_lock_widgets";
+
+            attributes {
+                id: Uuid [pk];
+                name: String;
+                version: Option<i64>;
+            }
+
+            actions {
+                create create { primary; accept [name]; }
+                read read { primary; }
+                update bump {
+                    accept [name];
+                    change optimistic_lock(version);
                 }
             }
         }
@@ -231,6 +312,10 @@ mod archival_note {
                 read read { primary; }
                 read archived { prepare filter(!archived_at.is_nil()); }
 
+                update rename {
+                    accept [title];
+                }
+
                 destroy destroy { primary; }
 
                 destroy archive_strict {
@@ -252,8 +337,116 @@ mod archival_note {
     }
 }
 
+mod archival_owned {
+    use super::*;
+
+    #[archival]
+    resource! {
+        ArchivalOwnedNote {
+            table "req_atomic_archival_owned_notes";
+
+            attributes {
+                id: Uuid [pk];
+                owner_id: Uuid;
+                title: String;
+            }
+
+            archive {
+                exclude_read_actions [archived];
+                exclude_destroy_actions [];
+            }
+
+            actions {
+                create create { primary; accept [owner_id, title]; }
+                read read { primary; }
+                read archived { prepare filter(!archived_at.is_nil()); }
+                update edit { accept [title]; }
+                destroy destroy { primary; }
+            }
+
+            policies {
+                policy action_type(create) | action_type(read) | action_type(destroy) {
+                    authorize_if always;
+                }
+                policy action(edit) {
+                    authorize_if relates_to(owner_id);
+                }
+            }
+        }
+    }
+}
+
+mod archival_non_atomic_unarchive {
+    use super::*;
+
+    #[archival]
+    resource! {
+        NonAtomicUnarchiveNote {
+            table "req_atomic_non_atomic_unarchive";
+
+            attributes {
+                id: Uuid [pk];
+                title: String;
+            }
+
+            archive {
+                exclude_read_actions [archived];
+                exclude_destroy_actions [];
+                unarchive_action unarchive;
+            }
+
+            actions {
+                create create { primary; accept [title]; }
+                read read { primary; }
+                read archived { prepare filter(!archived_at.is_nil()); }
+                update unarchive {
+                    change func(record_change_fn);
+                }
+                destroy destroy { primary; }
+            }
+        }
+    }
+}
+
+mod orphan_store {
+    use super::*;
+
+    pub struct UnregisteredDb;
+    impl StoreTag for UnregisteredDb {}
+
+    resource! {
+        OrphanWidget {
+            store UnregisteredDb;
+            table "req_atomic_orphan_widgets";
+
+            attributes {
+                id: Uuid [pk];
+                name: String;
+            }
+
+            actions {
+                create create { primary; accept [name]; }
+                read read { primary; }
+                update rename { accept [name]; }
+                update rename_func {
+                    accept [name];
+                    change func(record_change_fn);
+                }
+            }
+        }
+    }
+}
+
+use archival_non_atomic_unarchive::NonAtomicUnarchiveNote;
 use archival_note::ArchivalNote;
+use archival_owned::ArchivalOwnedNote;
+use nullable_lock::NullableLockWidget;
+use orphan_store::OrphanWidget;
 use widget::Widget;
+
+fn title_input(title: &str) -> FieldMap {
+    FieldMap::from([("title".to_string(), Value::from(title))])
+}
 
 fn assert_must_be_atomic<T: std::fmt::Debug>(res: Result<T>, action: &str) {
     assert!(
@@ -275,7 +468,8 @@ async fn atomic_backend_scenario<D: TransactionSupport + 'static>(data: D) {
         heard.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }));
-    let ctx = Runtime::new(data).bootstrap().with_notifier(notifier);
+    let runtime = Runtime::new(data);
+    let ctx = runtime.bootstrap().with_notifier(notifier);
 
     let w = Widget::create(&ctx).name("initial").await.unwrap();
     let base_notifs = notified.load(Ordering::SeqCst);
@@ -343,6 +537,30 @@ async fn atomic_backend_scenario<D: TransactionSupport + 'static>(data: D) {
         (
             "by_record before_hook",
             w.update_before_hook_strict_on(&ctx).name("changed").await,
+        ),
+        (
+            "by_record set_fn_then_func",
+            w.update_set_fn_then_func_on(&ctx).await,
+        ),
+        (
+            "by_record atomic_custom_then_val_func",
+            w.update_atomic_custom_then_val_func_on(&ctx)
+                .name("changed")
+                .await,
+        ),
+        (
+            "by_id missing + before_action",
+            Widget::update_atomic(&ctx, Uuid::new_v4())
+                .name("changed")
+                .before_action(|_| Ok(()))
+                .await,
+        ),
+        (
+            "by_id missing + after_action on non-atomic",
+            Widget::update_func_strict(&ctx, Uuid::new_v4())
+                .name("changed")
+                .after_action(|_| Ok(()))
+                .await,
         ),
     ] {
         assert!(
@@ -571,6 +789,145 @@ async fn atomic_backend_scenario<D: TransactionSupport + 'static>(data: D) {
         .unwrap();
     assert!(archived_n3.is_archived());
     assert_eq!(archived_n3.title, "BULK SOFT");
+
+    // 6. Bulk update with optimistic lock: `[valid, stale]` and `[stale, valid]` must not
+    //    poison the Postgres transaction or silently roll back the valid row.
+    let lock_a = Widget::create(&ctx).name("a_v1").await.unwrap();
+    let lock_b = Widget::create(&ctx).name("b_v1").await.unwrap();
+    let lock_a_v2 = lock_a.update_locked_on(&ctx).name("a_v2").await.unwrap();
+    assert_eq!(lock_a_v2.version, 2);
+
+    // `[valid, stale]`
+    let res_vs = Widget::bulk_update_with_opts(
+        &ctx,
+        "update_locked",
+        vec![
+            (lock_b.clone(), name_input("b_v2")),
+            (lock_a.clone(), name_input("a_stale_ignored")),
+        ],
+        BulkUpdateOptions::new().return_records(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_vs.count, 1);
+    assert_eq!(res_vs.error_count, 0);
+    assert_eq!(res_vs.records.len(), 1);
+    assert_eq!(res_vs.records[0].id, lock_b.id);
+    assert_eq!(res_vs.records[0].name, "b_v2");
+    assert_eq!(res_vs.records[0].version, 2);
+    // Verify in DB (catches silent Postgres COMMIT->ROLLBACK).
+    let db_b = Widget::get(&ctx, lock_b.id).await.unwrap();
+    assert_eq!(db_b.name, "b_v2");
+    assert_eq!(db_b.version, 2);
+    let db_a = Widget::get(&ctx, lock_a.id).await.unwrap();
+    assert_eq!(db_a.name, "a_v2");
+    assert_eq!(db_a.version, 2);
+
+    // `[stale, valid]`
+    let res_sv = Widget::bulk_update_with_opts(
+        &ctx,
+        "update_locked",
+        vec![
+            (lock_b.clone(), name_input("b_stale_ignored")),
+            (db_a.clone(), name_input("a_v3")),
+        ],
+        BulkUpdateOptions::new().return_records(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_sv.count, 1);
+    assert_eq!(res_sv.error_count, 0);
+    assert_eq!(res_sv.records.len(), 1);
+    assert_eq!(res_sv.records[0].id, lock_a.id);
+    assert_eq!(res_sv.records[0].name, "a_v3");
+    assert_eq!(res_sv.records[0].version, 3);
+    let db_a_after = Widget::get(&ctx, lock_a.id).await.unwrap();
+    assert_eq!(db_a_after.name, "a_v3");
+    assert_eq!(db_a_after.version, 3);
+    let db_b_after = Widget::get(&ctx, lock_b.id).await.unwrap();
+    assert_eq!(db_b_after.name, "b_v2");
+    assert_eq!(db_b_after.version, 2);
+
+    // 7. Bulk update respects primary read / archival visibility filter: an archived row
+    //    is not overwritten and does not abort active rows in the same batch.
+    let arch_a = ArchivalNote::create(&ctx)
+        .title("archived_orig")
+        .await
+        .unwrap();
+    let arch_b = ArchivalNote::create(&ctx)
+        .title("active_orig")
+        .await
+        .unwrap();
+    arch_a.destroy_on(&ctx).await.unwrap();
+
+    let bulk_arch = ArchivalNote::bulk_update_with_opts(
+        &ctx,
+        "rename",
+        vec![
+            (arch_a.clone(), title_input("overwritten_bad")),
+            (arch_b.clone(), title_input("active_updated")),
+        ],
+        BulkUpdateOptions::new().return_records(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_arch.count, 1);
+    assert_eq!(bulk_arch.error_count, 0);
+    assert_eq!(bulk_arch.records.len(), 1);
+    assert_eq!(bulk_arch.records[0].id, arch_b.id);
+    assert_eq!(bulk_arch.records[0].title, "active_updated");
+    let arch_a_stored = ArchivalNote::query(&ctx)
+        .action("archived")
+        .filter(Filter::eq("id", arch_a.id))
+        .one()
+        .await
+        .unwrap();
+    assert_eq!(arch_a_stored.title, "archived_orig");
+    assert_eq!(
+        ArchivalNote::get(&ctx, arch_b.id).await.unwrap().title,
+        "active_updated"
+    );
+
+    // 8. Nullable optimistic lock (`version: Option<i64>`) works atomically across all
+    //    backends including Postgres.
+    let nl = NullableLockWidget::create(&ctx).name("init").await.unwrap();
+    assert_eq!(nl.version, None);
+    let nl_stale_none = nl.clone();
+    let nl_v1 = nl.bump_on(&ctx).name("v1").await.unwrap();
+    assert_eq!(nl_v1.name, "v1");
+    assert_eq!(nl_v1.version, Some(1));
+    assert!(matches!(
+        nl_stale_none.bump_on(&ctx).name("stale").await,
+        Err(Error::StaleRecord { .. })
+    ));
+    let nl_v2 = nl_v1.bump_on(&ctx).name("v2").await.unwrap();
+    assert_eq!(nl_v2.name, "v2");
+    assert_eq!(nl_v2.version, Some(2));
+
+    // 9. Parity on missing/archived records with guards across Memory, SQLite, and Postgres:
+    //    - Concurrently deleted locked record returns StaleRecord (not NotFound).
+    let doomed = Widget::create(&ctx).name("doomed").await.unwrap();
+    doomed.hard_destroy_plain_on(&ctx).await.unwrap();
+    let deleted_err = doomed.update_locked_on(&ctx).name("after_delete").await;
+    assert!(
+        matches!(deleted_err, Err(Error::StaleRecord { .. })),
+        "expected StaleRecord on deleted locked record, got {deleted_err:?}"
+    );
+
+    //    - Concurrently archived record with a write policy returns StaleRecord (not Forbidden).
+    let owner_id = Uuid::new_v4();
+    let owned_ctx = runtime.bind(Some(Actor::new(owner_id)), None);
+    let owned = ArchivalOwnedNote::create(&owned_ctx)
+        .owner_id(owner_id)
+        .title("mine")
+        .await
+        .unwrap();
+    owned.destroy_on(&owned_ctx).await.unwrap();
+    let archived_err = owned.edit_on(&owned_ctx).title("too_late").await;
+    assert!(
+        matches!(archived_err, Err(Error::StaleRecord { .. })),
+        "expected StaleRecord on concurrently archived policy-guarded record, got {archived_err:?}"
+    );
 }
 
 #[tokio::test]
@@ -584,7 +941,12 @@ async fn require_atomic_in_sqlite() {
     let _guard = TEST_LOCK.lock().await;
     let sqlite = Sqlite::memory().await.unwrap();
     sqlite
-        .install(&[&Widget::DEF, &ArchivalNote::DEF])
+        .install(&[
+            &Widget::DEF,
+            &NullableLockWidget::DEF,
+            &ArchivalNote::DEF,
+            &ArchivalOwnedNote::DEF,
+        ])
         .await
         .unwrap();
     atomic_backend_scenario(sqlite).await;
@@ -600,9 +962,14 @@ async fn require_atomic_in_postgres() {
         eprintln!("PostgreSQL not reachable; skipping test");
         return;
     };
-    pg.install(&[&Widget::DEF, &ArchivalNote::DEF])
-        .await
-        .unwrap();
+    pg.install(&[
+        &Widget::DEF,
+        &NullableLockWidget::DEF,
+        &ArchivalNote::DEF,
+        &ArchivalOwnedNote::DEF,
+    ])
+    .await
+    .unwrap();
     atomic_backend_scenario(pg).await;
 }
 
@@ -665,138 +1032,62 @@ impl TransactionSupport for NonAtomicMemory {
 }
 
 #[tokio::test]
-async fn non_atomic_data_layer_refuses_required_atomic_writes_before_any_side_effect() {
+async fn non_atomic_data_layer_falls_back_matching_ash() {
     let _guard = TEST_LOCK.lock().await;
     let store = NonAtomicMemory::default();
     assert!(!store.can_update_atomically(&Widget::DEF));
     assert!(!store.can_destroy_atomically(&Widget::DEF));
 
-    let notified = Arc::new(AtomicUsize::new(0));
-    let heard = Arc::clone(&notified);
-    let notifier = Arc::new(SyncFnNotifier::new("non_atomic", move |_| {
-        heard.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }));
-    let ctx = Runtime::new(store.clone())
-        .bootstrap()
-        .with_notifier(notifier);
+    let ctx = Runtime::new(store.clone()).bootstrap();
 
+    // Updates with `require_atomic` (true by default) fall back and succeed on a
+    // non-atomic data layer, matching Elixir Ash (`Ash.Actions.Update`).
     let w = Widget::create(&ctx).name("original").await.unwrap();
-    let note = ArchivalNote::create(&ctx).title("note").await.unwrap();
-    let writes_before = store.write_count();
-    let notifs_before = notified.load(Ordering::SeqCst);
-    let snap = Counters::snapshot();
+    let by_record = w.update_atomic_on(&ctx).name("by_record").await.unwrap();
+    assert_eq!(by_record.name, "by_record");
 
-    // Every required-atomic update path must fail with MustBeAtomic and zero writes/hooks/notifications.
-    let tx_hook_calls = Arc::new(AtomicUsize::new(0));
-    let tx_hook_ref = Arc::clone(&tx_hook_calls);
-    let by_record = w
-        .update_atomic_on(&ctx)
-        .name("changed")
-        .after_transaction(move |_| {
-            tx_hook_ref.fetch_add(1, Ordering::SeqCst);
-        })
-        .await;
-    assert_must_be_atomic(by_record, "update_atomic");
-    assert_eq!(tx_hook_calls.load(Ordering::SeqCst), 0);
-
-    assert_must_be_atomic(
-        Widget::update_atomic(&ctx, w.id).name("changed").await,
-        "update_atomic",
-    );
-    assert_must_be_atomic(
-        ash_core::update(&ctx, "update_atomic", w.id, name_input("changed")).await
-            as Result<Widget>,
-        "update_atomic",
-    );
-    assert_must_be_atomic(
-        update_dynamic(
-            &ctx,
-            &Widget::DEF,
-            Widget::DEF.action("update_atomic").unwrap(),
-            w.id,
-            name_input("changed"),
-        )
-        .await,
-        "update_atomic",
-    );
-    assert_must_be_atomic(
-        Widget::bulk_update_with_opts(
-            &ctx,
-            "update_atomic",
-            vec![(w.clone(), name_input("changed"))],
-            BulkUpdateOptions::new()
-                .stop_on_error(false)
-                .transaction(BulkTransaction::Off),
-        )
-        .await,
-        "update_atomic",
-    );
-
-    // Every required-atomic archival soft destroy path must fail with MustBeAtomic and zero side effects.
-    assert_must_be_atomic(note.destroy_on(&ctx).await, "destroy");
-    assert_must_be_atomic(ArchivalNote::destroy(&ctx, note.id).await, "destroy");
-    assert_must_be_atomic(
-        destroy_dynamic_by_id(
-            &ctx,
-            &ArchivalNote::DEF,
-            ArchivalNote::DEF.action("destroy").unwrap(),
-            note.id,
-        )
-        .await,
-        "destroy",
-    );
-    assert_must_be_atomic(
-        ArchivalNote::bulk_destroy_with_opts(
-            &ctx,
-            "destroy",
-            &[note.id],
-            BulkDestroyOptions::new()
-                .stop_on_error(false)
-                .transaction(BulkTransaction::Off),
-        )
-        .await,
-        "destroy",
-    );
-
-    assert_eq!(store.write_count(), writes_before, "zero writes allowed");
-    assert_eq!(
-        notified.load(Ordering::SeqCst),
-        notifs_before,
-        "zero notifications allowed"
-    );
-    snap.assert_unchanged("non-atomic data layer");
-    assert_eq!(Widget::get(&ctx, w.id).await.unwrap().name, "original");
-    assert!(
-        !ArchivalNote::get(&ctx, note.id)
-            .await
-            .unwrap()
-            .is_archived()
-    );
-
-    // `require_atomic false` falls back and succeeds on the non-atomic data layer.
-    let fallback_w = w
-        .update_fallback_plain_on(&ctx)
-        .name("fallback_ok")
+    let by_record_func = by_record
+        .update_func_strict_on(&ctx)
+        .name("lower")
         .await
         .unwrap();
-    assert_eq!(fallback_w.name, "fallback_ok");
+    assert_eq!(by_record_func.name, "LOWER");
 
-    let bulk_fallback = Widget::bulk_update(
+    let by_id = Widget::update_atomic(&ctx, w.id)
+        .name("by_id")
+        .await
+        .unwrap();
+    assert_eq!(by_id.name, "by_id");
+
+    let by_dyn = update_dynamic(
         &ctx,
-        "update_fallback_plain",
-        vec![(fallback_w, name_input("bulk_fallback_ok"))],
+        &Widget::DEF,
+        Widget::DEF.action("update_func_strict").unwrap(),
+        w.id,
+        name_input("dyn"),
     )
     .await
     .unwrap();
-    assert_eq!(bulk_fallback.count, 1);
-    assert_eq!(
-        Widget::get(&ctx, w.id).await.unwrap().name,
-        "bulk_fallback_ok"
-    );
+    assert_eq!(by_dyn.get("name"), Some(&Value::from("DYN")));
 
-    // Soft archival destroy with `require_atomic false` falls back and archives.
-    note.archive_fallback_on(&ctx).await.unwrap();
+    let latest = Widget::get(&ctx, w.id).await.unwrap();
+    let bulk_res = Widget::bulk_update(
+        &ctx,
+        "update_func_strict",
+        vec![(latest, name_input("bulk_ok"))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_res.count, 1);
+    assert_eq!(Widget::get(&ctx, w.id).await.unwrap().name, "BULK_OK");
+
+    // Archival soft destroys and unarchive also fall back and succeed on a non-atomic layer.
+    let note = ArchivalNote::create(&ctx).title("note").await.unwrap();
+    note.archive_strict_on(&ctx).await.unwrap();
+    assert!(matches!(
+        ArchivalNote::get(&ctx, note.id).await,
+        Err(Error::NotFound)
+    ));
     let archived = ArchivalNote::query(&ctx)
         .action("archived")
         .filter(Filter::eq("id", note.id))
@@ -804,31 +1095,177 @@ async fn non_atomic_data_layer_refuses_required_atomic_writes_before_any_side_ef
         .await
         .unwrap();
     assert!(archived.is_archived());
+    assert_eq!(archived.title, "NOTE");
 
-    // `unarchive` has `require_atomic` true by default, so it is refused on a non-atomic layer.
-    let writes_before_unarchive = store.write_count();
-    let unarchive_res = ash_archival::unarchive::<ArchivalNote, _>(&ctx, note.id).await;
-    assert_must_be_atomic(unarchive_res, "unarchive");
-    assert_eq!(store.write_count(), writes_before_unarchive);
+    let restored = ash_archival::unarchive::<ArchivalNote, _>(&ctx, note.id)
+        .await
+        .unwrap();
+    assert!(!restored.is_archived());
 
-    // Hard destroys still succeed on a non-atomic data layer (matching Ash).
+    let bulk_archive = ArchivalNote::bulk_destroy_with_opts(
+        &ctx,
+        "archive_strict",
+        &[note.id],
+        BulkDestroyOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_archive.count, 1);
+    assert!(store.write_count() > 0);
+
+    // Hard destroys still succeed on a non-atomic data layer.
     let w_hard = Widget::create(&ctx).name("delete_me").await.unwrap();
     w_hard.hard_destroy_plain_on(&ctx).await.unwrap();
     assert!(matches!(
         Widget::get(&ctx, w_hard.id).await,
         Err(Error::NotFound)
     ));
-    let n_purge = ArchivalNote::create(&ctx).title("purge_me").await.unwrap();
-    destroy_dynamic_by_id(
-        &ctx,
-        &ArchivalNote::DEF,
-        ArchivalNote::DEF.action("purge").unwrap(),
-        n_purge.id,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        ArchivalNote::get(&ctx, n_purge.id).await,
-        Err(Error::NotFound)
-    ));
+}
+
+/// Atomic-capable `Memory` wrapper that counts both reads (`run_query`) and writes,
+/// verifying zero DB reads happen before `MustBeAtomic`.
+#[derive(Clone, Default)]
+struct CountingAtomicMemory {
+    inner: Memory,
+    reads: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl CountingAtomicMemory {
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn write_count(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+}
+
+impl DataLayer for CountingAtomicMemory {
+    async fn create(&self, plan: &ash_core::CreatePlan<'_>) -> Result<FieldMap> {
+        self.inner.create(plan).await
+    }
+
+    async fn update(&self, plan: &ash_core::UpdatePlan<'_>) -> Result<FieldMap> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.update(plan).await
+    }
+
+    async fn destroy(&self, plan: &ash_core::DestroyPlan<'_>) -> Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.destroy(plan).await
+    }
+
+    async fn run_query(&self, plan: &ash_core::QueryPlan<'_>) -> Result<Vec<FieldMap>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.run_query(plan).await
+    }
+
+    fn can_update_atomically(&self, resource: &ash_core::ResourceDef) -> bool {
+        self.inner.can_update_atomically(resource)
+    }
+
+    fn can_raise_atomically(&self, resource: &ash_core::ResourceDef) -> bool {
+        self.inner.can_raise_atomically(resource)
+    }
+
+    async fn update_atomic(&self, plan: &ash_core::AtomicUpdatePlan<'_>) -> Result<Vec<FieldMap>> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.update_atomic(plan).await
+    }
+
+    fn can_destroy_atomically(&self, resource: &ash_core::ResourceDef) -> bool {
+        self.inner.can_destroy_atomically(resource)
+    }
+
+    async fn destroy_atomic(
+        &self,
+        plan: &ash_core::AtomicDestroyPlan<'_>,
+    ) -> Result<Vec<FieldMap>> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.destroy_atomic(plan).await
+    }
+}
+
+#[tokio::test]
+async fn zero_db_reads_before_must_be_atomic() {
+    let _guard = TEST_LOCK.lock().await;
+    let store = CountingAtomicMemory::default();
+    let ctx = Runtime::new(store.clone()).bootstrap();
+
+    let missing = Uuid::new_v4();
+    let reads_before = store.read_count();
+    let writes_before = store.write_count();
+
+    // By-ID generated builder with call-site hooks fails before `get()`.
+    assert_must_be_atomic(
+        Widget::update_atomic(&ctx, missing)
+            .name("x")
+            .before_action(|_| Ok(()))
+            .await,
+        "update_atomic",
+    );
+    assert_must_be_atomic(
+        Widget::update_func_strict(&ctx, missing)
+            .name("x")
+            .after_action(|_| Ok(()))
+            .await,
+        "update_func_strict",
+    );
+    assert_must_be_atomic(
+        ash_core::update::<Widget, _>(&ctx, "update_func_strict", missing, name_input("x")).await,
+        "update_func_strict",
+    );
+    // `ash_archival::unarchive` with a non-atomic `unarchive` action fails before reading.
+    assert_must_be_atomic(
+        ash_archival::unarchive::<NonAtomicUnarchiveNote, _>(&ctx, missing).await,
+        "unarchive",
+    );
+
+    assert_eq!(store.read_count(), reads_before, "zero DB reads allowed");
+    assert_eq!(store.write_count(), writes_before, "zero DB writes allowed");
+}
+
+#[tokio::test]
+async fn no_data_layer_and_unregistered_store_surface_missing_store_error() {
+    let _guard = TEST_LOCK.lock().await;
+
+    // `NoDataLayer` reports missing data layer (not MustBeAtomic) for both atomic and
+    // non-atomic actions.
+    let no_dl_ctx = Runtime::new(NoDataLayer).system().bootstrap();
+    let id = Uuid::new_v4();
+    for res in [
+        Widget::update_atomic(&no_dl_ctx, id).name("x").await,
+        Widget::update_func_strict(&no_dl_ctx, id).name("x").await,
+    ] {
+        let err = res.unwrap_err();
+        assert!(
+            !matches!(err, Error::MustBeAtomic { .. }),
+            "NoDataLayer must not mask missing layer with MustBeAtomic: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("has no data layer here"),
+            "unexpected NoDataLayer error: {err}"
+        );
+    }
+
+    // `StoreRegistry` without `UnregisteredDb` reports missing store (not MustBeAtomic)
+    // for both atomic and non-atomic actions.
+    let registry = StoreRegistry::new();
+    let reg_ctx = Runtime::new(registry).bootstrap();
+    for res in [
+        OrphanWidget::rename(&reg_ctx, id).name("x").await,
+        OrphanWidget::rename_func(&reg_ctx, id).name("x").await,
+    ] {
+        let err = res.unwrap_err();
+        assert!(
+            !matches!(err, Error::MustBeAtomic { .. }),
+            "StoreRegistry must not mask missing store with MustBeAtomic: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("no data layer registered for store"),
+            "unexpected StoreRegistry error: {err}"
+        );
+    }
 }

@@ -612,19 +612,8 @@ pub async fn bulk_destroy<R: Resource, D: TransactionSupport + 'static, I: Clone
             ctx,
             &R::DEF,
             action_def,
-            crate::engine::atomic::AtomicScope::Preflight {
-                defer_optimistic_lock: true,
-            },
-            crate::engine::atomic::PlanInput {
-                actor: ctx.actor(),
-                authorization_actor: ctx.authorization_actor(),
-                tenant: ctx.tenant(),
-                sets: FieldMap::new(),
-                arguments: &empty,
-                expected_versions: None,
-                collect_hooks: false,
-                can_raise: ctx.raw_data().can_raise_atomically(&R::DEF),
-            },
+            crate::engine::atomic::AtomicScope::preflight(true),
+            crate::engine::atomic::PlanInput::for_ctx(ctx, &R::DEF, FieldMap::new(), &empty),
         ) {
             return Err(err);
         }
@@ -847,17 +836,11 @@ where
             action_def,
             crate::engine::atomic::AtomicScope::Preflight {
                 defer_optimistic_lock: true,
+                has_before_actions: false,
+                has_managed_relationships: false,
+                assume_accepted_known: true,
             },
-            crate::engine::atomic::PlanInput {
-                actor: ctx.actor(),
-                authorization_actor: ctx.authorization_actor(),
-                tenant: ctx.tenant(),
-                sets: FieldMap::new(),
-                arguments: &empty,
-                expected_versions: None,
-                collect_hooks: false,
-                can_raise: true,
-            },
+            crate::engine::atomic::PlanInput::for_ctx(ctx, &R::DEF, FieldMap::new(), &empty),
         ) {
             return Err(err);
         }
@@ -902,7 +885,7 @@ where
         let pk = pk_name(&R::DEF)?;
         let mut prepared = Vec::new();
         for mut changeset in changesets {
-            let plan = match changeset.atomic_plan(&ctx) {
+            let plan = match changeset.atomic_plan_for_bulk(&ctx) {
                 Ok(plan) => plan,
                 Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
                 Err(err) => {
@@ -949,6 +932,9 @@ where
         }
 
         let updated_at = R::DEF.timestamps.map(|(_, updated_at)| updated_at);
+        let has_read_filter = crate::engine::atomic::finding_read(&R::DEF, action_def)?
+            .and_then(|read| R::DEF.read_filter(read))
+            .is_some();
         let notify = opts.notify;
         let chunk_size = opts.batch_size.unwrap_or(prepared.len()).max(1);
         let mut rows = prepared.into_iter().peekable();
@@ -964,11 +950,15 @@ where
             }
             let needs_atomic_stmt = plans.iter().any(|plan| {
                 plan.as_ref().is_some_and(|plan| {
-                    action_def.has_optimistic_lock()
+                    has_read_filter
+                        || action_def.has_optimistic_lock()
                         || !plan.update.conditions.is_empty()
                         || plan.guards.filter().is_some()
                         || plan.update.set.iter().any(|(name, expr)| {
-                            Some(name.as_str()) != updated_at && expr.known().is_none()
+                            Some(name.as_str()) != updated_at
+                                && !(name == pk
+                                    && matches!(expr, crate::AtomicExpr::Field(f) if f == pk))
+                                && expr.known().is_none()
                         })
                 })
             });
@@ -990,30 +980,41 @@ where
                             .await
                             {
                                 Ok(Some(row)) => Ok(row),
-                                Ok(None) if guards.is_some() => {
-                                    Err(plan.guards.unchanged(&ctx, &R::DEF, id.clone()).await)
-                                }
-                                Ok(None) => Err(Error::NotFound),
+                                Ok(None) => Err(plan
+                                    .guards
+                                    .unchanged(&ctx, &R::DEF, action_def, id.clone(), None, true)
+                                    .await),
                                 Err(err) => Err(err),
                             };
-                            stored.push(outcome);
+                            match outcome {
+                                Err(Error::StaleRecord { .. }) => stored.push(outcome),
+                                Err(err) if scope.transactional() => return Err(err),
+                                outcome => stored.push(outcome),
+                            }
                         } else {
-                            let fields = changeset.take_fields();
-                            let changes = changeset.changes(fields);
-                            let lock = changeset
-                                .existing()
-                                .and_then(|existing| crate::engine::lock_of(action_def, existing));
-                            stored.push(
-                                crate::engine::update_guarded(
-                                    &ctx,
-                                    &R::DEF,
-                                    id.clone(),
-                                    changes,
-                                    lock,
-                                )
-                                .await,
-                            );
+                            let outcome = update_row_guarded(
+                                &ctx,
+                                &R::DEF,
+                                action_def,
+                                id.clone(),
+                                changeset,
+                            )
+                            .await;
+                            match outcome {
+                                Err(Error::StaleRecord { .. }) => stored.push(outcome),
+                                Err(err) if scope.transactional() => return Err(err),
+                                outcome => stored.push(outcome),
+                            }
                         }
+                    }
+                    stored
+                } else if action_def.has_optimistic_lock() {
+                    let mut stored = Vec::with_capacity(batch.len());
+                    for (id, changeset) in batch.iter_mut() {
+                        stored.push(
+                            update_row_guarded(&ctx, &R::DEF, action_def, id.clone(), changeset)
+                                .await,
+                        );
                     }
                     stored
                 } else {
@@ -1024,29 +1025,9 @@ where
                             (id.clone(), changeset.changes(fields))
                         })
                         .collect();
-                    if action_def.has_optimistic_lock() {
-                        // Each record as it was read, under the action's lock.
-                        let locks: Vec<_> = batch
-                            .iter()
-                            .map(|(_, changeset)| {
-                                changeset.existing().and_then(|existing| {
-                                    crate::engine::lock_of(action_def, existing)
-                                })
-                            })
-                            .collect();
-                        let mut stored = Vec::with_capacity(writes.len());
-                        for ((id, changes), lock) in writes.into_iter().zip(locks) {
-                            stored.push(
-                                crate::engine::update_guarded(&ctx, &R::DEF, id, changes, lock)
-                                    .await,
-                            );
-                        }
-                        stored
-                    } else {
-                        ctx.raw_data()
-                            .bulk_update(&crate::BulkUpdatePlan::new(&ctx, &R::DEF, writes))
-                            .await?
-                    }
+                    ctx.raw_data()
+                        .bulk_update(&crate::BulkUpdatePlan::new(&ctx, &R::DEF, writes))
+                        .await?
                 };
                 finish_rows(&ctx, batch, stored, notify, scope.transactional()).await
             })
@@ -1056,4 +1037,19 @@ where
         Ok(result)
     })
     .await
+}
+
+async fn update_row_guarded<D: DataLayer>(
+    ctx: &Context<D>,
+    resource: &'static crate::resource::ResourceDef,
+    action: &crate::action::ActionDef,
+    id: Value,
+    changeset: &mut DynamicChangeset,
+) -> Result<FieldMap> {
+    let fields = changeset.take_fields();
+    let changes = changeset.changes(fields);
+    let lock = changeset
+        .existing()
+        .and_then(|existing| crate::engine::lock_of(action, existing));
+    crate::engine::update_guarded(ctx, resource, id, changes, lock).await
 }
