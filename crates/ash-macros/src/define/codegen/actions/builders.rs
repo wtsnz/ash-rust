@@ -1082,6 +1082,15 @@ pub fn expand_action_builders(def: &ResourceDefinition, has_primary_read: bool) 
                             let after_transactions = self.after_transactions;
                             let managed_relationships = self.managed_relationships;
 
+                            if before_actions.is_empty()
+                                && after_actions.is_empty()
+                                && after_transactions.is_empty()
+                                && managed_relationships.is_empty()
+                                && let #target_enum::Id(id) = self.target
+                            {
+                                return ::ash_core::update::<#resource, D>(ctx, #act_name_str, id, fields).await;
+                            }
+
                             let existing = match self.target {
                                 #target_enum::Id(id) => ::ash_core::get::<#resource, D>(ctx, id).await?,
                                 #target_enum::Existing(record) => record,

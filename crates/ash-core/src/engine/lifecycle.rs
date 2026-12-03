@@ -38,6 +38,30 @@ pub async fn update<R: Resource, D: DataLayer>(
     id: impl Into<Value>,
     input: FieldMap,
 ) -> Result<R> {
+    let action_def = crate::pipeline::action_named(&R::DEF, action)?;
+    expect_kind(action_def, ActionKind::Update)?;
+    if super::atomic::requires_atomic(action_def) {
+        let (accepted, arguments) =
+            crate::pipeline::split_input(&R::DEF, action_def, input.clone())?;
+        super::atomic::decide_atomic(
+            ctx,
+            &R::DEF,
+            action_def,
+            super::atomic::AtomicScope::Preflight {
+                defer_optimistic_lock: true,
+            },
+            super::atomic::PlanInput {
+                actor: ctx.actor(),
+                authorization_actor: ctx.authorization_actor(),
+                tenant: ctx.tenant(),
+                sets: accepted,
+                arguments: &arguments,
+                expected_versions: None,
+                collect_hooks: false,
+                can_raise: ctx.raw_data().can_raise_atomically(&R::DEF),
+            },
+        )?;
+    }
     let id: Value = id.into();
     let existing = get::<R, D>(ctx, id).await?;
     Changeset::for_update_on(ctx, action, existing, input)?
@@ -61,6 +85,29 @@ pub async fn destroy<R: Resource, D: DataLayer>(
     action: &str,
     id: impl Into<Value>,
 ) -> Result<()> {
+    let action_def = crate::pipeline::action_named(&R::DEF, action)?;
+    expect_kind(action_def, ActionKind::Destroy)?;
+    if super::atomic::requires_atomic(action_def) {
+        let empty = FieldMap::new();
+        super::atomic::decide_atomic(
+            ctx,
+            &R::DEF,
+            action_def,
+            super::atomic::AtomicScope::Preflight {
+                defer_optimistic_lock: true,
+            },
+            super::atomic::PlanInput {
+                actor: ctx.actor(),
+                authorization_actor: ctx.authorization_actor(),
+                tenant: ctx.tenant(),
+                sets: FieldMap::new(),
+                arguments: &empty,
+                expected_versions: None,
+                collect_hooks: false,
+                can_raise: ctx.raw_data().can_raise_atomically(&R::DEF),
+            },
+        )?;
+    }
     let id: Value = id.into();
     let existing = get::<R, D>(ctx, id).await?;
     destroy_existing(ctx, action, existing).await
@@ -181,59 +228,45 @@ pub async fn destroy_dynamic_via<D: DataLayer>(
         None => super::atomic::finding_read(resource, action)?,
     };
     let scope = super::atomic::read_scope(resource, read, ctx.authorization_actor())?;
-    let can = if action.soft {
-        ctx.raw_data().can_update_atomically(resource)
-    } else {
-        ctx.raw_data().can_destroy_atomically(resource)
-    };
-    let atomic = !action.has_optimistic_lock() && can;
-    if atomic {
-        let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
-            |(accepted, arguments)| {
-                let plan = super::atomic::plan_update(
-                    resource,
-                    action,
-                    super::atomic::PlanInput {
-                        actor: ctx.actor(),
-                        authorization_actor: ctx.authorization_actor(),
-                        tenant: ctx.tenant(),
-                        sets: accepted,
-                        arguments: &arguments,
-                        expected_versions: None,
-                        collect_hooks: true,
-                        can_raise: ctx.raw_data().can_raise_atomically(resource),
-                    },
-                )?;
-                Ok((plan, arguments))
-            },
-        );
-        match found_first(ctx, resource, id.clone(), &scope, planned).await? {
-            (Ok(plan), arguments) => {
-                if super::managed::cascades(resource, action) {
-                    return ctx
-                        .atomically(move |tx| async move {
-                            DynamicChangeset::commit_atomic_by_id(
-                                &tx, resource, action, id, arguments, plan, scope,
-                            )
-                            .await
-                        })
-                        .await;
-                }
-                return DynamicChangeset::commit_atomic_by_id(
-                    ctx, resource, action, id, arguments, plan, scope,
-                )
+    let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
+        |(accepted, arguments)| {
+            let decision = super::atomic::decide_atomic(
+                ctx,
+                resource,
+                action,
+                super::atomic::AtomicScope::ById,
+                super::atomic::PlanInput {
+                    actor: ctx.actor(),
+                    authorization_actor: ctx.authorization_actor(),
+                    tenant: ctx.tenant(),
+                    sets: accepted,
+                    arguments: &arguments,
+                    expected_versions: None,
+                    collect_hooks: true,
+                    can_raise: ctx.raw_data().can_raise_atomically(resource),
+                },
+            )?;
+            Ok((decision, arguments))
+        },
+    );
+    if let (super::atomic::AtomicDecision::RunAtomic(plan), arguments) =
+        found_first(ctx, resource, id.clone(), &scope, planned).await?
+    {
+        let plan = *plan;
+        if super::managed::cascades(resource, action) {
+            return ctx
+                .atomically(move |tx| async move {
+                    DynamicChangeset::commit_atomic_by_id(
+                        &tx, resource, action, id, arguments, plan, scope,
+                    )
+                    .await
+                })
                 .await;
-            }
-            // Only a soft destroy must be atomic, as in Ash: a hard one reads first.
-            (Err(reason), _) if action.soft && action.require_atomic => {
-                return Err(Error::MustBeAtomic {
-                    resource: resource.name,
-                    action: action.name,
-                    reason,
-                });
-            }
-            (Err(_), _) => {}
         }
+        return DynamicChangeset::commit_atomic_by_id(
+            ctx, resource, action, id, arguments, plan, scope,
+        )
+        .await;
     }
     let existing = read_visible(ctx, resource, id.clone(), scope).await?;
     let cascade = super::managed::Cascade::new(true);
@@ -367,42 +400,34 @@ pub async fn update_dynamic_via<D: DataLayer>(
         None => super::atomic::finding_read(resource, action)?,
     };
     let scope = super::atomic::read_scope(resource, read, ctx.authorization_actor())?;
-    if !action.has_optimistic_lock() && ctx.raw_data().can_update_atomically(resource) {
-        let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
-            |(accepted, arguments)| {
-                let plan = super::atomic::plan_update(
-                    resource,
-                    action,
-                    super::atomic::PlanInput {
-                        actor: ctx.actor(),
-                        authorization_actor: ctx.authorization_actor(),
-                        tenant: ctx.tenant(),
-                        sets: accepted,
-                        arguments: &arguments,
-                        expected_versions: None,
-                        collect_hooks: true,
-                        can_raise: ctx.raw_data().can_raise_atomically(resource),
-                    },
-                )?;
-                Ok((plan, arguments))
-            },
-        );
-        match found_first(ctx, resource, id.clone(), &scope, planned).await? {
-            (Ok(plan), arguments) => {
-                return DynamicChangeset::commit_atomic_by_id(
-                    ctx, resource, action, id, arguments, plan, scope,
-                )
-                .await;
-            }
-            (Err(reason), _) if action.require_atomic => {
-                return Err(Error::MustBeAtomic {
-                    resource: resource.name,
-                    action: action.name,
-                    reason,
-                });
-            }
-            (Err(_), _) => {}
-        }
+    let planned = crate::pipeline::split_input(resource, action, input.clone()).and_then(
+        |(accepted, arguments)| {
+            let decision = super::atomic::decide_atomic(
+                ctx,
+                resource,
+                action,
+                super::atomic::AtomicScope::ById,
+                super::atomic::PlanInput {
+                    actor: ctx.actor(),
+                    authorization_actor: ctx.authorization_actor(),
+                    tenant: ctx.tenant(),
+                    sets: accepted,
+                    arguments: &arguments,
+                    expected_versions: None,
+                    collect_hooks: true,
+                    can_raise: ctx.raw_data().can_raise_atomically(resource),
+                },
+            )?;
+            Ok((decision, arguments))
+        },
+    );
+    if let (super::atomic::AtomicDecision::RunAtomic(plan), arguments) =
+        found_first(ctx, resource, id.clone(), &scope, planned).await?
+    {
+        return DynamicChangeset::commit_atomic_by_id(
+            ctx, resource, action, id, arguments, *plan, scope,
+        )
+        .await;
     }
     let existing = read_visible(ctx, resource, id.clone(), scope).await?;
     update_existing_dynamic(ctx, resource, action, existing, input)

@@ -6,8 +6,9 @@
 //! a concurrent write can't slip between a read and the update.
 //!
 //! An action runs atomically when everything in it can: `require_atomic` (true by
-//! default, as in Ash) makes an action that can't fail rather than fall back to reading
-//! first, where its data layer could have run it atomically.
+//! default, as in Ash) makes an update or soft destroy fail with `Error::MustBeAtomic`
+//! rather than fall back to reading first whenever either the action or its data layer
+//! cannot run it atomically.
 
 use std::cmp::Ordering;
 use std::fmt;

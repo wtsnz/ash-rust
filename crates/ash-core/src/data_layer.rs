@@ -164,9 +164,10 @@ pub trait DataLayer: Send + Sync {
         plan: &crate::QueryPlan<'_>,
     ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send;
 
-    /// Whether this data layer runs updates as one statement, checking conditions and
-    /// raising their errors within it, as Ash's data layers that can `update_query` and
-    /// `expr_error`. One that can't has updates read their record first.
+    /// Whether this data layer runs updates as one statement, as Ash's data layers that can
+    /// `update_query`. One that can't refuses updates and soft destroys whose `require_atomic`
+    /// is true (the default) with [`Error::MustBeAtomic`], and reads the record first when
+    /// `require_atomic` is false.
     fn can_update_atomically(&self, _resource: &ResourceDef) -> bool {
         false
     }
@@ -364,6 +365,28 @@ impl DataLayer for NoDataLayer {
         &self,
         plan: &crate::UpsertPlan<'_>,
     ) -> impl Future<Output = Result<FieldMap>> + Send {
+        no_data_layer(plan.resource())
+    }
+
+    fn can_update_atomically(&self, _resource: &ResourceDef) -> bool {
+        true
+    }
+
+    fn update_atomic(
+        &self,
+        plan: &crate::AtomicUpdatePlan<'_>,
+    ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
+        no_data_layer(plan.resource())
+    }
+
+    fn can_destroy_atomically(&self, _resource: &ResourceDef) -> bool {
+        true
+    }
+
+    fn destroy_atomic(
+        &self,
+        plan: &crate::AtomicDestroyPlan<'_>,
+    ) -> impl Future<Output = Result<Vec<FieldMap>>> + Send {
         no_data_layer(plan.resource())
     }
 }

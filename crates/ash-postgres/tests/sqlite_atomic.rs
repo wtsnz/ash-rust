@@ -38,6 +38,13 @@ resource! {
                 change atomic_update(hits, hits + 1);
                 validate numericality(hits, max: 3);
             }
+
+            // Sets `hits` outright: known before the statement, so SQLite validates it
+            // upfront and runs valid writes atomically.
+            update set_hits {
+                accept [hits];
+                validate numericality(hits, max: 3);
+            }
         }
     }
 }
@@ -113,9 +120,27 @@ async fn what_must_raise_from_the_record_isnt_atomic() {
         matches!(invalid, Err(Error::Validation { .. })),
         "{invalid:?}"
     );
-    // With the record in hand, what it sets is known, and checked before the statement.
-    let known = counter.capped_hit(&ctx).await;
-    assert!(matches!(known, Err(Error::Validation { .. })), "{known:?}");
+    // With the record in hand, `capped_hit` still computes `hits + 1` against the stored
+    // record, so SQLite cannot check its validation atomically either.
+    let by_record = counter.capped_hit(&ctx).await;
+    assert!(
+        matches!(by_record, Err(Error::MustBeAtomic { .. })),
+        "{by_record:?}"
+    );
+    let by_record_fallback = counter.capped_hit_reading_first(&ctx).await;
+    assert!(
+        matches!(by_record_fallback, Err(Error::Validation { .. })),
+        "{by_record_fallback:?}"
+    );
+    // A value set outright is known before the statement, so validation runs upfront and
+    // valid writes run atomically.
+    let invalid_known = counter.set_hits_on(&ctx).hits(4).await;
+    assert!(
+        matches!(invalid_known, Err(Error::Validation { .. })),
+        "{invalid_known:?}"
+    );
+    let updated = counter.set_hits_on(&ctx).hits(2).await.unwrap();
+    assert_eq!(updated.hits, 2);
 }
 
 mod memo {

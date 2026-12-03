@@ -24,7 +24,8 @@ use crate::{RawRecord, View};
 
 use super::managed::{ManagedRelationshipSpec, extract_managed_relationships};
 use crate::engine::atomic::{
-    AtomicPlan, PlanInput, plan_update, run_atomic_destroy, run_atomic_update,
+    AtomicDecision, AtomicPlan, AtomicScope, PlanInput, decide_atomic, expected_versions_of,
+    requires_atomic, run_atomic_destroy, run_atomic_update,
 };
 
 /// Hook running before persistence with mutable access to the changeset.
@@ -260,7 +261,7 @@ impl DynamicChangeset {
     }
 
     /// An update of `existing` through `action`.
-    pub fn for_update<D>(
+    pub fn for_update<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -272,7 +273,7 @@ impl DynamicChangeset {
 
     /// [`for_update`](Self::for_update) with `forced` attributes set whether or not the
     /// action accepts them. See [`for_create_forcing`](Self::for_create_forcing).
-    pub(crate) fn for_update_forcing<D>(
+    pub(crate) fn for_update_forcing<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -282,6 +283,29 @@ impl DynamicChangeset {
     ) -> Result<Self> {
         expect_kind(action, ActionKind::Update)?;
         let (accepted, arguments) = split_input(resource, action, input)?;
+        if requires_atomic(action) {
+            let mut sets = accepted.clone();
+            sets.extend(forced.clone());
+            let expected_versions = expected_versions_of(resource, action, &existing)?;
+            decide_atomic(
+                ctx,
+                resource,
+                action,
+                AtomicScope::Preflight {
+                    defer_optimistic_lock: false,
+                },
+                PlanInput {
+                    actor: ctx.actor(),
+                    authorization_actor: ctx.authorization_actor(),
+                    tenant: ctx.tenant(),
+                    sets,
+                    arguments: &arguments,
+                    expected_versions,
+                    collect_hooks: false,
+                    can_raise: ctx.raw_data().can_raise_atomically(resource),
+                },
+            )?;
+        }
         let mut fields = existing.clone();
         fields.extend(accepted.clone());
         fields.extend(forced);
@@ -321,7 +345,7 @@ impl DynamicChangeset {
     }
 
     /// A destroy of `existing` through `action`.
-    pub fn for_destroy<D>(
+    pub fn for_destroy<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -332,7 +356,7 @@ impl DynamicChangeset {
 
     /// [`for_destroy`](Self::for_destroy) with `input`: the action's arguments, and the
     /// attributes it accepts, which a soft destroy writes.
-    pub fn for_destroy_with<D>(
+    pub fn for_destroy_with<D: DataLayer>(
         ctx: &Context<D>,
         resource: &'static ResourceDef,
         action: &'static ActionDef,
@@ -341,6 +365,27 @@ impl DynamicChangeset {
     ) -> Result<Self> {
         expect_kind(action, ActionKind::Destroy)?;
         let (accepted, arguments) = crate::pipeline::split_input(resource, action, input)?;
+        if requires_atomic(action) {
+            let expected_versions = expected_versions_of(resource, action, &existing)?;
+            decide_atomic(
+                ctx,
+                resource,
+                action,
+                AtomicScope::Preflight {
+                    defer_optimistic_lock: false,
+                },
+                PlanInput {
+                    actor: ctx.actor(),
+                    authorization_actor: ctx.authorization_actor(),
+                    tenant: ctx.tenant(),
+                    sets: accepted.clone(),
+                    arguments: &arguments,
+                    expected_versions,
+                    collect_hooks: false,
+                    can_raise: ctx.raw_data().can_raise_atomically(resource),
+                },
+            )?;
+        }
         let mut fields = existing.clone();
         fields.extend(accepted);
         let mut changeset = Self::new(
@@ -540,10 +585,17 @@ impl DynamicChangeset {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<View>> + Send + 'a>> {
         Box::pin(async move {
             self.require_scope(ctx)?;
+            // Decide atomicity before taking or running any hooks or opening a
+            // transaction: a MustBeAtomic failure must have zero side effects.
+            let plan = match self.atomic_plan(ctx) {
+                Ok(plan) => Ok(plan),
+                Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
+                Err(err) => Err(err),
+            };
             let after_transactions = std::mem::take(&mut self.after_transactions);
             let beyond = self.writes_beyond_record();
             let work = move |ctx: Context<D>| async move {
-                if let Some(plan) = self.atomic_plan(&ctx)? {
+                if let Some(plan) = plan? {
                     return self.persist_atomically(&ctx, plan, cascade).await;
                 }
                 let id = self.prepare(&ctx).await?;
@@ -577,65 +629,35 @@ impl DynamicChangeset {
     /// record to an atomic one: what this changeset changes, with the action's changes as
     /// expressions and its validations, policies and lock version as conditions. A soft
     /// destroy is an update here, as in Ash; a hard destroy of a record in hand isn't
-    /// upgraded, as in Ash. `None` when it runs record by record: it isn't an update, its
-    /// data layer can't, or it can't and doesn't have to (`require_atomic`, else an error).
-    fn atomic_plan<D: DataLayer>(&self, ctx: &Context<D>) -> Result<Option<AtomicPlan>> {
+    /// upgraded, as in Ash. `None` when it runs record by record (`require_atomic false`,
+    /// create, or hard destroy); `Err(Error::MustBeAtomic)` when it requires atomic
+    /// execution and cannot run atomically.
+    pub(crate) fn atomic_plan<D: DataLayer>(&self, ctx: &Context<D>) -> Result<Option<AtomicPlan>> {
         let Some(existing) = self.existing.as_ref() else {
             return Ok(None);
         };
-        let updates = match self.action.kind {
-            ActionKind::Update => true,
-            ActionKind::Destroy => self.action.soft,
-            _ => false,
-        };
-        if !updates || !ctx.raw_data().can_update_atomically(self.resource) {
-            return Ok(None);
-        }
-        let planned = if !self.before_actions.is_empty() {
-            Err("it has a before_action hook".to_string())
-        } else if !self.managed_relationships.is_empty() {
-            Err("it manages relationships".to_string())
-        } else {
-            let id = required_pk(existing, pk_name(self.resource)?)?;
-            // Each lock version as read. One that isn't a number (a null version) can't be
-            // added to in the statement; the guarded write checks it as it was read.
-            let versions: Option<Vec<(&'static str, i64)>> = self
-                .action
-                .optimistic_locks()
-                .map(|version| {
-                    existing
-                        .get(version)
-                        .and_then(Value::as_int)
-                        .map(|n| (version, n))
-                })
-                .collect();
-            let Some(versions) = versions else {
-                return Ok(None);
-            };
-            let expected_versions = self.action.has_optimistic_lock().then_some((id, versions));
-            plan_update(
-                self.resource,
-                self.action,
-                PlanInput {
-                    actor: ctx.actor(),
-                    authorization_actor: ctx.authorization_actor(),
-                    tenant: ctx.tenant(),
-                    sets: self.changes(self.fields.clone()),
-                    arguments: &self.arguments,
-                    expected_versions,
-                    collect_hooks: false,
-                    can_raise: ctx.raw_data().can_raise_atomically(self.resource),
-                },
-            )?
-        };
-        match planned {
-            Ok(plan) => Ok(Some(plan)),
-            Err(reason) if self.action.require_atomic => Err(Error::MustBeAtomic {
-                resource: self.resource.name,
-                action: self.action.name,
-                reason,
-            }),
-            Err(_) => Ok(None),
+        let expected_versions = expected_versions_of(self.resource, self.action, existing)?;
+        match decide_atomic(
+            ctx,
+            self.resource,
+            self.action,
+            AtomicScope::ByRecord {
+                has_before_actions: !self.before_actions.is_empty(),
+                has_managed_relationships: !self.managed_relationships.is_empty(),
+            },
+            PlanInput {
+                actor: ctx.actor(),
+                authorization_actor: ctx.authorization_actor(),
+                tenant: ctx.tenant(),
+                sets: self.changes(self.fields.clone()),
+                arguments: &self.arguments,
+                expected_versions,
+                collect_hooks: false,
+                can_raise: ctx.raw_data().can_raise_atomically(self.resource),
+            },
+        )? {
+            AtomicDecision::RunAtomic(plan) => Ok(Some(*plan)),
+            AtomicDecision::Fallback => Ok(None),
         }
     }
 

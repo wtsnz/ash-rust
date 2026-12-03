@@ -402,6 +402,7 @@ fn settle<R: Resource>(
 ) -> Result<()> {
     let outcomes = match outcomes {
         Ok(outcomes) => outcomes,
+        Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
         Err(err) => {
             let failed = hooks.len();
             for row in hooks {
@@ -605,6 +606,30 @@ pub async fn bulk_destroy<R: Resource, D: TransactionSupport + 'static, I: Clone
     expect_kind(action_def, ActionKind::Destroy)?;
     expect_persist(action_def, PersistKind::DataLayer)?;
 
+    if crate::engine::atomic::requires_atomic(action_def) {
+        let empty = FieldMap::new();
+        if let Err(err @ Error::MustBeAtomic { .. }) = crate::engine::atomic::decide_atomic(
+            ctx,
+            &R::DEF,
+            action_def,
+            crate::engine::atomic::AtomicScope::Preflight {
+                defer_optimistic_lock: true,
+            },
+            crate::engine::atomic::PlanInput {
+                actor: ctx.actor(),
+                authorization_actor: ctx.authorization_actor(),
+                tenant: ctx.tenant(),
+                sets: FieldMap::new(),
+                arguments: &empty,
+                expected_versions: None,
+                collect_hooks: false,
+                can_raise: ctx.raw_data().can_raise_atomically(&R::DEF),
+            },
+        ) {
+            return Err(err);
+        }
+    }
+
     if ids.is_empty() {
         return Ok(BulkResult::default());
     }
@@ -669,6 +694,7 @@ pub async fn bulk_destroy<R: Resource, D: TransactionSupport + 'static, I: Clone
                         )
                         .await;
                         match destroyed {
+                            Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
                             Err(err) if scope.transactional() => return Err(err),
                             destroyed => outcomes.push(destroyed),
                         }
@@ -813,6 +839,29 @@ where
         .into_iter()
         .map(|(record, input)| (record.to_fields(), input.into_field_map()))
         .collect();
+    if crate::engine::atomic::requires_atomic(action_def) {
+        let empty = FieldMap::new();
+        if let Err(err @ Error::MustBeAtomic { .. }) = crate::engine::atomic::decide_atomic(
+            ctx,
+            &R::DEF,
+            action_def,
+            crate::engine::atomic::AtomicScope::Preflight {
+                defer_optimistic_lock: true,
+            },
+            crate::engine::atomic::PlanInput {
+                actor: ctx.actor(),
+                authorization_actor: ctx.authorization_actor(),
+                tenant: ctx.tenant(),
+                sets: FieldMap::new(),
+                arguments: &empty,
+                expected_versions: None,
+                collect_hooks: false,
+                can_raise: true,
+            },
+        ) {
+            return Err(err);
+        }
+    }
     let scope = Scope::new(ctx, opts.transaction, opts.stop_on_error);
     in_scope(ctx, scope, updates.len(), move |ctx| async move {
         let mut result = BulkResult::default();
@@ -821,6 +870,7 @@ where
             let changeset =
                 match DynamicChangeset::for_update(&ctx, &R::DEF, action_def, record, input) {
                     Ok(changeset) => changeset,
+                    Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
                     Err(err) => {
                         scope.reject(&mut result, err)?;
                         continue;
@@ -843,56 +893,160 @@ where
             )
             .await;
         }
+        struct PlannedUpdateRow {
+            id: Value,
+            changeset: DynamicChangeset,
+            plan: Option<crate::engine::atomic::AtomicPlan>,
+            after_transactions: Vec<DynamicAfterTransactionHook>,
+        }
+        let pk = pk_name(&R::DEF)?;
         let mut prepared = Vec::new();
         for mut changeset in changesets {
-            let after_transactions = changeset.take_after_transactions();
-            match changeset.prepare(&ctx).await {
-                Ok(id) => prepared.push(PreparedRow {
-                    id,
-                    changeset,
-                    after_transactions,
-                }),
+            let plan = match changeset.atomic_plan(&ctx) {
+                Ok(plan) => plan,
+                Err(err @ Error::MustBeAtomic { .. }) => return Err(err),
                 Err(err) => {
+                    let after_transactions = changeset.take_after_transactions();
                     conclude(after_transactions, Err(&err));
                     scope.reject(&mut result, err)?;
+                    continue;
+                }
+            };
+            let after_transactions = changeset.take_after_transactions();
+            if let Some(plan) = plan {
+                let id = match changeset
+                    .existing()
+                    .ok_or(Error::NotFound)
+                    .and_then(|existing| crate::value::required_pk(existing, pk))
+                {
+                    Ok(id) => id,
+                    Err(err) => {
+                        conclude(after_transactions, Err(&err));
+                        scope.reject(&mut result, err)?;
+                        continue;
+                    }
+                };
+                prepared.push(PlannedUpdateRow {
+                    id,
+                    changeset,
+                    plan: Some(plan),
+                    after_transactions,
+                });
+            } else {
+                match changeset.prepare(&ctx).await {
+                    Ok(id) => prepared.push(PlannedUpdateRow {
+                        id,
+                        changeset,
+                        plan: None,
+                        after_transactions,
+                    }),
+                    Err(err) => {
+                        conclude(after_transactions, Err(&err));
+                        scope.reject(&mut result, err)?;
+                    }
                 }
             }
         }
 
+        let updated_at = R::DEF.timestamps.map(|(_, updated_at)| updated_at);
         let notify = opts.notify;
         let chunk_size = opts.batch_size.unwrap_or(prepared.len()).max(1);
         let mut rows = prepared.into_iter().peekable();
         while rows.peek().is_some() {
-            let (mut batch, hooks) = split(rows.by_ref().take(chunk_size).collect());
-            let outcomes = in_batch(&ctx, scope, move |ctx| async move {
-                let writes: Vec<(Value, FieldMap)> = batch
-                    .iter_mut()
-                    .map(|(id, changeset)| {
-                        let fields = changeset.take_fields();
-                        (id.clone(), changeset.changes(fields))
-                    })
-                    .collect();
-                let stored = if action_def.has_optimistic_lock() {
-                    // Each record as it was read, under the action's lock.
-                    let locks: Vec<_> = batch
-                        .iter()
-                        .map(|(_, changeset)| {
-                            changeset
-                                .existing()
-                                .and_then(|existing| crate::engine::lock_of(action_def, existing))
+            let chunk: Vec<PlannedUpdateRow> = rows.by_ref().take(chunk_size).collect();
+            let mut batch = Vec::with_capacity(chunk.len());
+            let mut plans = Vec::with_capacity(chunk.len());
+            let mut hooks = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                batch.push((row.id, row.changeset));
+                plans.push(row.plan);
+                hooks.push(row.after_transactions);
+            }
+            let needs_atomic_stmt = plans.iter().any(|plan| {
+                plan.as_ref().is_some_and(|plan| {
+                    action_def.has_optimistic_lock()
+                        || !plan.update.conditions.is_empty()
+                        || plan.guards.filter().is_some()
+                        || plan.update.set.iter().any(|(name, expr)| {
+                            Some(name.as_str()) != updated_at && expr.known().is_none()
                         })
-                        .collect();
-                    let mut stored = Vec::with_capacity(writes.len());
-                    for ((id, changes), lock) in writes.into_iter().zip(locks) {
-                        stored.push(
-                            crate::engine::update_guarded(&ctx, &R::DEF, id, changes, lock).await,
-                        );
+                })
+            });
+            let outcomes = in_batch(&ctx, scope, move |ctx| async move {
+                let stored = if needs_atomic_stmt {
+                    let mut stored = Vec::with_capacity(batch.len());
+                    for ((id, changeset), plan) in batch.iter_mut().zip(plans) {
+                        if let Some(plan) = plan {
+                            let guards = plan.guards.filter();
+                            let outcome = match crate::engine::atomic::run_atomic_update(
+                                &ctx,
+                                &R::DEF,
+                                action_def,
+                                id.clone(),
+                                &plan.update,
+                                guards.as_ref(),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(Some(row)) => Ok(row),
+                                Ok(None) if guards.is_some() => {
+                                    Err(plan.guards.unchanged(&ctx, &R::DEF, id.clone()).await)
+                                }
+                                Ok(None) => Err(Error::NotFound),
+                                Err(err) => Err(err),
+                            };
+                            stored.push(outcome);
+                        } else {
+                            let fields = changeset.take_fields();
+                            let changes = changeset.changes(fields);
+                            let lock = changeset
+                                .existing()
+                                .and_then(|existing| crate::engine::lock_of(action_def, existing));
+                            stored.push(
+                                crate::engine::update_guarded(
+                                    &ctx,
+                                    &R::DEF,
+                                    id.clone(),
+                                    changes,
+                                    lock,
+                                )
+                                .await,
+                            );
+                        }
                     }
                     stored
                 } else {
-                    ctx.raw_data()
-                        .bulk_update(&crate::BulkUpdatePlan::new(&ctx, &R::DEF, writes))
-                        .await?
+                    let writes: Vec<(Value, FieldMap)> = batch
+                        .iter_mut()
+                        .map(|(id, changeset)| {
+                            let fields = changeset.take_fields();
+                            (id.clone(), changeset.changes(fields))
+                        })
+                        .collect();
+                    if action_def.has_optimistic_lock() {
+                        // Each record as it was read, under the action's lock.
+                        let locks: Vec<_> = batch
+                            .iter()
+                            .map(|(_, changeset)| {
+                                changeset.existing().and_then(|existing| {
+                                    crate::engine::lock_of(action_def, existing)
+                                })
+                            })
+                            .collect();
+                        let mut stored = Vec::with_capacity(writes.len());
+                        for ((id, changes), lock) in writes.into_iter().zip(locks) {
+                            stored.push(
+                                crate::engine::update_guarded(&ctx, &R::DEF, id, changes, lock)
+                                    .await,
+                            );
+                        }
+                        stored
+                    } else {
+                        ctx.raw_data()
+                            .bulk_update(&crate::BulkUpdatePlan::new(&ctx, &R::DEF, writes))
+                            .await?
+                    }
                 };
                 finish_rows(&ctx, batch, stored, notify, scope.transactional()).await
             })
