@@ -773,14 +773,32 @@ policies {
 ```
 
 ### Actors and their keys
-An `Actor`'s `id` is the primary key of the record it acts as, of any scalar key type,
-as Ash's `^actor(:id)` is: `Actor::new(uuid)`, `Actor::new(42_i64)` or
-`Actor::new("alice")` give an `ActorId::Uuid`, `Int` or `String`.
-`ash_authentication::AuthStrategy::to_actor` uses the record's `pk()`.
+An `Actor`'s `id` is the primary key of the record it acts as, as Ash's `^actor(:id)`
+is: `Actor::new(uuid)`, `Actor::new(42_i64)` or `Actor::new("alice")` give an
+`ActorId::Uuid`, `Int` or `String`. Only a UUID, integer or string key can identify an
+actor; `ash_authentication::AuthStrategy::to_actor` uses the record's `pk()` and
+refuses any other primary-key type before it signs a token.
+
+An actor built from a record also carries that record's resource:
+`AuthStrategy::to_actor` sets it, and `Actor::new(id).of_resource("Customer")` does by
+hand. Ownership checks use it. When `field` is a `belongs_to` foreign key, or the
+resource's own primary key, `relates_to_actor(field)` and
+`change relate_actor(field)` expect the actor's resource to be the one the field
+relates to. Two actor resources with the same key (`Customer` 7 and `Staff` 7) don't
+match each other's records, and `relate_actor` refuses the wrong resource. An actor
+built with `Actor::new` alone has no resource, so it compares by key only; give it one
+when an application binds more than one actor resource. A plain scalar column that is
+neither a `belongs_to` foreign key nor the primary key names no principal either, so
+its check also compares by key only; declare the relationship when an ownership field
+must bind the actor's resource.
+
 `relates_to_actor(field)` compares the field with that key as the field's type, in the
 data layer, and `change relate_actor(field)` writes it, on create and on atomic
-updates. An actor whose key has another type than the field (a UUID actor and an
-integer column) relates to no record, and `relate_actor` fails the field's type check.
+updates. The supported field types are UUID, integer and string. A field of another
+type — `CiString`, `Date`, or any other string-backed type — never holds an actor's
+key: `relates_to_actor` matches nothing and fails closed (a `forbid_if` on it denies),
+and `relate_actor` returns `TypeMismatch`. An actor whose key has another type than a
+supported field (a UUID actor and an integer column) relates to no record.
 A field policy can relate the record's own key to the actor:
 
 ```rust

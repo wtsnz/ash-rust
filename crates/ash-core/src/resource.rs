@@ -357,6 +357,24 @@ impl ResourceDef {
             .find(|relationship| relationship.name == name)
     }
 
+    /// The resource an actor related to `field` acts as: the destination of the
+    /// `belongs_to` relationship whose foreign key is `field`, or this resource where
+    /// `field` is its primary key. `None` where the field identifies no principal, as a
+    /// plain attribute does.
+    pub fn actor_resource_for(&self, field: &str) -> Option<&'static str> {
+        if self.primary_key().is_some_and(|pk| pk.name == field) {
+            return Some(self.name);
+        }
+        self.relationships
+            .iter()
+            .find(|relationship| {
+                relationship.kind == RelKind::BelongsTo
+                    && (relationship.source_attribute == field
+                        || relationship.source_attributes.contains(&field))
+            })
+            .map(|relationship| (relationship.destination)().name)
+    }
+
     pub fn primary_key(&self) -> Option<&AttributeDef> {
         self.attributes
             .iter()

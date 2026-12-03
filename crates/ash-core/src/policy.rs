@@ -1,5 +1,5 @@
 use crate::action::{ActionDef, ActionKind};
-use crate::actor::Actor;
+use crate::actor::{Actor, ActorId};
 use crate::data_layer::Sort;
 use crate::error::{Error, Result};
 use crate::filter::Filter;
@@ -193,6 +193,15 @@ fn policy_to_filter(
     effects_to_filter(resource, policy.checks, actor)
 }
 
+/// A check as a filter, or a check that can't be evaluated for this actor and resource.
+/// A check that can't be evaluated fails closed: it grants nothing and forbids
+/// everything, so a `forbid_if` on a field no actor key fits never lets the record
+/// through.
+enum CheckOutcome {
+    Filter(Filter),
+    Unsupported,
+}
+
 /// The records `effects` allow `actor`, as a filter: what [`eval_policy_effects`] decides
 /// record by record.
 pub fn effects_to_filter(
@@ -205,22 +214,22 @@ pub fn effects_to_filter(
 
     for effect in effects {
         match effect {
-            PolicyEffect::ForbidIf(check) => {
-                let f = check_to_filter(resource, check, actor)?;
-                forbids.push(!f);
-            }
-            PolicyEffect::ForbidUnless(check) => {
-                let f = check_to_filter(resource, check, actor)?;
-                forbids.push(f);
-            }
-            PolicyEffect::AuthorizeIf(check) => {
-                let f = check_to_filter(resource, check, actor)?;
-                authorizes.push(f);
-            }
-            PolicyEffect::AuthorizeUnless(check) => {
-                let f = check_to_filter(resource, check, actor)?;
-                authorizes.push(!f);
-            }
+            PolicyEffect::ForbidIf(check) => match check_outcome(resource, check, actor)? {
+                CheckOutcome::Filter(f) => forbids.push(!f),
+                CheckOutcome::Unsupported => forbids.push(Filter::False),
+            },
+            PolicyEffect::ForbidUnless(check) => match check_outcome(resource, check, actor)? {
+                CheckOutcome::Filter(f) => forbids.push(f),
+                CheckOutcome::Unsupported => forbids.push(Filter::False),
+            },
+            PolicyEffect::AuthorizeIf(check) => match check_outcome(resource, check, actor)? {
+                CheckOutcome::Filter(f) => authorizes.push(f),
+                CheckOutcome::Unsupported => authorizes.push(Filter::False),
+            },
+            PolicyEffect::AuthorizeUnless(check) => match check_outcome(resource, check, actor)? {
+                CheckOutcome::Filter(f) => authorizes.push(!f),
+                CheckOutcome::Unsupported => authorizes.push(Filter::False),
+            },
         }
     }
 
@@ -239,6 +248,14 @@ pub fn effects_to_filter(
     }
 }
 
+/// Whether a check holds for `actor` on `record`: true, false, or unknown where the
+/// check can't be evaluated and the policy must fail closed.
+enum CheckEval {
+    True,
+    False,
+    Unsupported,
+}
+
 pub fn eval_policy_effects(
     resource: &ResourceDef,
     effects: &[PolicyEffect],
@@ -250,11 +267,16 @@ pub fn eval_policy_effects(
     }
     for effect in effects {
         match effect {
-            PolicyEffect::ForbidIf(check) if eval_check(resource, check, actor, record)? => {
-                return Ok(false);
-            }
-            PolicyEffect::ForbidUnless(check) if !eval_check(resource, check, actor, record)? => {
-                return Ok(false);
+            PolicyEffect::ForbidIf(check) => match eval_check(resource, check, actor, record)? {
+                // Unknown fails closed: a deny check it can't evaluate denies.
+                CheckEval::True | CheckEval::Unsupported => return Ok(false),
+                CheckEval::False => {}
+            },
+            PolicyEffect::ForbidUnless(check) => {
+                match eval_check(resource, check, actor, record)? {
+                    CheckEval::True => {}
+                    CheckEval::False | CheckEval::Unsupported => return Ok(false),
+                }
             }
             _ => {}
         }
@@ -265,13 +287,16 @@ pub fn eval_policy_effects(
         match effect {
             PolicyEffect::AuthorizeIf(check) => {
                 has_authorizes = true;
-                if eval_check(resource, check, actor, record)? {
+                if matches!(eval_check(resource, check, actor, record)?, CheckEval::True) {
                     return Ok(true);
                 }
             }
             PolicyEffect::AuthorizeUnless(check) => {
                 has_authorizes = true;
-                if !eval_check(resource, check, actor, record)? {
+                if matches!(
+                    eval_check(resource, check, actor, record)?,
+                    CheckEval::False
+                ) {
                     return Ok(true);
                 }
             }
@@ -601,54 +626,107 @@ pub fn write_filter(
     })
 }
 
-/// `check` as a filter on `resource`'s records, for `actor`.
+/// `check` as a filter on `resource`'s records, for `actor`. A check that can't be
+/// evaluated compiles to false; policy effects that must fail closed treat it as
+/// unknown instead.
 pub fn check_to_filter(
     resource: &ResourceDef,
     check: &Check,
     actor: Option<&Actor>,
 ) -> Result<Filter> {
-    match check {
-        Check::Always => Ok(Filter::True),
-        Check::ActorPresent => Ok(if actor.is_some() {
+    Ok(match check_outcome(resource, check, actor)? {
+        CheckOutcome::Filter(filter) => filter,
+        CheckOutcome::Unsupported => Filter::False,
+    })
+}
+
+/// `check` as a filter, or [`CheckOutcome::Unsupported`] where the actor's key can't be
+/// compared with the field at all.
+fn check_outcome(
+    resource: &ResourceDef,
+    check: &Check,
+    actor: Option<&Actor>,
+) -> Result<CheckOutcome> {
+    Ok(match check {
+        Check::Always => CheckOutcome::Filter(Filter::True),
+        Check::ActorPresent => CheckOutcome::Filter(if actor.is_some() {
             Filter::True
         } else {
             Filter::False
         }),
-        Check::RelatesToActor { field } => match actor {
-            // The actor relates to records whose field holds its key, compared as the
-            // field's type: an actor with another type of key relates to none.
-            Some(actor) => Ok(match crate::input::field_type(resource, field) {
-                Some(ty) => match actor.id.value_for(ty) {
-                    Some(id) => Filter::eq(*field, id),
-                    None => Filter::False,
-                },
-                None => Filter::eq(*field, actor.id.to_value()),
-            }),
-            None => Ok(Filter::False),
-        },
+        Check::RelatesToActor { field } => relates_to_actor(resource, field, actor),
         Check::ActorAttributeEquals { attr, value } => {
-            Ok(if actor.is_some_and(|actor| actor.attr_eq(attr, *value)) {
+            CheckOutcome::Filter(if actor.is_some_and(|actor| actor.attr_eq(attr, *value)) {
                 Filter::True
             } else {
                 Filter::False
             })
         }
-        Check::IsNil { field } => Ok(Filter::is_nil(*field)),
-        Check::Eq { field, value } => Ok(Filter::eq(*field, *value)),
+        Check::IsNil { field } => CheckOutcome::Filter(Filter::is_nil(*field)),
+        Check::Eq { field, value } => CheckOutcome::Filter(Filter::eq(*field, *value)),
         Check::And(checks) => {
-            let parts = checks
-                .iter()
-                .map(|check| check_to_filter(resource, check, actor))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Filter::and(parts))
+            let mut parts = Vec::new();
+            let mut unsupported = false;
+            for check in *checks {
+                match check_outcome(resource, check, actor)? {
+                    // One false part is false however unknown the rest are.
+                    CheckOutcome::Filter(Filter::False) => {
+                        return Ok(CheckOutcome::Filter(Filter::False));
+                    }
+                    CheckOutcome::Filter(filter) => parts.push(filter),
+                    CheckOutcome::Unsupported => unsupported = true,
+                }
+            }
+            if unsupported {
+                CheckOutcome::Unsupported
+            } else {
+                CheckOutcome::Filter(Filter::and(parts))
+            }
         }
         Check::Or(checks) => {
-            let parts = checks
-                .iter()
-                .map(|check| check_to_filter(resource, check, actor))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Filter::or(parts))
+            let mut parts = Vec::new();
+            let mut unsupported = false;
+            for check in *checks {
+                match check_outcome(resource, check, actor)? {
+                    // One true part is true however unknown the rest are.
+                    CheckOutcome::Filter(Filter::True) => {
+                        return Ok(CheckOutcome::Filter(Filter::True));
+                    }
+                    CheckOutcome::Filter(filter) => parts.push(filter),
+                    CheckOutcome::Unsupported => unsupported = true,
+                }
+            }
+            if unsupported {
+                CheckOutcome::Unsupported
+            } else {
+                CheckOutcome::Filter(Filter::or(parts))
+            }
         }
+    })
+}
+
+/// `relates_to_actor(field)` for `actor`: an equality filter where the field can hold the
+/// actor's key, false where it definitely can't, and unsupported where the field's type
+/// isn't a key type or the field names no typed attribute.
+fn relates_to_actor(resource: &ResourceDef, field: &str, actor: Option<&Actor>) -> CheckOutcome {
+    let Some(actor) = actor else {
+        return CheckOutcome::Filter(Filter::False);
+    };
+    // An actor built from a record of another resource is not the principal a field
+    // relates to, however equal their keys are.
+    if let (Some(actual), Some(expected)) = (actor.resource(), resource.actor_resource_for(field))
+        && actual != expected
+    {
+        return CheckOutcome::Filter(Filter::False);
+    }
+    match crate::input::field_type(resource, field) {
+        Some(ty) if ActorId::supports_key_type(ty) => match actor.id.value_for(ty) {
+            Some(id) => CheckOutcome::Filter(Filter::eq(field, id)),
+            None => CheckOutcome::Filter(Filter::False),
+        },
+        // A case-insensitive, date-like or otherwise string-backed field never holds an
+        // actor's key, and a field with no attribute type can't be compared either.
+        _ => CheckOutcome::Unsupported,
     }
 }
 
@@ -657,12 +735,21 @@ fn eval_check(
     check: &Check,
     actor: Option<&Actor>,
     record: Option<&FieldMap>,
-) -> Result<bool> {
-    let filter = check_to_filter(resource, check, actor)?;
-    match record {
-        Some(record) => Ok(filter.matches(record)),
-        None => Ok(matches!(filter, Filter::True)),
-    }
+) -> Result<CheckEval> {
+    Ok(match check_outcome(resource, check, actor)? {
+        CheckOutcome::Unsupported => CheckEval::Unsupported,
+        CheckOutcome::Filter(filter) => {
+            let holds = match record {
+                Some(record) => filter.matches(record),
+                None => matches!(filter, Filter::True),
+            };
+            if holds {
+                CheckEval::True
+            } else {
+                CheckEval::False
+            }
+        }
+    })
 }
 
 #[cfg(test)]
