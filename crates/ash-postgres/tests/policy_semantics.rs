@@ -336,13 +336,16 @@ async fn test_forbid_only<D: TransactionSupport + Clone + 'static>(runtime: &Run
         .await
         .unwrap();
 
-    // Reads return nothing for a forbid-only policy, even when blocked=false or NULL.
+    // A forbid-only policy can let no one read, whatever the rows hold (blocked=false or
+    // NULL too), so the read is forbidden, as Ash's static forbidden read is.
     let rows = ForbidOnlyDoc::query(&user)
         .filter(ForbidOnlyDoc::batch_id.eq(batch))
         .all()
-        .await
-        .unwrap();
-    assert!(rows.is_empty(), "forbid-only policy must deny all reads");
+        .await;
+    assert!(
+        matches!(rows, Err(Error::Forbidden)),
+        "forbid-only policy must deny all reads"
+    );
 
     // Atomic and non-atomic writes are denied too.
     let atomic = ForbidOnlyDoc::update(&user, unlocked.id).title("x").await;
@@ -582,13 +585,13 @@ async fn test_unsupported_clauses<D: TransactionSupport + Clone + 'static>(runti
         Err(Error::Forbidden)
     ));
 
-    // ForbidIf(Unsupported) decides forbidden even with `authorize_if always` after it.
+    // ForbidIf(Unsupported) decides forbidden even with `authorize_if always` after it; it
+    // decides before any record is looked at, so the read is forbidden.
     let r = UnsupportedDoc::read_forbid_if(&alice)
         .filter(UnsupportedDoc::batch_id.eq(batch))
         .all()
-        .await
-        .unwrap();
-    assert!(r.is_empty());
+        .await;
+    assert!(matches!(r, Err(Error::Forbidden)));
     assert!(matches!(
         open_doc.update_forbid_if_on(&alice).title("no").await,
         Err(Error::Forbidden)
@@ -617,13 +620,13 @@ async fn test_unsupported_clauses<D: TransactionSupport + Clone + 'static>(runti
         Err(Error::Forbidden)
     ));
 
-    // ForbidUnless(Unsupported) decides forbidden even with `authorize_if always` after it.
+    // ForbidUnless(Unsupported) decides forbidden even with `authorize_if always` after it;
+    // it decides before any record is looked at, so the read is forbidden.
     let r = UnsupportedDoc::read_forbid_unless(&alice)
         .filter(UnsupportedDoc::batch_id.eq(batch))
         .all()
-        .await
-        .unwrap();
-    assert!(r.is_empty());
+        .await;
+    assert!(matches!(r, Err(Error::Forbidden)));
     assert!(matches!(
         open_doc.update_forbid_unless_on(&alice).title("no").await,
         Err(Error::Forbidden)
@@ -678,13 +681,15 @@ async fn test_bypass_position<D: TransactionSupport + Clone + 'static>(runtime: 
         ),
         None,
     );
+    // The failing policy depends only on the actor, so the read is forbidden outright.
     assert!(
-        BypassPosDoc::query(&inactive_admin)
-            .filter(BypassPosDoc::batch_id.eq(batch))
-            .all()
-            .await
-            .unwrap()
-            .is_empty(),
+        matches!(
+            BypassPosDoc::query(&inactive_admin)
+                .filter(BypassPosDoc::batch_id.eq(batch))
+                .all()
+                .await,
+            Err(Error::Forbidden)
+        ),
         "bypass must not rescue a failing policy declared before it"
     );
     assert!(matches!(
