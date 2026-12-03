@@ -19,7 +19,9 @@ pub(crate) use lock::{check_lock, destroy_guarded, lock_of, next_version, update
 pub(crate) use managed::{Cascade, cascade_destroy_related, cascades, persist_destroy};
 pub use managed::{handle_cascading_deletes, handle_managed_relationships};
 pub use pagination::{KeysetCursor, Page, build_keyset_filter, keyset_sort, keyset_values};
-pub use query::{Query, query};
+pub use query::{Load, Query, load_on, load_one_on, query};
 pub use read::{after_read, record_visible, scope_read};
 pub(crate) use read::{record_visible_with_context, scope_discovery};
-pub use relations::{RelatedQuery, count_related_query, load_related, load_related_query};
+pub use relations::{
+    RelatedQuery, ViewLoad, count_related_query, load_related, load_related_query, load_views,
+};

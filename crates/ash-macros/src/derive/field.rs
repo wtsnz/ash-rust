@@ -324,14 +324,27 @@ impl FieldSpec {
         }
     }
 
+    pub fn merge_loaded_stmt(&self) -> Option<TokenStream> {
+        let ident = &self.ident;
+        let name = ident.to_string();
+        match &self.kind {
+            Kind::Calc { .. } => Some(quote! {
+                if fields.contains_key(#name) {
+                    self.#ident = ::ash_core::optional_int(fields, #name)?;
+                }
+            }),
+            _ => None,
+        }
+    }
+
     pub fn attach_arm(&self) -> Option<TokenStream> {
         let ident = &self.ident;
         let name = ident.to_string();
         match &self.kind {
             Kind::BelongsTo { dest, .. } => Some(quote! {
                 #name => {
-                    self.#ident = ::ash_core::Rel::of(match related.first() {
-                        Some(row) => Some(<#dest as ::ash_core::Resource>::from_fields(row)?),
+                    self.#ident = ::ash_core::Rel::of(match related.into_iter().next() {
+                        Some(row) => Some(<#dest as ::ash_core::Resource>::from_loaded(row)?),
                         None => None,
                     });
                     Ok(())
@@ -341,8 +354,8 @@ impl FieldSpec {
                 #name => {
                     self.#ident = ::ash_core::Rel::of(
                         related
-                            .iter()
-                            .map(<#dest as ::ash_core::Resource>::from_fields)
+                            .into_iter()
+                            .map(<#dest as ::ash_core::Resource>::from_loaded)
                             .collect::<::ash_core::Result<::std::vec::Vec<_>>>()?,
                     );
                     Ok(())

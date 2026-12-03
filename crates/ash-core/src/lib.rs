@@ -82,12 +82,12 @@ pub use data_layer::{
     CompiledQuery, DataLayer, NoDataLayer, PerKey, SchemaSupport, Sort, TransactionSupport,
 };
 pub use engine::{
-    __preflight_update, KeysetCursor, Page, Query, RelatedQuery, after_read, build_keyset_filter,
-    count_related_query, create, create_dynamic, destroy, destroy_dynamic, destroy_dynamic_by_id,
-    destroy_dynamic_via, destroy_existing, get, handle_managed_relationships, keyset_sort,
-    keyset_values, load_related, load_related_query, manual_create, query, record_visible, run,
-    scope_read, update, update_dynamic, update_dynamic_via, update_existing,
-    update_existing_dynamic,
+    __preflight_update, KeysetCursor, Load, Page, Query, RelatedQuery, ViewLoad, after_read,
+    build_keyset_filter, count_related_query, create, create_dynamic, destroy, destroy_dynamic,
+    destroy_dynamic_by_id, destroy_dynamic_via, destroy_existing, get,
+    handle_managed_relationships, keyset_sort, keyset_values, load_on, load_one_on, load_related,
+    load_related_query, load_views, manual_create, query, record_visible, run, scope_read, update,
+    update_dynamic, update_dynamic_via, update_existing, update_existing_dynamic,
 };
 pub use error::{Error, Result};
 pub use event::{CommittedEvent, EventReader, NotifierGrant, ScopedNotifier, SubscriptionScope};
@@ -124,8 +124,8 @@ pub use registry::{BoxFuture, DataLayerRegistry, DynDataLayer, DynSchemaSupport,
 pub use rel::Rel;
 pub use resource::{
     AttrType, AttributeDef, CheckDef, DataLayerKind, Domain, DomainDef, EmbeddedType, IdentityDef,
-    IndexDef, MapField, MultitenancyDef, MultitenancyStrategy, OnDelete, OnUpdate, RelKind,
-    RelationshipDef, Resource, ResourceDef, ResourceExt, StatementDef, UnionMember,
+    IndexDef, LoadedRow, MapField, MultitenancyDef, MultitenancyStrategy, OnDelete, OnUpdate,
+    RelKind, RelationshipDef, Resource, ResourceDef, ResourceExt, StatementDef, UnionMember,
     utc_now_iso8601, utc_now_timestamp,
 };
 pub use snapshot::FilterMatch;

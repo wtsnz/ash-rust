@@ -290,6 +290,14 @@ impl View {
         };
         self.nested.insert(key, value);
     }
+
+    pub(crate) fn remove_unrequested(&mut self, names: &[&str]) {
+        for name in names {
+            self.fields.remove(*name);
+            self.forbidden.remove(*name);
+            self.nested.remove(*name);
+        }
+    }
 }
 
 impl std::fmt::Debug for View {

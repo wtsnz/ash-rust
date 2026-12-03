@@ -34,6 +34,7 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
     let to_inserts = parsed.iter().filter_map(FieldSpec::to_field_insert);
     let from_inits = parsed.iter().map(FieldSpec::init_from_map);
     let attach_arms = parsed.iter().filter_map(FieldSpec::attach_arm);
+    let merge_loaded_stmts = parsed.iter().filter_map(FieldSpec::merge_loaded_stmt);
     let field_consts = parsed.iter().map(|field| field.field_token(name));
     let pk = parsed
         .iter()
@@ -90,8 +91,9 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
             fn attach(
                 &mut self,
                 name: &str,
-                related: ::std::vec::Vec<::ash_core::FieldMap>,
+                related: ::std::vec::Vec<::ash_core::LoadedRow>,
             ) -> ::ash_core::Result<()> {
+                let _ = &related;
                 match name {
                     #(#attach_arms)*
                     other => Err(::ash_core::Error::Invalid(::std::format!(
@@ -99,6 +101,15 @@ pub fn expand(input: DeriveInput) -> Result<TokenStream> {
                         stringify!(#name)
                     ))),
                 }
+            }
+
+            fn merge_loaded_fields(
+                &mut self,
+                fields: &::ash_core::FieldMap,
+            ) -> ::ash_core::Result<()> {
+                let _ = fields;
+                #(#merge_loaded_stmts)*
+                Ok(())
             }
         }
 
