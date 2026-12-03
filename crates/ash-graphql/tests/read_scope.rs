@@ -196,11 +196,24 @@ async fn relationships_load_as_the_request_reads() {
         Value::Null
     );
 
-    // Without an actor the dock's read policy hides it, through a berth too.
+    // Without an actor the dock's read policy forbids the read, through a berth too: Ash
+    // answers a relationship load its destination's policies forbid with `forbidden`.
     let berths = "{ listBerths { results { code dock { name } } } }";
+    let response = h
+        .schema
+        .execute(Request::new(berths).data(h.acme.clone()))
+        .await;
     assert_eq!(
-        h.as_(&h.acme, berths).await["listBerths"]["results"],
-        json!([{ "code": "A", "dock": null }])
+        response
+            .errors
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>(),
+        ["forbidden"]
+    );
+    assert_eq!(
+        h.as_(&clerk, berths).await["listBerths"]["results"][0]["dock"]["name"],
+        "North"
     );
 
     // Another tenant's berth can't reach acme's dock.
@@ -219,7 +232,19 @@ async fn an_actor_given_alongside_the_context_cannot_replace_bound_identity() {
     let request = Request::new(DOCKS)
         .data(h.acme.clone())
         .data(role("harbourmaster"));
-    let docks = h.run(request).await;
+    // The bound context is anonymous, so the harbourmaster given alongside it is ignored:
+    // the notes stay hidden, and the berth's dock, whose read policy forbids an anonymous
+    // reader, is forbidden at its path, as Ash answers it.
+    let response = h.schema.execute(request).await;
+    let messages: Vec<_> = response.errors.iter().map(|e| e.message.as_str()).collect();
+    assert!(messages.contains(&"forbidden"), "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .all(|m| *m == "forbidden" || *m == "forbidden field"),
+        "{messages:?}"
+    );
+    let docks = response.data.into_json().unwrap();
     assert!(docks["listDocks"]["results"][0]["notes"].is_null());
     assert!(docks["listDocks"]["results"][0]["berths"][0]["dock"].is_null());
 }

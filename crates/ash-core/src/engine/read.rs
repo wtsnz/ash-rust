@@ -145,6 +145,9 @@ fn scope_discovery_with_filled(
     }
     filters.push(crate::read_plan::argument_filter(resource, arguments));
     filters.extend(query.filter.take());
+    // A tenant a resource needs is asked for before its policies are, as Ash asks: an
+    // anonymous read with no tenant is `TenantRequired`, not `Forbidden`.
+    apply_tenant_scope(resource, None, query.tenant.clone())?;
     let policy_env =
         crate::expr::TemplateEnv::from_parts(actor, query.tenant.as_deref(), &query.context)
             .with_arguments(arguments)
