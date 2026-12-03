@@ -555,6 +555,36 @@ let posts = Post::query(&ctx)
     .all()
     .await?;
 
+// Typed nested & shaped relationship loads (breadth-first batched, one query per level):
+let chirps = Chirp::query(&ctx)
+    .aggregate(Chirp::likes_count)
+    .calc(Chirp::edited)
+    .load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count))
+    .all()
+    .await?;
+
+let orgs = Org::query(&ctx)
+    .load_rel_with(Org::projects, |p| {
+        p.action("with_archived")
+            .filter(Project::priority.gte(10))
+            .sort_desc(Project::priority)
+            .limit(2)
+            .load_rel_with(Project::tasks, |t| {
+                t.calc(Task::doubled)
+                    .calc_with_args(Task::weighted, fields! { "mult" => 3_i64 })
+                    .aggregate(Task::comment_count)
+            })
+    })
+    .all()
+    .await?;
+
+// Load onto already-fetched records (`Ash.load/3` equivalent), reusing a `Load<R>` plan:
+let card_plan = Load::<Chirp>::new()
+    .aggregate(Chirp::likes_count)
+    .load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count));
+let hydrated = Chirp::load_on(&ctx, chirps, card_plan.clone()).await?;
+let single = chirp.load_with(&ctx, card_plan).await?;
+
 let reloaded = post.reload(&ctx).await?;
 post.destroy(&ctx).await?;
 
@@ -564,6 +594,8 @@ let results = ctx.multi()
     .commit()
     .await?;
 ```
+
+> **Upgrade note (breaking change):** `Resource::attach` now takes `Vec<LoadedRow>` instead of `Vec<FieldMap>` so nested loaded relationships attach recursively via `Resource::from_loaded`. Resources defined with `resource!` or `#[derive(Resource)]` update automatically; manual `Resource` implementations overriding `attach` must update their parameter type to `Vec<LoadedRow>` and materialize child records with `Dest::from_loaded(row)?`.
 
 ---
 
