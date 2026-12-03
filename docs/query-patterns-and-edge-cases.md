@@ -47,10 +47,10 @@ E-commerce catalogs, issue trackers, and customer portals allow users to filter 
 When rendering collections of parents with their children (e.g. 50 tickets with their representatives and tags), issuing a query per parent yields the classic $N+1$ query disaster.
 
 * **Pattern**:
-  * **PostgreSQL**: `SELECT * FROM comments WHERE post_id = ANY($1)` (single array parameter), or `LEFT JOIN LATERAL (...) ON TRUE` when a nested relationship is paged per parent (`limit`/`offset`).
+  * **PostgreSQL**: `SELECT * FROM comments WHERE post_id = ANY($1)` (single array parameter), or `CROSS JOIN LATERAL (...) AS "__ash_d"` when a nested relationship is paged per parent (`limit`/`offset`).
   * **SQLite**: `SELECT * FROM comments WHERE post_id IN (SELECT value FROM json_each(?))` (single JSON array parameter), with per-parent paging applied after grouping.
 * **Ash-Rust Solution**:
-  * `ash-core` owns one recursive breadth-first relationship loader (`RelatedQuery`, typed `Load<R>`, `Query::load_rel_with`, `Query::with_load`, `load_on` / `load_one_on`, and `load_views`): every level issues a single batched query across all parent records, running sibling loads concurrently and applying the destination read action's preparations (`filter`, `sort`, `limit`, `offset`, `after_action`), read policies, tenancy, and field-policy redaction at every depth.
+  * `ash-core` owns one recursive breadth-first relationship loader (`RelatedQuery`, typed `Load<R>`, `Query::load_rel_with`, `Query::with_load`, `Load::load_on` / `Load::load_one`, `load_on` / `load_one_on`, and `load_views`): every level issues a single batched query across all parent records (or two batched queries — join table then destination — for unpaged `many_to_many` or when the join action defines `after_action` hooks), running sibling loads concurrently and applying the destination read action's preparations (`filter`, `sort`, `limit`, `offset`, `after_action`), read policies, tenancy, and field-policy redaction at every depth.
   * Both `ash-graphql` preloading and `ash-typescript` RPC nested loading delegate their non-paged relationship trees to `ash_core::load_views` (and `ash-graphql` also retains `AshBatchLoader` via `DataLoader` for fallback resolvers).
   * `Filter::in_list` compiles via `SqlDialect::render_in_list` into high-performance single-parameter statements on both database engines (falling back to explicit `IN (...)` when the list contains `NULL` to preserve SQL 3VL parity).
 

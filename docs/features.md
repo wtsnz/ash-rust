@@ -503,11 +503,13 @@ let chirps = Chirp::query(&ctx)
     .all()
     .await?;
 
-// Load onto already-fetched records (0 root queries when only loading relationships):
+// Load onto already-fetched records (0 root queries when only loading relationships;
+// works uniformly for `resource!` and `#[derive(Resource)]`):
 let plan = Load::<Chirp>::new()
     .load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count));
-let hydrated = Chirp::load_on(&ctx, chirps, plan.clone()).await?;
-let one = chirp.load_with(&ctx, plan).await?;
+let hydrated = plan.load_on(&ctx, chirps).await?;
+let one = plan.load_one(&ctx, chirp).await?;
+// With `use ash_core::ResourceExt;` in scope, `chirp.load_with(&ctx, plan)` is also available.
 ```
 
 > **Upgrade note:** `Resource::attach` now takes `Vec<LoadedRow>` instead of `Vec<FieldMap>` so nested relationships attach recursively via `Resource::from_loaded`. Macro-generated resources update automatically.
