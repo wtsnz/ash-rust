@@ -317,11 +317,13 @@ resource! {
 ```
 
 ### Behavior:
-1. **Redaction on Read**:
+1. **Ordered Clauses & Default Deny**:
+   Field policies use the same clause semantics as resource policies: clauses run in declaration order, the first deciding clause wins, and if no clause decides, the field is hidden. A field policy containing only `forbid_if` or `forbid_unless` always hides the field; for deny-list style, end with `authorize_if always;`.
+2. **Redaction on Read**:
    If an unauthorized actor queries or gets an `Employee`, unauthorized fields are redacted to `Value::Null` (`None`).
-2. **Reads only**:
+3. **Reads only**:
    As in Ash, field policies govern what's read, not what's written: an action's policies authorize its writes. To restrict who may set a field, put it in an action only the right actors may run, or validate it.
-3. **Safe Partial Updates**:
+4. **Safe Partial Updates**:
    Updating non-sensitive fields does not inadvertently erase redacted sensitive fields.
 
 ---
@@ -754,17 +756,30 @@ let active = Ticket::query(&ctx)
 
 Ash policies support expressive negative conditions and bypass blocks that allow privileged actors to skip authorization ladders completely.
 
-### Bypass Policies
-Bypass blocks run first. If a bypass condition succeeds (such as an admin actor check), all subsequent policies are bypassed and the request is immediately authorized:
+### Policy Evaluation & Bypass Position
+Policies and their clauses follow Elixir Ash's semantics:
+
+1. **Clauses within a policy run in declaration order**, and the **first clause that decides wins**:
+   - `authorize_if`: if the check is true, authorize immediately; otherwise continue.
+   - `forbid_if`: if the check is true, forbid immediately; otherwise continue.
+   - `authorize_unless`: if the check is false, authorize immediately; otherwise continue.
+   - `forbid_unless`: if the check is false, forbid immediately; otherwise continue.
+   - If no clause decides (including a policy with only `forbid_if` / `forbid_unless`), the policy **denies**. For deny-list style, end the policy with `authorize_if always;`.
+   - A check that cannot be evaluated for the actor and field fails closed: in `authorize_*` it does not decide and evaluation moves to the next clause; in `forbid_*` it decides forbidden.
+2. **Policies across a resource also run in declaration order**:
+   - Every applicable normal `policy` must authorize.
+   - A `bypass` whose clauses authorize skips only the policies declared **after** it and authorizes the request; any normal policies declared **before** the bypass must still pass.
+   - A `bypass` that does not authorize is ignored and evaluation continues to the remaining policies. (If only bypasses apply and none authorize, the request is denied.)
+   - Put global admin bypasses at the top of the `policies` block so they skip everything that follows:
 
 ```rust
 policies {
-    // Admins skip all subsequent checks unconditionally
+    // Declared first: admins skip all subsequent policies
     bypass {
         authorize_if actor_attribute_equals(role, "admin");
     }
 
-    // Normal policy ladder
+    // Normal policy: clauses run top to bottom, first decision wins
     policy {
         forbid_if actor_attribute_equals(status, "banned");
         authorize_if relates_to_actor(author_id);
@@ -811,12 +826,17 @@ field_policies {
 ```
 
 ### Expressive Negative Primitives
-- `forbid_if(check)`: Immediately denies authorization if the check evaluates to `true`.
-- `forbid_unless(check)`: Immediately denies authorization if the check evaluates to `false`.
-- `authorize_unless(check)`: Authorizes if the check evaluates to `false`.
-- `authorize_if(check)`: Authorizes if the check evaluates to `true`.
+- `forbid_if(check)`: Decides forbidden and stops if the check is `true`; otherwise moves to the next clause.
+- `forbid_unless(check)`: Decides forbidden and stops if the check is `false`; otherwise moves to the next clause.
+- `authorize_unless(check)`: Decides authorized and stops if the check is `false`; otherwise moves to the next clause.
+- `authorize_if(check)`: Decides authorized and stops if the check is `true`; otherwise moves to the next clause.
 
-Applicable across both resource policies and `field_policies` for fine-grained column redaction and field write controls.
+Applicable across both resource `policies` and `field_policies` (where field policies govern read visibility and redaction).
+
+> **Upgrade note (breaking behavior change):** Policy evaluation now matches Elixir Ash. Previously, `forbid_*` clauses always ran ahead of `authorize_*`, policies with no `authorize_*` clauses allowed whenever no forbid fired, and `bypass` blocks were lifted ahead of all normal policies. When upgrading:
+> - Add `authorize_if always;` at the end of any policy or field policy that only contains `forbid_if` / `forbid_unless` and is meant to allow by default.
+> - Place `forbid_if` / `forbid_unless` before `authorize_if` / `authorize_unless` when the forbid should take precedence.
+> - Place `bypass` blocks before every policy they are meant to skip.
 
 ---
 
