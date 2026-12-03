@@ -600,8 +600,35 @@ impl Expr {
                 left.validate_data_layer(resource, layer)?;
                 right.validate_data_layer(resource, layer)?;
             }
-            Self::And(parts) | Self::Or(parts) | Self::Call { args: parts, .. } => {
+            Self::And(parts) | Self::Or(parts) => {
                 for part in parts {
+                    part.validate_data_layer(resource, layer)?;
+                }
+            }
+            Self::Call { func, args } => {
+                if *func == BuiltinFn::Like && layer == DataLayerKind::Sqlite && args.len() == 2 {
+                    let mut pat = &args[1];
+                    while let Self::Cast { expr, .. } = pat {
+                        pat = expr;
+                    }
+                    let is_static_or_null = matches!(
+                        pat,
+                        Self::Lit(Value::String(_) | Value::Null) | Self::Template(_)
+                    );
+                    if !is_static_or_null {
+                        let haystack_ci = super::typecheck::synth_type(resource, &args[0])
+                            .ok()
+                            .flatten()
+                            == Some(AttrType::CiString);
+                        if !haystack_ci {
+                            return Err(Error::UnsupportedPlanNode {
+                                node: "dynamic_like",
+                                data_layer: DataLayerKind::Sqlite,
+                            });
+                        }
+                    }
+                }
+                for part in args {
                     part.validate_data_layer(resource, layer)?;
                 }
             }

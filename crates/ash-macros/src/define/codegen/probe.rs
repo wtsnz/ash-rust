@@ -354,6 +354,18 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                             .unwrap_or(0)
                     }
                 }
+                impl __AshStrLen for ::ash_core::CiString {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.as_str().chars().count() as i64
+                    }
+                }
+                impl __AshStrLen for ::std::option::Option<::ash_core::CiString> {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.as_ref()
+                            .map(|s| s.as_str().chars().count() as i64)
+                            .unwrap_or(0)
+                    }
+                }
                 impl<T> __AshStrLen for ::std::vec::Vec<T> {
                     fn __ash_str_len(&self) -> i64 {
                         self.len() as i64
@@ -387,9 +399,159 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                         self.map(|s| s.to_uppercase())
                     }
                 }
+                impl __AshStrCase for ::ash_core::CiString {
+                    type Out = ::ash_core::CiString;
+                    fn __ash_lower(self) -> Self::Out {
+                        self
+                    }
+                    fn __ash_upper(self) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshStrCase for ::std::option::Option<::ash_core::CiString> {
+                    type Out = ::std::option::Option<::ash_core::CiString>;
+                    fn __ash_lower(self) -> Self::Out {
+                        self
+                    }
+                    fn __ash_upper(self) -> Self::Out {
+                        self
+                    }
+                }
+                pub trait __AshNumNeg {
+                    type Out;
+                    fn __ash_neg(self) -> Self::Out;
+                }
+                impl __AshNumNeg for i64 {
+                    type Out = i64;
+                    fn __ash_neg(self) -> Self::Out {
+                        -self
+                    }
+                }
+                impl __AshNumNeg for f64 {
+                    type Out = f64;
+                    fn __ash_neg(self) -> Self::Out {
+                        -self
+                    }
+                }
+                impl __AshNumNeg for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_neg(self) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumNeg for ::ash_core::Decimal {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_neg(self) -> Self::Out {
+                        self
+                    }
+                }
+                pub trait __AshNumArith<Rhs> {
+                    type Out;
+                    fn __ash_arith(self, rhs: Rhs) -> Self::Out;
+                }
+                impl __AshNumArith<i64> for i64 {
+                    type Out = i64;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for i64 {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_arith(self, rhs: ::ash_core::Decimal) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<i64> for ::ash_core::Decimal {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for ::ash_core::Decimal {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_arith(self, _: ::ash_core::Decimal) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for i64 {
+                    type Out = f64;
+                    fn __ash_arith(self, rhs: f64) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<i64> for f64 {
+                    type Out = f64;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for f64 {
+                    type Out = f64;
+                    fn __ash_arith(self, _: f64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for f64 {
+                    type Out = f64;
+                    fn __ash_arith(self, _: ::ash_core::Decimal) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for ::ash_core::Decimal {
+                    type Out = f64;
+                    fn __ash_arith(self, rhs: f64) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for i64 {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, rhs: ::ash_core::Float) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<i64> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: ::ash_core::Float) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: f64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for f64 {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, rhs: ::ash_core::Float) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for ::ash_core::Decimal {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, rhs: ::ash_core::Float) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: ::ash_core::Decimal) -> Self::Out {
+                        self
+                    }
+                }
                 pub trait __AshCalcFits<Declared> {}
                 impl<T> __AshCalcFits<T> for T {}
                 impl<T> __AshCalcFits<::std::option::Option<T>> for T {}
+                impl __AshCalcFits<::ash_core::Float> for f64 {}
+                impl __AshCalcFits<::std::option::Option<::ash_core::Float>> for f64 {}
+                impl __AshCalcFits<f64> for ::ash_core::Float {}
+                impl __AshCalcFits<::std::option::Option<f64>> for ::ash_core::Float {}
                 pub fn __ash_calc_fits<Declared, Inferred: __AshCalcFits<Declared>>(
                     _: &Declared,
                     _: &Inferred,
@@ -402,7 +564,10 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
         quote! {}
     } else {
         quote! {
-            use #calc_mod::{__AshCalcFits, __AshStrCase, __AshStrLen, __ash_calc_fits};
+            use #calc_mod::{
+                __AshCalcFits, __AshNumArith, __AshNumNeg, __AshStrCase, __AshStrLen,
+                __ash_calc_fits,
+            };
         }
     };
 
@@ -906,7 +1071,7 @@ fn calc_expr_typed(def: &ResourceDefinition, expr: &ExprSpec) -> Option<TokenStr
             UnaryOpSpec::IsNil => Some(quote! { true }),
             UnaryOpSpec::Neg => {
                 let inner = calc_expr_typed(def, expr)?;
-                Some(quote! { -(#inner) })
+                Some(quote! { __AshNumNeg::__ash_neg(#inner) })
             }
         },
         ExprSpec::Call { func, args, .. } => match func {
@@ -948,18 +1113,17 @@ fn calc_expr_typed(def: &ResourceDefinition, expr: &ExprSpec) -> Option<TokenStr
             let l = calc_expr_typed(def, left)?;
             let r = calc_expr_typed(def, right)?;
             match op {
-                BinaryOpSpec::Add => Some(quote! { (#l) + (#r) }),
-                BinaryOpSpec::Sub => Some(quote! { (#l) - (#r) }),
-                BinaryOpSpec::Mul => Some(quote! { (#l) * (#r) }),
-                BinaryOpSpec::Div => Some(quote! { (#l) / (#r) }),
+                BinaryOpSpec::Add | BinaryOpSpec::Sub | BinaryOpSpec::Mul | BinaryOpSpec::Div => {
+                    Some(quote! { __AshNumArith::__ash_arith(#l, #r) })
+                }
                 BinaryOpSpec::Rem => Some(quote! { (#l) % (#r) }),
-                BinaryOpSpec::Eq => Some(quote! { (#l) == (#r) }),
-                BinaryOpSpec::Ne => Some(quote! { (#l) != (#r) }),
-                BinaryOpSpec::Gt => Some(quote! { (#l) > (#r) }),
-                BinaryOpSpec::Gte => Some(quote! { (#l) >= (#r) }),
-                BinaryOpSpec::Lt => Some(quote! { (#l) < (#r) }),
-                BinaryOpSpec::Lte => Some(quote! { (#l) <= (#r) }),
-                BinaryOpSpec::IsDistinctFrom
+                BinaryOpSpec::Eq
+                | BinaryOpSpec::Ne
+                | BinaryOpSpec::Gt
+                | BinaryOpSpec::Gte
+                | BinaryOpSpec::Lt
+                | BinaryOpSpec::Lte
+                | BinaryOpSpec::IsDistinctFrom
                 | BinaryOpSpec::IsNotDistinctFrom
                 | BinaryOpSpec::In
                 | BinaryOpSpec::Has => Some(quote! { true }),

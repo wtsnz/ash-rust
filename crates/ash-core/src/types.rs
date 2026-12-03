@@ -774,9 +774,16 @@ pub fn canonical_text(ty: AttrType, raw: &str) -> Option<String> {
 pub fn compare_typed(ty: Option<AttrType>, a: &Value, b: &Value) -> std::cmp::Ordering {
     if let (Value::String(x), Value::String(y)) = (a, b) {
         match ty {
-            Some(
-                ty @ (AttrType::Inet | AttrType::Vector { .. } | AttrType::UtcDatetime { .. }),
-            ) => {
+            Some(AttrType::UtcDatetime { .. }) => {
+                // Compare exact instants at microsecond precision so Second vs Microsecond
+                // (e.g. a Second-precision attribute compared to `now()`) never truncates.
+                let canonical = |raw: &str| {
+                    canonical_text(AttrType::UTC_DATETIME_USEC, raw)
+                        .unwrap_or_else(|| raw.to_string())
+                };
+                return canonical(x).cmp(&canonical(y));
+            }
+            Some(ty @ (AttrType::Inet | AttrType::Vector { .. })) => {
                 let canonical =
                     |raw: &str| canonical_text(ty, raw).unwrap_or_else(|| raw.to_string());
                 return canonical(x).cmp(&canonical(y));

@@ -3,9 +3,16 @@ mod trusted;
 use ash_core::{
     AggregateDef, AggregateKind, AtomicCondition, AtomicUpdate, AttrType, BinaryOp, BuiltinFn,
     CalculationDef, CalculationSource, CompiledQuery, Error, Expr, ExprRef, ExprSource, FieldMap,
-    Filter, IdentityDef, KeysetCursor, PlanNode, RelKind, ResourceDef, Result, Sort, Template,
-    TemplateEnv, UnaryOp, Value,
+    Filter, IdentityDef, KeysetCursor, PlanNode, RelKind, ResourceDef, Result, Sort, TemplateEnv,
+    UnaryOp, Value,
 };
+
+fn unwrap_cast(mut expr: &Expr) -> &Expr {
+    while let Expr::Cast { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
 
 use crate::dialect::{AggregateStrategy, SqlDialect, TextMatch};
 use crate::param::SqlParam;
@@ -99,8 +106,6 @@ pub struct QueryCompiler<'a, D: SqlDialect> {
     /// A bound value that cannot be sent, reported when the filter finishes compiling.
     invalid_param: Option<Error>,
     pub current_calc_args: Option<FieldMap>,
-    /// Declared arguments of the calculation being compiled, which type its parameters.
-    current_calc_arguments: &'static [ash_core::ArgumentDef],
     /// Argument values for each calculation the query names, for wherever it appears.
     calc_args: std::collections::HashMap<String, FieldMap>,
     /// Resources whose primary-read filters are being compiled. A read filter that leads
@@ -129,7 +134,6 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             params: Vec::new(),
             invalid_param: None,
             current_calc_args: None,
-            current_calc_arguments: &[],
             calc_args: std::collections::HashMap::new(),
             tenant: None,
             actor: None,
@@ -167,13 +171,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         let args = self.calc_args.get(calc.name).cloned();
         let mut env = TemplateEnv::empty()
             .with_actor(self.actor.as_ref())
-            .with_tenant(self.tenant.as_deref());
+            .with_tenant(self.tenant.as_deref())
+            .with_argument_defs(calc.arguments);
         if let Some(ref args_map) = args {
             env = env.with_arguments(args_map);
         }
         let resolved = src.resolve(&env)?;
         let outer_args = std::mem::replace(&mut self.current_calc_args, args);
-        let outer_arguments = std::mem::replace(&mut self.current_calc_arguments, calc.arguments);
         self.calc_stack.push(calc.name);
         let scope = self.expr_scope.clone();
         let compiled = self.compile_expr_scoped(
@@ -185,7 +189,6 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         );
         self.calc_stack.pop();
         self.current_calc_args = outer_args;
-        self.current_calc_arguments = outer_arguments;
         compiled
     }
 
@@ -347,11 +350,6 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 Self::field_type(resource, field)
             }
             Expr::Cast { ty, .. } => Some(*ty),
-            Expr::Template(Template::Arg(name)) => self
-                .current_calc_arguments
-                .iter()
-                .find(|arg| arg.name == name)
-                .map(|arg| arg.ty),
             Expr::Call {
                 func: BuiltinFn::StringLength | BuiltinFn::Length,
                 ..
@@ -372,8 +370,17 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 .or(Some(AttrType::String)),
             Expr::Call {
                 func: BuiltinFn::Concat | BuiltinFn::StringJoin,
-                ..
-            } => Some(AttrType::String),
+                args,
+            } => {
+                if args
+                    .iter()
+                    .any(|a| self.expr_type(resource, a) == Some(AttrType::CiString))
+                {
+                    Some(AttrType::CiString)
+                } else {
+                    Some(AttrType::String)
+                }
+            }
             Expr::Call {
                 func: BuiltinFn::Coalesce,
                 args,
@@ -412,8 +419,17 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 .or_else(|| self.expr_type(resource, right)),
             Expr::Binary {
                 op: BinaryOp::Concat,
-                ..
-            } => Some(AttrType::String),
+                left,
+                right,
+            } => {
+                if self.expr_type(resource, left) == Some(AttrType::CiString)
+                    || self.expr_type(resource, right) == Some(AttrType::CiString)
+                {
+                    Some(AttrType::CiString)
+                } else {
+                    Some(AttrType::String)
+                }
+            }
             Expr::Binary { .. } | Expr::And(_) | Expr::Or(_) | Expr::Exists { .. } => {
                 Some(AttrType::Boolean)
             }
@@ -504,24 +520,6 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     });
                 }
                 self.compile_operand_scoped(resource, field, scope_alias)
-            }
-            Expr::Template(Template::Arg(name)) => {
-                let val = self
-                    .current_calc_args
-                    .as_ref()
-                    .and_then(|args| args.get(name.as_str()))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let ty = self
-                    .current_calc_arguments
-                    .iter()
-                    .find(|arg| arg.name == name)
-                    .map(|arg| arg.ty)
-                    .or(expected_ty);
-                match ty {
-                    Some(ty) => Ok(self.bind_typed(ty, val)),
-                    None => Ok(self.push_param(val)),
-                }
             }
             Expr::Template(_) => Err(Error::Invalid(
                 "unfilled expression template reached SQL compiler".into(),
@@ -668,10 +666,15 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     branch_ty,
                     SqlPosition::Value,
                 )?;
-                if c.starts_with('(') {
-                    Ok(format!("(CASE WHEN {c} THEN {t} ELSE {e} END)"))
+                let sql = if c.starts_with('(') {
+                    format!("(CASE WHEN {c} THEN {t} ELSE {e} END)")
                 } else {
-                    Ok(format!("(CASE WHEN ({c}) THEN {t} ELSE {e} END)"))
+                    format!("(CASE WHEN ({c}) THEN {t} ELSE {e} END)")
+                };
+                if branch_ty == Some(AttrType::CiString) {
+                    Ok(self.dialect.collate_ci(&sql))
+                } else {
+                    Ok(sql)
                 }
             }
             Expr::Exists { path, predicate } => {
@@ -750,13 +753,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             | BinaryOp::Lte
             | BinaryOp::Gt
             | BinaryOp::Gte => {
-                let ty = self
-                    .expr_type(resource, left)
-                    .or_else(|| self.expr_type(resource, right));
-                let l =
-                    self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
-                let r =
-                    self.compile_expr_scoped(resource, right, scope_alias, ty, SqlPosition::Value)?;
+                let (l, r) =
+                    self.compile_comparison_operands(resource, left, right, scope_alias)?;
                 let sym = match op {
                     BinaryOp::Eq => "=",
                     BinaryOp::Ne => "<>",
@@ -773,13 +771,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 }
             }
             BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-                let ty = self
-                    .expr_type(resource, left)
-                    .or_else(|| self.expr_type(resource, right));
-                let l =
-                    self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
-                let r =
-                    self.compile_expr_scoped(resource, right, scope_alias, ty, SqlPosition::Value)?;
+                let (l, r) =
+                    self.compile_comparison_operands(resource, left, right, scope_alias)?;
                 if op == BinaryOp::IsDistinctFrom {
                     Ok(self.dialect.render_distinct_from(&l, &r))
                 } else {
@@ -813,6 +806,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 }
             }
             BinaryOp::Concat => {
+                let is_ci = self.expr_type(resource, left) == Some(AttrType::CiString)
+                    || self.expr_type(resource, right) == Some(AttrType::CiString);
                 let l = self.compile_expr_scoped(
                     resource,
                     left,
@@ -827,10 +822,18 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     Some(AttrType::String),
                     SqlPosition::Value,
                 )?;
-                Ok(format!("({l} || {r})"))
+                let sql = format!("({l} || {r})");
+                if is_ci {
+                    Ok(self.dialect.collate_ci(&sql))
+                } else {
+                    Ok(sql)
+                }
             }
             BinaryOp::In => self.compile_in_expr(resource, left, right, scope_alias, pos),
             BinaryOp::Has => {
+                if matches!(unwrap_cast(right), Expr::Lit(Value::Null)) {
+                    return Ok("NULL".to_string());
+                }
                 let op_sql = self.compile_expr_scoped(
                     resource,
                     left,
@@ -838,16 +841,15 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     None,
                     SqlPosition::Value,
                 )?;
-                match right {
-                    Expr::Lit(Value::Null) => Ok("NULL".to_string()),
+                match unwrap_cast(right) {
                     Expr::Lit(val) => {
                         let p = self.push_param(self.dialect.has_param(val.clone()));
                         Ok(self.dialect.render_has(&op_sql, &p))
                     }
-                    other => {
+                    _ => {
                         let r_sql = self.compile_expr_scoped(
                             resource,
-                            other,
+                            right,
                             scope_alias,
                             None,
                             SqlPosition::Value,
@@ -867,6 +869,66 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         }
     }
 
+    fn compile_comparison_operands(
+        &mut self,
+        resource: &ResourceDef,
+        left: &Expr,
+        right: &Expr,
+        scope_alias: Option<&str>,
+    ) -> Result<(String, String)> {
+        let l_ty = self.expr_type(resource, left);
+        let r_ty = self.expr_type(resource, right);
+        let mixed_utc = match (l_ty, r_ty) {
+            (
+                Some(AttrType::UtcDatetime { precision: lp }),
+                Some(AttrType::UtcDatetime { precision: rp }),
+            ) if lp != rp => true,
+            (Some(AttrType::UtcDatetime { precision }), None)
+                if precision != ash_core::TimePrecision::Microsecond
+                    && matches!(unwrap_cast(right), Expr::Lit(Value::String(s)) if s.contains('.')) =>
+            {
+                true
+            }
+            (None, Some(AttrType::UtcDatetime { precision }))
+                if precision != ash_core::TimePrecision::Microsecond
+                    && matches!(unwrap_cast(left), Expr::Lit(Value::String(s)) if s.contains('.')) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        let ty = if mixed_utc {
+            Some(AttrType::UTC_DATETIME_USEC)
+        } else {
+            l_ty.or(r_ty)
+        };
+        let mut l =
+            self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
+        let mut r =
+            self.compile_expr_scoped(resource, right, scope_alias, ty, SqlPosition::Value)?;
+        if mixed_utc {
+            if !matches!(
+                l_ty,
+                Some(AttrType::UtcDatetime {
+                    precision: ash_core::TimePrecision::Microsecond
+                })
+            ) && !matches!(left, Expr::Lit(_))
+            {
+                l = self.dialect.normalize_utc_datetime(&l);
+            }
+            if !matches!(
+                r_ty,
+                Some(AttrType::UtcDatetime {
+                    precision: ash_core::TimePrecision::Microsecond
+                })
+            ) && !matches!(right, Expr::Lit(_))
+            {
+                r = self.dialect.normalize_utc_datetime(&r);
+            }
+        }
+        Ok((l, r))
+    }
+
     fn compile_in_expr(
         &mut self,
         resource: &ResourceDef,
@@ -875,14 +937,24 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         scope_alias: Option<&str>,
         pos: SqlPosition,
     ) -> Result<String> {
-        let vals: Vec<Value> = match right {
-            Expr::Lit(Value::Array(vals)) => vals.clone(),
-            Expr::Lit(Value::Null) => return Ok("NULL".to_string()),
-            other => {
-                return Err(Error::Invalid(format!(
-                    "`in` right-hand side must be a list, got {other:?}"
-                )));
+        let unwrapped_right = unwrap_cast(right);
+        if matches!(unwrapped_right, Expr::Lit(Value::Null)) {
+            return Ok("NULL".to_string());
+        }
+        let ty = self.expr_type(resource, left).or_else(|| {
+            if let Some(AttrType::Array { of }) = self.expr_type(resource, right) {
+                Some(*of)
+            } else {
+                None
             }
+        });
+        let Expr::Lit(Value::Array(vals)) = unwrapped_right else {
+            // Dynamic array-column or array-expression RHS (e.g. `title in tags`).
+            let op_sql =
+                self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
+            let arr_sql =
+                self.compile_expr_scoped(resource, right, scope_alias, None, SqlPosition::Value)?;
+            return Ok(self.dialect.render_in_array_expr(&op_sql, &arr_sql, ty));
         };
         if vals.is_empty() {
             return Ok(if pos == SqlPosition::Predicate {
@@ -891,26 +963,39 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 self.dialect.boolean_literal(false).to_string()
             });
         }
-        let ty = self.expr_type(resource, left);
         let op_sql =
             self.compile_expr_scoped(resource, left, scope_alias, ty, SqlPosition::Value)?;
         let has_null = vals.iter().any(Value::is_null);
 
         if ty == Some(AttrType::Binary) {
-            let mut parts = Vec::with_capacity(vals.len());
-            for val in &vals {
-                let rhs = if val.is_null() {
-                    "NULL".to_string()
+            let mut rendered = Vec::with_capacity(vals.len());
+            for val in vals {
+                if val.is_null() {
+                    rendered.push("NULL".to_string());
                 } else {
-                    self.bind_typed(AttrType::Binary, val.clone())
-                };
-                parts.push(format!("{op_sql} = {rhs}"));
+                    rendered.push(self.bind_typed(AttrType::Binary, val.clone()));
+                }
             }
-            return Ok(format!("({})", parts.join(" OR ")));
+            return if pos == SqlPosition::Predicate {
+                Ok(format!("{op_sql} IN ({})", rendered.join(", ")))
+            } else {
+                Ok(format!("({op_sql} IN ({}))", rendered.join(", ")))
+            };
         }
 
         if !has_null {
-            let param = self.push_list_param(vals);
+            let normalized: Vec<Value> = match ty {
+                Some(ty) => vals
+                    .iter()
+                    .map(|val| match val {
+                        Value::String(raw) => ash_core::canonical_text(ty, raw)
+                            .map_or_else(|| val.clone(), Value::String),
+                        _ => val.clone(),
+                    })
+                    .collect(),
+                None => vals.clone(),
+            };
+            let param = self.push_list_param(normalized);
             let param = match ty {
                 Some(ty) => self.dialect.cast_list_param(ty, &param),
                 None => param,
@@ -922,7 +1007,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         // so 3VL semantics (e.g. `2 IN (1, NULL) -> NULL`, `NOT (2 IN (1, NULL)) -> NULL`)
         // match across Postgres, SQLite, and Memory.
         let mut rendered = Vec::with_capacity(vals.len());
-        for val in &vals {
+        for val in vals {
             if val.is_null() {
                 rendered.push("NULL".to_string());
             } else {
@@ -960,6 +1045,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         match func {
             BuiltinFn::Lower => {
                 expect_arity(1, 1)?;
+                let is_ci = self.expr_type(resource, &args[0]) == Some(AttrType::CiString);
                 let e = self.compile_expr_scoped(
                     resource,
                     &args[0],
@@ -967,10 +1053,16 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     Some(AttrType::String),
                     SqlPosition::Value,
                 )?;
-                Ok(format!("lower({e})"))
+                let sql = format!("lower({e})");
+                Ok(if is_ci {
+                    self.dialect.collate_ci(&sql)
+                } else {
+                    sql
+                })
             }
             BuiltinFn::Upper => {
                 expect_arity(1, 1)?;
+                let is_ci = self.expr_type(resource, &args[0]) == Some(AttrType::CiString);
                 let e = self.compile_expr_scoped(
                     resource,
                     &args[0],
@@ -978,10 +1070,16 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     Some(AttrType::String),
                     SqlPosition::Value,
                 )?;
-                Ok(format!("upper({e})"))
+                let sql = format!("upper({e})");
+                Ok(if is_ci {
+                    self.dialect.collate_ci(&sql)
+                } else {
+                    sql
+                })
             }
             BuiltinFn::Trim => {
                 expect_arity(1, 1)?;
+                let is_ci = self.expr_type(resource, &args[0]) == Some(AttrType::CiString);
                 let e = self.compile_expr_scoped(
                     resource,
                     &args[0],
@@ -989,7 +1087,12 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     Some(AttrType::String),
                     SqlPosition::Value,
                 )?;
-                Ok(self.dialect.render_trim(&e))
+                let sql = self.dialect.render_trim(&e);
+                Ok(if is_ci {
+                    self.dialect.collate_ci(&sql)
+                } else {
+                    sql
+                })
             }
             BuiltinFn::StringLength => {
                 expect_arity(1, 1)?;
@@ -1027,6 +1130,9 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             }
             BuiltinFn::Concat => {
                 expect_arity(1, usize::MAX)?;
+                let is_ci = args
+                    .iter()
+                    .any(|a| self.expr_type(resource, a) == Some(AttrType::CiString));
                 let mut compiled = Vec::with_capacity(args.len());
                 for part in args {
                     compiled.push(self.compile_expr_scoped(
@@ -1037,10 +1143,18 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                         SqlPosition::Value,
                     )?);
                 }
-                Ok(format!("({})", compiled.join(" || ")))
+                let sql = format!("({})", compiled.join(" || "));
+                Ok(if is_ci {
+                    self.dialect.collate_ci(&sql)
+                } else {
+                    sql
+                })
             }
             BuiltinFn::StringJoin => {
                 expect_arity(1, usize::MAX)?;
+                let is_ci = args
+                    .iter()
+                    .any(|a| self.expr_type(resource, a) == Some(AttrType::CiString));
                 let sep = self.compile_expr_scoped(
                     resource,
                     &args[0],
@@ -1058,7 +1172,12 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                         SqlPosition::Value,
                     )?);
                 }
-                Ok(self.dialect.render_string_join(&sep, &items))
+                let sql = self.dialect.render_string_join(&sep, &items);
+                Ok(if is_ci {
+                    self.dialect.collate_ci(&sql)
+                } else {
+                    sql
+                })
             }
             BuiltinFn::Coalesce => {
                 expect_arity(1, usize::MAX)?;
@@ -1077,7 +1196,12 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                         SqlPosition::Value,
                     )?);
                 }
-                Ok(format!("COALESCE({})", compiled.join(", ")))
+                let sql = format!("COALESCE({})", compiled.join(", "));
+                Ok(if ty == Some(AttrType::CiString) {
+                    self.dialect.collate_ci(&sql)
+                } else {
+                    sql
+                })
             }
             BuiltinFn::Contains
             | BuiltinFn::StartsWith
@@ -1104,6 +1228,20 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     BuiltinFn::Like | BuiltinFn::ILike => TextMatch::Like,
                     _ => unreachable!(),
                 };
+                let unwrapped_needle = unwrap_cast(&args[1]);
+                if matches!(unwrapped_needle, Expr::Lit(Value::Null)) {
+                    return Ok("NULL".to_string());
+                }
+                if !matches!(unwrapped_needle, Expr::Lit(Value::String(_)))
+                    && kind == TextMatch::Like
+                    && !case_insensitive
+                    && self.data_layer_kind() == ash_core::DataLayerKind::Sqlite
+                {
+                    return Err(Error::UnsupportedPlanNode {
+                        node: "dynamic_like",
+                        data_layer: ash_core::DataLayerKind::Sqlite,
+                    });
+                }
                 let op = self.compile_expr_scoped(
                     resource,
                     &args[0],
@@ -1111,7 +1249,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     ty.or(Some(AttrType::String)),
                     SqlPosition::Value,
                 )?;
-                if let Expr::Lit(Value::String(needle)) = &args[1] {
+                if let Expr::Lit(Value::String(needle)) = unwrapped_needle {
                     let pattern = self.dialect.text_pattern(kind, needle, case_insensitive);
                     let p = match ty {
                         Some(ty) => self.bind_typed(ty, Value::String(pattern)),
@@ -1134,17 +1272,10 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     ))
                 }
             }
-            BuiltinFn::Now => {
-                expect_arity(0, 0)?;
-                let now = ash_core::AshType::to_value(&ash_core::UtcDateTimeUsec::now());
-                Ok(self.bind_typed(AttrType::UTC_DATETIME_USEC, now))
-            }
-            BuiltinFn::Today => {
-                expect_arity(0, 0)?;
-                let now_str = ash_core::UtcDateTimeUsec::now().to_string();
-                let today = Value::String(now_str[..10].to_string());
-                Ok(self.bind_typed(AttrType::Date, today))
-            }
+            BuiltinFn::Now | BuiltinFn::Today => Err(Error::Invalid(format!(
+                "unfilled `{}` call: run `fill_template` before compilation",
+                func.name()
+            ))),
             _ => Err(Error::Invalid(format!(
                 "unsupported builtin function in SQL compiler: {func:?}"
             ))),

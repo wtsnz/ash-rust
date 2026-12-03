@@ -382,6 +382,32 @@ fn infer_operand_type(resource: Option<&ResourceDef>, expr: &Expr) -> Option<Att
                 }
             }),
         Expr::Call {
+            func: BuiltinFn::Concat | BuiltinFn::StringJoin,
+            args,
+        } => {
+            if args
+                .iter()
+                .any(|a| infer_operand_type(resource, a) == Some(AttrType::CiString))
+            {
+                Some(AttrType::CiString)
+            } else {
+                Some(AttrType::String)
+            }
+        }
+        Expr::Binary {
+            op: BinaryOp::Concat,
+            left,
+            right,
+        } => {
+            if infer_operand_type(resource, left) == Some(AttrType::CiString)
+                || infer_operand_type(resource, right) == Some(AttrType::CiString)
+            {
+                Some(AttrType::CiString)
+            } else {
+                Some(AttrType::String)
+            }
+        }
+        Expr::Call {
             func: BuiltinFn::Coalesce,
             args,
         } => args.iter().find_map(|a| infer_operand_type(resource, a)),

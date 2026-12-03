@@ -265,6 +265,34 @@ pub trait SqlDialect: Send + Sync + 'static {
         kind: TextMatch,
         case_insensitive: bool,
     ) -> String;
+
+    /// Preserves case-insensitive (`CiString`) collation/type across scalar functions,
+    /// `COALESCE`, `CASE`, and string concatenation.
+    fn collate_ci(&self, expr: &str) -> String {
+        expr.to_string()
+    }
+
+    /// Normalizes a `UtcDatetime` SQL expression to microsecond precision when comparing
+    /// values of mixed precisions (e.g. `Second` vs `now()`'s `Microsecond`).
+    fn normalize_utc_datetime(&self, expr: &str) -> String {
+        expr.to_string()
+    }
+
+    /// Renders `op IN array_expr` where `array_expr` is a dynamic array expression (e.g. an array column).
+    fn render_in_array_expr(
+        &self,
+        op: &str,
+        array_expr: &str,
+        elem_ty: Option<AttrType>,
+    ) -> String {
+        let elem = match elem_ty {
+            Some(ty) => self.cast_expression(ty, "__e"),
+            None => "__e".to_string(),
+        };
+        format!(
+            "(SELECT CASE WHEN __r IS NULL THEN NULL WHEN jsonb_array_length(__r) = 0 THEN FALSE ELSE __l IN (SELECT {elem} FROM jsonb_array_elements_text(__r) AS __e) END FROM (SELECT ({op}) AS __l, ({array_expr}) AS __r) AS __t)"
+        )
+    }
 }
 
 /// How a read loads aggregates over a relationship, as ash_sql's `:lateral` and
@@ -305,7 +333,7 @@ impl SqlDialect for SqliteDialect {
 
     fn render_has(&self, op: &str, param: &str) -> String {
         format!(
-            "(SELECT CASE WHEN __a IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(__a) WHERE json_each.value = {param}) END FROM (SELECT ({op}) AS __a))"
+            "(SELECT CASE WHEN __a IS NULL OR __b IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM json_each(__a) WHERE json_each.value = __b) END FROM (SELECT ({op}) AS __a, ({param}) AS __b))"
         )
     }
 
@@ -406,7 +434,19 @@ impl SqlDialect for SqliteDialect {
         }
     }
 
+    fn cast_param(&self, ty: AttrType, placeholder: &str) -> String {
+        match ty {
+            AttrType::CiString => format!("({placeholder} COLLATE NOCASE)"),
+            AttrType::Decimal => format!("CAST({placeholder} AS NUMERIC)"),
+            AttrType::Float => format!("CAST({placeholder} AS REAL)"),
+            _ => placeholder.to_string(),
+        }
+    }
+
     fn cast_expression(&self, ty: AttrType, expression: &str) -> String {
+        if ty == AttrType::CiString {
+            return format!("(CAST({expression} AS TEXT) COLLATE NOCASE)");
+        }
         let target = match ty {
             AttrType::Integer | AttrType::Boolean => "INTEGER",
             AttrType::Decimal => "NUMERIC",
@@ -443,13 +483,44 @@ impl SqlDialect for SqliteDialect {
                 "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE '' END FROM (SELECT ({sep}) AS __s))"
             );
         }
-        let prefixed: Vec<String> = items
-            .iter()
-            .map(|item| format!("COALESCE(__s || ({item}), '')"))
-            .collect();
+        // Bind `sep` first, then each item in compilation order so positional `?` placeholders match.
+        let mut from_cols = Vec::with_capacity(items.len() + 1);
+        from_cols.push(format!("({sep}) AS __s"));
+        let mut prefixed = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            from_cols.push(format!("({item}) AS __i{i}"));
+            prefixed.push(format!("COALESCE(__s || __i{i}, '')"));
+        }
         format!(
-            "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE substr({}, length(__s) + 1) END FROM (SELECT ({sep}) AS __s))",
-            prefixed.join(" || ")
+            "(SELECT CASE WHEN __s IS NULL THEN NULL ELSE substr({}, length(__s) + 1) END FROM (SELECT {}))",
+            prefixed.join(" || "),
+            from_cols.join(", ")
+        )
+    }
+
+    fn collate_ci(&self, expr: &str) -> String {
+        format!("({expr} COLLATE NOCASE)")
+    }
+
+    fn normalize_utc_datetime(&self, expr: &str) -> String {
+        format!(
+            "(SELECT CASE WHEN __d IS NULL THEN NULL WHEN length(__d) = 20 THEN substr(__d, 1, 19) || '.000000Z' WHEN length(__d) = 24 THEN substr(__d, 1, 23) || '000Z' ELSE __d END FROM (SELECT ({expr}) AS __d))"
+        )
+    }
+
+    fn render_in_array_expr(
+        &self,
+        op: &str,
+        array_expr: &str,
+        elem_ty: Option<AttrType>,
+    ) -> String {
+        let lhs = if elem_ty == Some(AttrType::CiString) {
+            "(__l COLLATE NOCASE)"
+        } else {
+            "__l"
+        };
+        format!(
+            "(SELECT CASE WHEN __r IS NULL THEN NULL WHEN json_array_length(__r) = 0 THEN 0 ELSE {lhs} IN (SELECT value FROM json_each(__r)) END FROM (SELECT ({op}) AS __l, ({array_expr}) AS __r))"
         )
     }
 
@@ -594,6 +665,7 @@ impl SqlDialect for PostgresDialect {
             AttrType::Float => format!("{placeholder}::float8[]"),
             AttrType::Date => format!("{placeholder}::date[]"),
             AttrType::CiString => format!("{placeholder}::citext[]"),
+            AttrType::Inet => format!("{placeholder}::inet[]"),
             _ => placeholder.to_string(),
         }
     }
@@ -637,6 +709,10 @@ impl SqlDialect for PostgresDialect {
         } else {
             format!("concat_ws({sep}, {})", items.join(", "))
         }
+    }
+
+    fn collate_ci(&self, expr: &str) -> String {
+        format!("CAST({expr} AS CITEXT)")
     }
 
     fn render_dynamic_text_match(

@@ -1218,7 +1218,8 @@ pub mod guarded_parent {
 use guarded_parent::GuardedParent;
 use guarded_secret_child::GuardedSecretChild;
 
-const GUARDED_RESOURCES: &[&ash_core::ResourceDef] = &[&GuardedParent::DEF, &GuardedSecretChild::DEF];
+const GUARDED_RESOURCES: &[&ash_core::ResourceDef] =
+    &[&GuardedParent::DEF, &GuardedSecretChild::DEF];
 
 async fn run_security_and_planner_cases<D: DataLayer>(
     backend: &str,
@@ -1290,9 +1291,8 @@ async fn run_security_and_planner_cases<D: DataLayer>(
     }
 
     // B2: Client Exists wrapped in Binary/If must still enforce destination read policies.
-    let exists_eq_true = Filter::from_expr(
-        Expr::exists(["secret_children"], Expr::true_()).eq(Expr::true_()),
-    );
+    let exists_eq_true =
+        Filter::from_expr(Expr::exists(["secret_children"], Expr::true_()).eq(Expr::true_()));
     let exists_in_if = Filter::from_expr(Expr::if_else(
         Expr::exists(["secret_children"], Expr::true_()),
         Expr::true_(),
@@ -1325,7 +1325,9 @@ async fn run_security_and_planner_cases<D: DataLayer>(
         .filter(Filter::eq("batch_id", ids.batch))
         .all()
         .await
-        .unwrap_or_else(|e| panic!("{backend}: B3 read policy with missing actor attr failed: {e:?}"))
+        .unwrap_or_else(|e| {
+            panic!("{backend}: B3 read policy with missing actor attr failed: {e:?}")
+        })
         .into_iter()
         .map(|r| r.label)
         .collect();
@@ -1348,7 +1350,12 @@ async fn run_security_and_planner_cases<D: DataLayer>(
     is_nil_labels.sort();
     assert_eq!(
         is_nil_labels,
-        vec!["hidden_child", "null_dept_nil", "null_dept_sal", "visible_child"],
+        vec![
+            "hidden_child",
+            "null_dept_nil",
+            "null_dept_sal",
+            "visible_child"
+        ],
         "{backend}: B7 is_nil(salary) must include rows where department IS NULL regardless of hidden salary"
     );
 
@@ -1401,9 +1408,8 @@ async fn run_security_and_planner_cases<D: DataLayer>(
         ],
         &[FragmentPart::Sql("1")],
     );
-    let frag_in_empty = Filter::from_expr(
-        Expr::sql_fragment(ANY_FRAG).in_list(Vec::<Value>::new()),
-    );
+    let frag_in_empty =
+        Filter::from_expr(Expr::sql_fragment(ANY_FRAG).in_list(Vec::<Value>::new()));
     let res = GuardedParent::query(&ctx)
         .filter(batch_f & ClientExpr::new(frag_in_empty).into_filter())
         .all()
@@ -1446,4 +1452,374 @@ async fn review_security_and_planner_regressions() {
         seed_store(&pg_rt, &ids).await;
         run_security_and_planner_cases("postgres", &pg_rt, &ids).await;
     }
+}
+
+pub mod sql_parity_item {
+    use super::*;
+    use ash_core::{Inet, UtcDateTime};
+
+    resource! {
+        SqlParityItem {
+            table "expr_parity_sql_items";
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                label: String;
+                department: Option<String>;
+                note: Option<String>;
+                pat: Option<String>;
+                email: Option<CiString>;
+                tags: Option<Vec<String>>;
+                created_stamp: Option<UtcDateTimeUsec>;
+                at_sec: Option<UtcDateTime>;
+                addr: Option<Inet>;
+                public: bool;
+            }
+
+            calculations {
+                joined_with_lit: Option<String> = string_join([label, "suffix"], "-");
+                joined_two_lits: Option<String> = string_join(["a", "b"], "-");
+                above_threshold(threshold: Decimal): bool = ^arg(threshold) > 5;
+                same_email_arg(target: CiString): bool = ^arg(target) == "alice@example.com";
+                label_in_allowed(allowed: Vec<String>): bool = label in ^arg(allowed);
+                note_matches_arg(pat: String): Option<bool> = like(note, ^arg(pat));
+            }
+
+            policies {
+                policy action_type(create) | action_type(read) {
+                    authorize_if always;
+                }
+            }
+
+            field_policies {
+                field tags {
+                    authorize_if expr(department == "eng");
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [
+                        id, batch_id, label, department, note, pat, email, tags,
+                        created_stamp, at_sec, addr, public
+                    ];
+                }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+use sql_parity_item::SqlParityItem;
+
+const SQL_PARITY_RESOURCES: &[&ash_core::ResourceDef] = &[&SqlParityItem::DEF];
+
+async fn run_sql_and_type_parity_cases<D: DataLayer>(backend: &str, runtime: &Runtime<D>) {
+    use ash_core::{Inet, UtcDateTime};
+
+    let batch = Uuid::new_v4();
+    let sys = runtime.system().bootstrap();
+    let user_ctx = runtime.bind(Some(Actor::new(Uuid::new_v4())), None);
+
+    SqlParityItem::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .label("rust")
+        .department(Some("eng".into()))
+        .note(Some("alpha".into()))
+        .pat(Some("%A%".into()))
+        .email(Some(CiString::parse("Alice@Example.COM").unwrap()))
+        .tags(Some(vec!["rust".into(), "ash".into()]))
+        .created_stamp(Some(
+            UtcDateTimeUsec::parse("2025-01-15T10:00:00Z").unwrap(),
+        ))
+        .at_sec(Some(UtcDateTime::parse("2025-01-15T10:00:00Z").unwrap()))
+        .addr(Some(Inet::parse("10.0.0.1").unwrap()))
+        .public(true)
+        .await
+        .unwrap();
+
+    SqlParityItem::create(&sys)
+        .id(Uuid::new_v4())
+        .batch_id(batch)
+        .label("other")
+        .department(Some("sales".into()))
+        .note(Some("alpha".into()))
+        .pat(Some("%a%".into()))
+        .email(Some(CiString::parse("bob@example.com").unwrap()))
+        .tags(Some(vec!["rust".into()]))
+        .created_stamp(Some(
+            UtcDateTimeUsec::parse("2025-06-20T12:00:00Z").unwrap(),
+        ))
+        .at_sec(Some(UtcDateTime::parse("2025-01-15T10:00:01Z").unwrap()))
+        .addr(Some(Inet::parse("10.0.0.2").unwrap()))
+        .public(true)
+        .await
+        .unwrap();
+
+    let batch_f = Filter::eq("batch_id", batch);
+
+    // B4: SQLite string_join parameter order with literal/parameterized items
+    let rows = SqlParityItem::query(&sys)
+        .filter(batch_f.clone() & Filter::eq("label", "rust"))
+        .calc(SqlParityItem::joined_with_lit)
+        .calc(SqlParityItem::joined_two_lits)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].joined_with_lit.as_deref(),
+        Some("rust-suffix"),
+        "{backend}: B4 string_join([label, \"suffix\"], \"-\")"
+    );
+    assert_eq!(
+        rows[0].joined_two_lits.as_deref(),
+        Some("a-b"),
+        "{backend}: B4 string_join([\"a\", \"b\"], \"-\")"
+    );
+
+    // B5: SQLite render_has parameter order when array operand has a parameterized field-policy guard
+    // Use `has(tags, "rust") == true` so it hits the general `guard_client_value_expr` CASE WHEN path.
+    let client_has =
+        Filter::from_expr(Expr::field("tags").has(Expr::lit("rust")).eq(Expr::true_()));
+    let has_rows = SqlParityItem::query(&user_ctx)
+        .filter(batch_f.clone() & ClientExpr::new(client_has).into_filter())
+        .all()
+        .await
+        .unwrap();
+    let has_labels: Vec<&str> = has_rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        has_labels,
+        vec!["rust"],
+        "{backend}: B5 guarded has(tags, \"rust\") must match eng row only"
+    );
+
+    // B9: Typed calculation arguments (Decimal & CiString) on Postgres/SQLite/Memory
+    let mut dec_args = FieldMap::new();
+    dec_args.insert("threshold".into(), Value::String("10.50".into()));
+    let mut ci_args = FieldMap::new();
+    ci_args.insert("target".into(), Value::String("ALICE@EXAMPLE.COM".into()));
+    let mut allowed_args = FieldMap::new();
+    allowed_args.insert(
+        "allowed".into(),
+        Value::Array(vec![
+            Value::String("rust".into()),
+            Value::String("go".into()),
+        ]),
+    );
+    let mut like_args = FieldMap::new();
+    like_args.insert("pat".into(), Value::String("%A%".into()));
+
+    let rows = SqlParityItem::query(&sys)
+        .filter(batch_f.clone() & Filter::eq("label", "rust"))
+        .calc_with_args(SqlParityItem::above_threshold, dec_args)
+        .calc_with_args(SqlParityItem::same_email_arg, ci_args)
+        .calc_with_args(SqlParityItem::label_in_allowed, allowed_args)
+        .calc_with_args(SqlParityItem::note_matches_arg, like_args)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].above_threshold,
+        Some(true),
+        "{backend}: B9 Decimal ^arg(threshold) > 5"
+    );
+    assert_eq!(
+        rows[0].same_email_arg,
+        Some(true),
+        "{backend}: B9 CiString ^arg(target) == \"alice@example.com\""
+    );
+    assert_eq!(
+        rows[0].label_in_allowed,
+        Some(true),
+        "{backend}: S3 label in ^arg(allowed)"
+    );
+    assert_eq!(
+        rows[0].note_matches_arg,
+        Some(false),
+        "{backend}: S5 like(note, ^arg(pat)) must be case-sensitive"
+    );
+
+    // S3: Array-column RHS (`label in tags`)
+    let in_col_rows = SqlParityItem::query(&sys)
+        .filter(batch_f.clone() & Filter::from_expr(expr!(label in tags)))
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        in_col_rows
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rust"],
+        "{backend}: S3 label in tags"
+    );
+
+    // S4 & N2: CiString COLLATE NOCASE / CITEXT preserved through trim, coalesce, if, concat, string_join
+    for (name, f) in [
+        ("trim_ci", expr!(trim(email) == "alice@example.com")),
+        (
+            "coalesce_ci",
+            expr!(coalesce(email, "x") == "alice@example.com"),
+        ),
+        (
+            "if_ci",
+            expr!(if(public, email, null) == "alice@example.com"),
+        ),
+        ("concat_ci", expr!((email <> "!") == "alice@example.com!")),
+        (
+            "string_join_ci",
+            expr!(string_join([email, "tag"], ":") == "alice@example.com:tag"),
+        ),
+    ] {
+        let matched = SqlParityItem::query(&sys)
+            .filter(batch_f.clone() & Filter::from_expr(f))
+            .all()
+            .await
+            .unwrap();
+        assert_eq!(
+            matched.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["rust"],
+            "{backend}: S4/N2 `{name}` must preserve CiString case-insensitivity"
+        );
+    }
+
+    // S5: Dynamic like(note, pat) case sensitivity vs ilike(note, pat)
+    let dyn_ilike = SqlParityItem::query(&sys)
+        .filter(batch_f.clone() & Filter::from_expr(expr!(ilike(note, pat))))
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        dyn_ilike.len(),
+        2,
+        "{backend}: S5 dynamic ilike(note, pat) matches both %A% and %a%"
+    );
+
+    let dyn_like = SqlParityItem::query(&sys)
+        .filter(batch_f.clone() & Filter::from_expr(expr!(like(note, pat))))
+        .all()
+        .await;
+    if backend == "sqlite" {
+        assert!(
+            matches!(
+                dyn_like,
+                Err(Error::UnsupportedPlanNode {
+                    node: "dynamic_like",
+                    data_layer: ash_core::DataLayerKind::Sqlite,
+                })
+            ),
+            "sqlite: S5 dynamic case-sensitive like must return UnsupportedPlanNode, got {dyn_like:?}"
+        );
+    } else {
+        let matched = dyn_like.unwrap();
+        assert_eq!(
+            matched.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["other"],
+            "{backend}: S5 dynamic like(note, pat) must be case-sensitive"
+        );
+    }
+
+    // S6: canonical_text on IN lists (UtcDatetime timezone offset & Inet CIDR)
+    let tz_in = SqlParityItem::query(&sys)
+        .filter(
+            batch_f.clone()
+                & Filter::in_list(
+                    "created_stamp",
+                    vec![Value::String("2025-01-15T12:00:00+02:00".into())],
+                ),
+        )
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        tz_in.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["rust"],
+        "{backend}: S6 IN list must canonicalize UtcDatetime timezone offsets"
+    );
+
+    let inet_in = SqlParityItem::query(&sys)
+        .filter(
+            batch_f.clone() & Filter::in_list("addr", vec![Value::String("10.0.0.1/32".into())]),
+        )
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        inet_in.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["rust"],
+        "{backend}: S6 IN list must canonicalize Inet CIDR"
+    );
+
+    // S7: UtcDatetime { precision: Second } vs now() (UTC_DATETIME_USEC) ordering
+    let half_sec_after = Expr::cast(
+        Expr::lit("2025-01-15T10:00:00.500000Z"),
+        ash_core::AttrType::UTC_DATETIME_USEC,
+    );
+    let gt_rows = SqlParityItem::query(&sys)
+        .filter(
+            batch_f.clone() & Filter::from_expr(Expr::field("at_sec").gt(half_sec_after.clone())),
+        )
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        gt_rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["other"],
+        "{backend}: S7 at_sec > 10:00:00.500000Z must match only 10:00:01Z, not 10:00:00Z"
+    );
+    let lt_rows = SqlParityItem::query(&sys)
+        .filter(
+            batch_f.clone() & Filter::from_expr(Expr::field("at_sec").lt(half_sec_after.clone())),
+        )
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        lt_rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        vec!["rust"],
+        "{backend}: S7 at_sec < 10:00:00.500000Z must match 10:00:00Z"
+    );
+    let eq_rows = SqlParityItem::query(&sys)
+        .filter(batch_f & Filter::from_expr(Expr::field("at_sec").eq(half_sec_after)))
+        .all()
+        .await
+        .unwrap();
+    assert!(
+        eq_rows.is_empty(),
+        "{backend}: S7 at_sec == 10:00:00.500000Z must match neither second-precision row"
+    );
+}
+
+#[tokio::test]
+async fn review_sql_and_type_parity_regressions() {
+    let mem_rt = Runtime::new(Memory::new());
+    run_sql_and_type_parity_cases("memory", &mem_rt).await;
+
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(SQL_PARITY_RESOURCES).await.unwrap();
+    let sqlite_rt = Runtime::new(sqlite);
+    run_sql_and_type_parity_cases("sqlite", &sqlite_rt).await;
+
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = Postgres::connect(&url).await.unwrap();
+        pg.install(SQL_PARITY_RESOURCES).await.unwrap();
+        let pg_rt = Runtime::new(pg);
+        run_sql_and_type_parity_cases("postgres", &pg_rt).await;
+    }
+
+    // N3: Unfilled now()/today() rejected by SQL compiler
+    let mut compiler = ash_sql::QueryCompiler::new(&ash_sql::PostgresDialect);
+    assert!(matches!(
+        compiler.compile_expr(&SqlParityItem::DEF, &Expr::now()),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        compiler.compile_expr(&SqlParityItem::DEF, &Expr::today()),
+        Err(Error::Invalid(_))
+    ));
 }
