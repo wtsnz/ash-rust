@@ -69,19 +69,43 @@ impl<R> RawRecord<R> {
 /// }
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct RelationshipSource(Vec<(String, Value)>);
+pub struct RelationshipSource {
+    fields: Vec<(String, Value)>,
+    forbidden: bool,
+}
 
 impl From<FieldMap> for RelationshipSource {
     fn from(fields: FieldMap) -> Self {
         let mut fields: Vec<_> = fields.into_iter().collect();
         fields.sort_by(|a, b| a.0.cmp(&b.0));
-        Self(fields)
+        Self {
+            fields,
+            forbidden: false,
+        }
     }
 }
 
 impl RelationshipSource {
+    /// A source whose relationship field was hidden by a parent-level field policy.
+    /// Loaders treat it as empty without leaking destination errors or running queries.
+    pub fn forbidden() -> Self {
+        Self {
+            fields: Vec::new(),
+            forbidden: true,
+        }
+    }
+
+    /// Whether this source's relationship field was hidden by a parent-level field policy.
+    pub fn is_forbidden(&self) -> bool {
+        self.forbidden
+    }
+
     pub(crate) fn fields(&self) -> FieldMap {
-        self.0.iter().cloned().collect()
+        if self.forbidden {
+            FieldMap::new()
+        } else {
+            self.fields.iter().cloned().collect()
+        }
     }
 }
 
@@ -242,7 +266,14 @@ impl View {
 
     /// The source columns needed by a relationship loader. These values are never
     /// included in serialization, even when the selected key field is forbidden.
+    ///
+    /// If a field policy on this resource hides the relationship field itself, returns
+    /// [`RelationshipSource::forbidden`] so every loader (views, paged RPC, GraphQL)
+    /// enforces relationship field policies identically.
     pub fn relationship_source(&self, rel: &RelationshipDef) -> RelationshipSource {
+        if self.is_forbidden(rel.name) {
+            return RelationshipSource::forbidden();
+        }
         rel.source_columns()
             .into_iter()
             .map(|column| {
@@ -381,6 +412,23 @@ impl<'a> Presenter<'a> {
             .map(View::into_fields)
     }
 
+    pub(crate) fn present_fields_with_hidden(
+        &self,
+        record: RawRecord,
+        forbidden: HashSet<String>,
+    ) -> Result<FieldMap> {
+        self.present_with_shape_and_hidden(record, None, Shape::Fields, forbidden)
+            .map(View::into_fields)
+    }
+
+    pub(crate) fn has_field_policy(&self, field: &str) -> bool {
+        self.field_policies.iter().any(|(name, _)| *name == field)
+    }
+
+    pub(crate) fn hidden_fields_for(&self, record: &FieldMap) -> Result<HashSet<String>> {
+        self.hidden_fields(record)
+    }
+
     fn hidden_fields(&self, record: &FieldMap) -> Result<HashSet<String>> {
         if self.system {
             return Ok(HashSet::new());
@@ -431,6 +479,16 @@ impl<'a> Presenter<'a> {
         shape: Shape,
     ) -> Result<View> {
         let forbidden = self.hidden_fields(record.fields())?;
+        self.present_with_shape_and_hidden(record, select, shape, forbidden)
+    }
+
+    fn present_with_shape_and_hidden(
+        &self,
+        record: RawRecord,
+        select: Option<&[String]>,
+        shape: Shape,
+        forbidden: HashSet<String>,
+    ) -> Result<View> {
         let mut view = View {
             forbidden,
             fields: FieldMap::with_capacity(record.fields.len()),
