@@ -933,25 +933,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
     ) -> Result<(String, String)> {
         let l_ty = self.expr_type(resource, left);
         let r_ty = self.expr_type(resource, right);
-        let mixed_utc = match (l_ty, r_ty) {
+        let mixed_utc = matches!(
+            (l_ty, r_ty),
             (
                 Some(AttrType::UtcDatetime { precision: lp }),
                 Some(AttrType::UtcDatetime { precision: rp }),
-            ) if lp != rp => true,
-            (Some(AttrType::UtcDatetime { precision }), None)
-                if precision != ash_core::TimePrecision::Microsecond
-                    && matches!(unwrap_cast(right), Expr::Lit(Value::String(s)) if s.contains('.')) =>
-            {
-                true
-            }
-            (None, Some(AttrType::UtcDatetime { precision }))
-                if precision != ash_core::TimePrecision::Microsecond
-                    && matches!(unwrap_cast(left), Expr::Lit(Value::String(s)) if s.contains('.')) =>
-            {
-                true
-            }
-            _ => false,
-        };
+            ) if lp != rp
+        );
         let ty = if mixed_utc {
             Some(AttrType::UTC_DATETIME_USEC)
         } else {
