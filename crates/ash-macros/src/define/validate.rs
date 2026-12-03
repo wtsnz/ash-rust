@@ -689,6 +689,9 @@ fn validate_cross_section(def: &ResourceDefinition, errors: &mut Vec<Error>) {
                 &names,
             ));
         }
+        if let Some(ref filter) = agg.filter {
+            validate_no_literal_null_eq(filter, errors);
+        }
     }
 }
 
@@ -891,6 +894,18 @@ fn validate_actions(def: &mut ResourceDefinition, errors: &mut Vec<Error>) {
                             .map(|r| r.ident.to_string())
                             .collect();
                         errors.push(slot_error(relationship, "relationship", &rel_names, &names));
+                    } else {
+                        kept_changes.push(chg);
+                    }
+                }
+                ChangeSpec::AtomicUpdate { field, expr } => {
+                    validate_no_literal_null_eq(expr, errors);
+                    if def
+                        .attributes
+                        .iter()
+                        .all(|attribute| attribute.ident != *field)
+                    {
+                        errors.push(slot_error(field, "attribute", &names.attrs, &names));
                     } else {
                         kept_changes.push(chg);
                     }
@@ -2439,5 +2454,41 @@ mod tests {
                 "{label}: {notes}"
             );
         }
+    }
+
+    #[test]
+    fn literal_null_eq_rejected_in_aggregate_filter_and_atomic_update() {
+        let mut def: ResourceDefinition = syn::parse2(quote! {
+            BadNulls {
+                attributes {
+                    id: Uuid [pk];
+                    score: i64;
+                    note: Option<String>;
+                }
+                relationships {
+                    has_many items: Item [fk: parent_id];
+                }
+                aggregates {
+                    bad_agg: Option<i64> = count(items, filter: tag == null);
+                }
+                actions {
+                    update bad_atomic {
+                        change atomic_update(score, if(note == null, 0, score));
+                    }
+                }
+            }
+        })
+        .unwrap();
+        let errors = validate(&mut def);
+        let null_errs: Vec<String> = errors
+            .iter()
+            .map(ToString::to_string)
+            .filter(|msg| msg.contains("is_nil"))
+            .collect();
+        assert_eq!(
+            null_errs.len(),
+            2,
+            "expected literal-null errors for both aggregate filter and atomic_update, got {errors:?}"
+        );
     }
 }

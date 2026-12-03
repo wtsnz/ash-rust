@@ -19,7 +19,7 @@ pub use bind::{
 pub use eval::{EvalContext, EvalHost, RecordHost, SnapshotHost, compare_expr_values, eval_expr};
 pub use source::{ExprSource, StaticExpr};
 pub use template::{FillReport, TemplateEnv, fill_template};
-pub use typecheck::{synth_type, typecheck_expr};
+pub use typecheck::{promote_numeric_types, synth_type, typecheck_expr, unify_branch_types};
 
 use crate::error::{Error, Result};
 use crate::resource::{AttrType, ResourceDef};
@@ -195,6 +195,7 @@ pub fn apply_named_with_args(
                 callback(&inputs)?
             }
             CalculationSource::Expr(src) => {
+                check_literal_null_eq(&src.get().expr)?;
                 // Ensure any referenced sibling calculations are available on the row.
                 for dep in &dependencies {
                     if resource.calculation(dep).is_some() && !row.contains_key(dep) {

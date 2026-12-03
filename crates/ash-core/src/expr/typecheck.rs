@@ -41,6 +41,17 @@ fn is_string_backed(ty: AttrType) -> bool {
     )
 }
 
+/// Numeric promotion order matching Postgres and Ash:
+/// `int` + `decimal` -> `decimal`; `int` or `decimal` + `float` -> `float`.
+pub fn promote_numeric_types(a: Option<AttrType>, b: Option<AttrType>) -> Option<AttrType> {
+    match (a, b) {
+        (Some(AttrType::Float), _) | (_, Some(AttrType::Float)) => Some(AttrType::Float),
+        (Some(AttrType::Decimal), _) | (_, Some(AttrType::Decimal)) => Some(AttrType::Decimal),
+        (Some(AttrType::Integer), _) | (_, Some(AttrType::Integer)) => Some(AttrType::Integer),
+        _ => None,
+    }
+}
+
 fn promote_numeric(a: Option<AttrType>, b: Option<AttrType>, op: &str) -> Result<Option<AttrType>> {
     if let Some(ta) = a
         && !is_numeric(ta)
@@ -60,11 +71,59 @@ fn promote_numeric(a: Option<AttrType>, b: Option<AttrType>, op: &str) -> Result
             got: tb.name().into(),
         });
     }
-    Ok(match (a, b) {
-        (Some(AttrType::Decimal), _) | (_, Some(AttrType::Decimal)) => Some(AttrType::Decimal),
-        (Some(AttrType::Float), _) | (_, Some(AttrType::Float)) => Some(AttrType::Float),
-        (Some(AttrType::Integer), _) | (_, Some(AttrType::Integer)) => Some(AttrType::Integer),
-        _ => None,
+    Ok(promote_numeric_types(a, b))
+}
+
+/// Unifies two expression branch types (for `coalesce`, `if`, and binary comparisons),
+/// preferring concrete non-literal types over weak string literals, promoting mixed numeric
+/// types (`Float > Decimal > Integer`), preserving `CiString`, and rejecting incompatible pairs.
+pub fn unify_branch_types(
+    a_expr: &Expr,
+    a_ty: Option<AttrType>,
+    b_expr: &Expr,
+    b_ty: Option<AttrType>,
+    field: &str,
+) -> Result<Option<AttrType>> {
+    if !types_compatible(a_expr, a_ty, b_expr, b_ty) {
+        return Err(Error::TypeMismatch {
+            field: field.into(),
+            expected: a_ty.map_or("any", AttrType::name).into(),
+            got: b_ty.map_or("any", AttrType::name).into(),
+        });
+    }
+    Ok(match (a_ty, b_ty) {
+        (None, other) | (other, None) => other,
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(a), Some(b)) if is_numeric(a) && is_numeric(b) => {
+            promote_numeric_types(Some(a), Some(b))
+        }
+        (Some(AttrType::CiString), Some(b)) | (Some(b), Some(AttrType::CiString)) if is_text(b) => {
+            Some(AttrType::CiString)
+        }
+        (Some(AttrType::String), Some(b))
+            if matches!(a_expr, Expr::Lit(Value::String(_))) && is_string_backed(b) =>
+        {
+            Some(b)
+        }
+        (Some(a), Some(AttrType::String))
+            if matches!(b_expr, Expr::Lit(Value::String(_))) && is_string_backed(a) =>
+        {
+            Some(a)
+        }
+        (
+            Some(AttrType::UtcDatetime { precision: p1 }),
+            Some(AttrType::UtcDatetime { precision: p2 }),
+        ) => {
+            use crate::types::TimePrecision;
+            let best = match (p1, p2) {
+                (TimePrecision::Microsecond, _) | (_, TimePrecision::Microsecond) => {
+                    TimePrecision::Microsecond
+                }
+                _ => TimePrecision::Second,
+            };
+            Some(AttrType::UtcDatetime { precision: best })
+        }
+        (Some(a), Some(_)) => Some(a),
     })
 }
 
@@ -333,7 +392,40 @@ pub fn synth_type(resource: &ResourceDef, expr: &Expr) -> Result<Option<AttrType
                 .map(|a| synth_type(resource, a))
                 .collect::<Result<Vec<_>>>()?;
             match func {
-                BuiltinFn::Coalesce => Ok(arg_types.into_iter().flatten().next()),
+                BuiltinFn::Coalesce => {
+                    let mut acc_expr: Option<&Expr> = None;
+                    let mut acc_ty: Option<AttrType> = None;
+                    for (arg, ty) in args.iter().zip(arg_types.into_iter()) {
+                        let Some(ty) = ty else {
+                            continue;
+                        };
+                        match acc_expr {
+                            None => {
+                                acc_expr = Some(arg);
+                                acc_ty = Some(ty);
+                            }
+                            Some(prev_expr) => {
+                                let unified = unify_branch_types(
+                                    prev_expr,
+                                    acc_ty,
+                                    arg,
+                                    Some(ty),
+                                    "coalesce",
+                                )?;
+                                // Once a non-literal concrete type is chosen, mark `acc_expr`
+                                // as that non-literal expression so later weak string literals
+                                // cannot override it.
+                                if unified == Some(ty)
+                                    && !matches!(arg, Expr::Lit(Value::String(_)))
+                                {
+                                    acc_expr = Some(arg);
+                                }
+                                acc_ty = unified;
+                            }
+                        }
+                    }
+                    Ok(acc_ty)
+                }
                 BuiltinFn::Lower | BuiltinFn::Upper | BuiltinFn::Trim => {
                     if let Some(Some(t)) = arg_types.first() {
                         if !is_text(*t) {
@@ -424,14 +516,7 @@ pub fn synth_type(resource: &ResourceDef, expr: &Expr) -> Result<Option<AttrType
             }
             let tt = synth_type(resource, then_expr)?;
             let et = synth_type(resource, else_expr)?;
-            if !types_compatible(then_expr, tt, else_expr, et) {
-                return Err(Error::TypeMismatch {
-                    field: "if".into(),
-                    expected: tt.map_or("any", AttrType::name).into(),
-                    got: et.map_or("any", AttrType::name).into(),
-                });
-            }
-            Ok(tt.or(et))
+            unify_branch_types(then_expr, tt, else_expr, et, "if")
         }
         Expr::Exists { path, predicate } => {
             if path.len() == 1

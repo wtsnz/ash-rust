@@ -96,8 +96,8 @@ pub use expr::{
     ExprSource, FillReport, KeysetExpr, PlanNode, ProjectedExpr, RecordHost, SnapshotHost,
     StaticExpr, Template, TemplateEnv, Traversal, TrustLevel, UnaryOp, apply_named,
     apply_named_with_args, bind_and_type, bind_expr, bind_filled_and_type, bind_filled_expr,
-    check_literal_null_eq, compare_expr_values, eval_expr, fill_template, synth_type,
-    typecheck_expr,
+    check_literal_null_eq, compare_expr_values, eval_expr, fill_template, promote_numeric_types,
+    synth_type, typecheck_expr, unify_branch_types,
 };
 pub use extension::ResourceExtension;
 pub use filter::{Filter, all_of, any_of, in_list, like_matches, text_matches};

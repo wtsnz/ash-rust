@@ -578,3 +578,46 @@ fn capability_gaps_report_unsupported_plan_node() {
         Err(Error::TypeMismatch { .. })
     ));
 }
+
+#[test]
+fn literal_null_eq_rejected_in_named_calc_and_atomic_pipeline() {
+    use crate::FieldMap;
+    use crate::action::{ActionDef, Change};
+    use crate::expr::{CalculationDef, ExprSource, apply_named_with_args};
+
+    fn bad_null_expr() -> Expr {
+        Expr::field("title").eq(Expr::null())
+    }
+    fn bad_atomic_expr() -> Expr {
+        Expr::if_else(
+            Expr::field("title").eq(Expr::null()),
+            Expr::lit(0i64),
+            Expr::field("count"),
+        )
+    }
+
+    static CALCS: &[CalculationDef] = &[CalculationDef::from_expr(
+        "bad_calc",
+        AttrType::Boolean,
+        bad_null_expr,
+    )];
+    static CHANGES: &[Change] = &[Change::AtomicUpdate {
+        field: "count",
+        expr: ExprSource::dynamic(bad_atomic_expr),
+    }];
+    static ACTIONS: &[ActionDef] = &[ActionDef::update("bad_update").changes(CHANGES)];
+    static RES: ResourceDef = ResourceDef {
+        calculations: CALCS,
+        actions: ACTIONS,
+        ..SAMPLE_RES
+    };
+
+    let mut row = fields! { "title" => "hi", "count" => 1i64 };
+    assert!(matches!(
+        apply_named_with_args(&RES, &mut row, "bad_calc", &FieldMap::new()),
+        Err(Error::Invalid(ref msg)) if msg.contains("is_nil")
+    ));
+
+    let res = crate::pipeline::apply_changes(&RES, &mut row, &ACTIONS[0], None, &FieldMap::new());
+    assert!(matches!(res, Err(Error::Invalid(ref msg)) if msg.contains("is_nil")));
+}

@@ -246,6 +246,7 @@ pub fn apply_changes_with_context(
             // The lock version moves as the update is prepared; it's checked as it's written.
             Change::ManageRelationship { .. } | Change::OptimisticLock { .. } => {}
             Change::AtomicUpdate { field, expr } => {
+                crate::expr::check_literal_null_eq(&expr.get().expr)?;
                 let atomic_update = crate::atomic::AtomicUpdate::default();
                 let env = crate::expr::TemplateEnv::empty()
                     .with_actor(actor)
