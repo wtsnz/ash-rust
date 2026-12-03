@@ -226,15 +226,28 @@ impl<R: Resource> AuthStrategy<R> {
         Ok(())
     }
 
-    async fn live_subject<D: DataLayer>(&self, ctx: &Context<D>, claims: &Claims) -> Result<R> {
+    /// Verify the token's tenant, resource namespace and signed subject key type before
+    /// touching persisted session or subject state.
+    fn verify_claims_namespace<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+        claims: &Claims,
+    ) -> Result<ActorId> {
         ctx.access()
             .require_tenant_match(claims.tenant.as_deref())?;
         if claims.resource != self.resource_def.name {
             return Err(AuthError::InvalidToken("wrong resource".into()));
         }
-        let user = self
-            .get_user_by_id(ctx, claims.subject(self.pk()?.ty)?)
-            .await?;
+        claims.subject(self.pk()?.ty)
+    }
+
+    async fn live_subject<D: DataLayer>(
+        &self,
+        ctx: &Context<D>,
+        claims: &Claims,
+        subject: ActorId,
+    ) -> Result<R> {
+        let user = self.get_user_by_id(ctx, subject).await?;
         if claims.credential_version != self.version(&user)? {
             return Err(AuthError::TokenRevoked);
         }
@@ -249,8 +262,9 @@ impl<R: Resource> AuthStrategy<R> {
         token: &str,
     ) -> Result<crate::BoundIdentity> {
         let claims = self.jwt()?.verify_token_with_purpose(token, "access")?;
+        let subject = self.verify_claims_namespace(ctx, &claims)?;
         ctx.required_transaction(|tx| async move {
-            let user = self.live_subject(&tx, &claims).await?;
+            let user = self.live_subject(&tx, &claims, subject).await?;
             if self
                 .token_store(&tx)
                 .get_valid_token(&claims)
@@ -390,11 +404,10 @@ impl<R: Resource> AuthStrategy<R> {
         token: &str,
     ) -> Result<(R, TokenPair)> {
         let claims = self.jwt()?.verify_token_with_purpose(token, "refresh")?;
-        ctx.access()
-            .require_tenant_match(claims.tenant.as_deref())?;
+        let subject = self.verify_claims_namespace(ctx, &claims)?;
         ctx.required_transaction(|tx| async move {
             self.token_store(&tx).consume(&claims).await?;
-            let user = self.live_subject(&tx, &claims).await?;
+            let user = self.live_subject(&tx, &claims, subject).await?;
             let pair = self.signed_pair(&tx, &user)?;
             self.persist_pair(&tx, &pair).await?;
             Ok((user, pair))
@@ -407,6 +420,7 @@ impl<R: Resource> AuthStrategy<R> {
     /// authorizes revoking only that token. Repeated revocation is idempotent.
     pub async fn revoke_token<D: DataLayer>(&self, ctx: &Context<D>, token: &str) -> Result<()> {
         let claims = self.jwt()?.verify_token(token)?;
+        self.verify_claims_namespace(ctx, &claims)?;
         self.token_store(ctx).revoke_token(&claims).await
     }
 
@@ -558,16 +572,14 @@ impl<R: Resource> AuthStrategy<R> {
         let claims = self
             .jwt()?
             .verify_token_with_purpose(token, "password_reset")?;
-        ctx.access()
-            .require_tenant_match(claims.tenant.as_deref())?;
+        let subject = self.verify_claims_namespace(ctx, &claims)?;
         let hash = self.hash_new_password(password, confirmation)?;
         let pass_cfg = self.password_config()?;
         ctx.required_transaction(|tx| async move {
             self.token_store(&tx).consume(&claims).await?;
-            self.live_subject(&tx, &claims).await?;
+            self.live_subject(&tx, &claims, subject.clone()).await?;
             let changes =
                 FieldMap::from([(pass_cfg.hashed_password_field.into(), Value::String(hash))]);
-            let subject = claims.subject(self.pk()?.ty)?;
             let filter = self.pk_filter(&subject)?
                 & Filter::eq("credential_version", claims.credential_version);
             let mut rows = tx
