@@ -1458,14 +1458,16 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                 .await
                 .map_err(|e| self.failure(e))?;
         }
-        self.render_loaded(ctx, resource, &rows, selection).await
+        let row_refs: Vec<&ash_core::View> = rows.iter().collect();
+        self.render_loaded(ctx, resource, &row_refs, selection)
+            .await
     }
 
     fn render_loaded<'a>(
         &'a self,
         ctx: &'a Context<D>,
         resource: &'static ResourceDef,
-        rows: &'a [ash_core::View],
+        rows: &'a [&'a ash_core::View],
         selection: &'a Selection,
     ) -> BoxFuture<'a, Result<Vec<Json>, Failure>> {
         Box::pin(async move {
@@ -1498,17 +1500,17 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                 let values: Vec<Json> = match &nested.page {
                     None => {
                         let mut sizes: Vec<usize> = Vec::with_capacity(rows.len());
-                        let mut flat: Vec<ash_core::View> = Vec::new();
+                        let mut flat: Vec<&ash_core::View> = Vec::new();
                         for row in rows {
                             let before = flat.len();
                             match row.nested(rel_name) {
                                 Some(ash_core::PresentedValue::Record(view)) => {
-                                    flat.push(view.clone());
+                                    flat.push(view);
                                 }
                                 Some(ash_core::PresentedValue::Array(items)) => {
                                     for item in items {
                                         if let ash_core::PresentedValue::Record(view) = item {
-                                            flat.push(view.clone());
+                                            flat.push(view);
                                         }
                                     }
                                 }
