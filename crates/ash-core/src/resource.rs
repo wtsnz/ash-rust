@@ -934,6 +934,31 @@ impl RelationshipDef {
     }
 }
 
+/// A presented record together with any nested relationships loaded under it.
+///
+/// Passed to [`Resource::attach`] so typed records materialize and attach
+/// arbitrarily deep relationship trees recursively via [`Resource::from_loaded`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoadedRow {
+    pub fields: FieldMap,
+    pub related: Vec<(String, Vec<LoadedRow>)>,
+}
+
+impl LoadedRow {
+    pub fn new(fields: FieldMap) -> Self {
+        Self {
+            fields,
+            related: Vec::new(),
+        }
+    }
+}
+
+impl From<FieldMap> for LoadedRow {
+    fn from(fields: FieldMap) -> Self {
+        Self::new(fields)
+    }
+}
+
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an Ash resource",
     label = "not an Ash resource",
@@ -955,11 +980,27 @@ pub trait Resource: Sized + Clone + Send + Sync + 'static {
     fn to_fields(&self) -> FieldMap;
     fn from_fields(fields: &FieldMap) -> Result<Self>;
 
-    fn attach(&mut self, name: &str, _related: Vec<FieldMap>) -> Result<()> {
+    fn attach(&mut self, name: &str, _related: Vec<LoadedRow>) -> Result<()> {
         Err(Error::Invalid(format!(
             "unknown relationship `{name}` on {}",
             Self::DEF.name
         )))
+    }
+
+    /// Materializes a typed record from a presented [`LoadedRow`] and recursively
+    /// attaches every nested relationship loaded under it.
+    fn from_loaded(row: LoadedRow) -> Result<Self> {
+        let mut record = Self::from_fields(&row.fields)?;
+        for (name, children) in row.related {
+            record.attach(&name, children)?;
+        }
+        Ok(record)
+    }
+
+    /// Merges newly loaded calculations and aggregates into an existing record,
+    /// leaving untouched fields and already-loaded relationships intact.
+    fn merge_loaded_fields(&mut self, _fields: &FieldMap) -> Result<()> {
+        Ok(())
     }
 
     /// Runs the generic action `action` with `input`, its arguments by name, as its own
@@ -1017,6 +1058,26 @@ pub trait ResourceExt: Resource {
             crate::engine::destroy_existing::<Self, D>(ctx, primary_destroy.name, self.clone())
                 .await
         })
+    }
+
+    /// Loads calculations, aggregates, and nested relationships onto already-fetched
+    /// records, matching `Ash.load/3`.
+    fn load_on<'a, D: DataLayer>(
+        ctx: &'a Context<D>,
+        records: Vec<Self>,
+        plan: crate::engine::Load<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Self>>> + Send + 'a>> {
+        Box::pin(async move { crate::engine::load_on(ctx, records, plan).await })
+    }
+
+    /// Loads calculations, aggregates, and nested relationships onto this record,
+    /// matching `Ash.load/3` on a single struct.
+    fn load_with<'a, D: DataLayer>(
+        self,
+        ctx: &'a Context<D>,
+        plan: crate::engine::Load<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<Self>> + Send + 'a>> {
+        Box::pin(async move { crate::engine::load_one_on(ctx, self, plan).await })
     }
 }
 
