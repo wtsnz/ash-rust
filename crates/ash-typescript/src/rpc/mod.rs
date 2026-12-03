@@ -984,7 +984,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                 .collect()
         };
         let filter = match given.filter(|value| !value.is_null()) {
-            None if identities.is_empty() => Filter::True,
+            None if identities.is_empty() => Filter::true_(),
             None => {
                 return Err(Failure::missing_identity(
                     expected(),

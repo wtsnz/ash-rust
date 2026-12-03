@@ -20,10 +20,10 @@ static TICKET_ATTRS: &[AttributeDef] = &[
     AttributeDef::optional("secret_notes", AttrType::String),
 ];
 
-static TICKET_CALCS: &[CalculationDef] = &[CalculationDef::new(
+static TICKET_CALCS: &[CalculationDef] = &[CalculationDef::from_expr(
     "upper_title",
     AttrType::String,
-    Expr::Upper(&Expr::Field("title")),
+    || Expr::field("title").upper(),
 )];
 
 static TICKET_FIELD_POLICIES: &[FieldPolicyDef] = &[FieldPolicyDef {

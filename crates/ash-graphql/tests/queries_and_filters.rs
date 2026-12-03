@@ -40,7 +40,7 @@ static TICKET_BY_STATUS_ACTION: ActionDef = ActionDef::read("by_status")
         ash_core::TrustedExpr::Filter(if let Some(Value::String(s)) = args.get("status") {
             Filter::eq("status", Value::String(s.clone()))
         } else {
-            Filter::True
+            Filter::true_()
         })
     })]);
 

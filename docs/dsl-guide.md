@@ -377,13 +377,24 @@ has_many tasks: Task [fk: [tenant_id, project_code], references: [tenant_id, cod
 calculations {
     title_length: Option<i64> = string_length(title);
     total: i64 = price * quantity;
-    discounted(discount: i64): i64 = price - arg(discount);
+    discounted(discount: i64): i64 = price - ^arg(discount);
+    full_label: String = string_join([first_name, last_name], " ");
 }
 ```
 
 `string_length(title)` is a compile error if `title` is not a string. The struct field is always `Option<inner>`: declaring `i64` or `Option<i64>` both yield `Option<i64>` on the resource.
 
-Calculation arguments use `(name: Type)` after the calculation name and `arg(name)` in the expression. Load them with `query.calc_with_args(Item::discounted, args)`.
+Calculation arguments use `(name: Type)` after the calculation name and `^arg(name)` in the expression (bare `arg(name)` is kept as a deprecated alias). Load them with `query.calc_with_args(Item::discounted, args)`.
+
+All expression contexts — `calculations`, `aggregates` (`filter:`), `prepare filter(...)`, `change atomic_update(...)`, policy `expr(...)`, and the standalone `expr!(...)` macro — share the same unified `ash_core::Expr` grammar and semantics:
+
+- **Templates**: `^actor(id)` / `^actor(attr)` (missing actor attribute fills to `null`; in policies, a missing actor short-circuits to `false`), `^arg(name)`, `^context(key)`, `^tenant`, `^atomic_ref(field)`.
+- **Time functions**: `now()` and `today()` are anchored once at template-fill time so repeated calls within one expression see the same instant.
+- **Operators**: arithmetic (`+`, `-`, `*`, `/`, `rem`, unary `-`; `+` is numeric-only, `/` and `rem` by zero yield `null`), string concatenation (`<>`, strict null propagation), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `has`, `is_distinct_from`, `is_not_distinct_from`), boolean logic (`&&`/`and`, `||`/`or`, `!`/`not`).
+- **Built-in functions**: `is_nil`, `coalesce`, `if(cond, then, else)` / `if_else`, `lower` / `string_downcase`, `upper` / `string_upcase`, `trim` / `string_trim` (strips all whitespace on Memory, SQLite, and Postgres), `string_length`, `length` (character count for strings, element count for arrays), `concat` (null-propagating), `string_join([a, b], sep)` (null-skipping), `contains`, `starts_with` / `string_starts_with`, `ends_with` / `string_ends_with`, `like`, `ilike`, `type(expr, Type)`, `exists(rel, predicate)`.
+- **Null equality rule**: `==` and `!=` use strict SQL three-valued logic (`null == null` is `null`), and a *literal* `null` operand to `==`/`!=` is rejected at compile/bind time with an error pointing to `is_nil(...)` (use `is_nil(field)` / `!is_nil(field)`, or `is_distinct_from` / `is_not_distinct_from` for null-safe equality).
+- **Deliberate departures from Elixir Ash**: `true || null` evaluates to `true` (SQL Kleene three-valued logic), and `contains(null, _)` evaluates to `null` (strict null propagation).
+- **Custom calculations**: `custom(callback)` must be the top-level calculation body (moving off `Expr` onto `CalculationSource`). Nested `custom(...)` inside an expression is rejected at parse time; define a separate custom calculation and reference it by name instead.
 
 Trusted SQL calculations use `fragment(PATH_TO_CONST_SQL_FRAGMENT)`. Field parts
 supply their dependency list, so hidden inputs hide the result unless it declares
@@ -393,8 +404,7 @@ fragment calculation with the usual `prepare sort(calculation, desc);`. See
 [Trusted data-layer nodes](trusted-data-layer-nodes.md) for bound parameters,
 backend tags, locks, distinct reads and a full-text search example.
 
-
-Built-ins: `string_length`, `length`, `concat`, `coalesce`, `lower`, `upper`, `if_else`, `custom`, arithmetic, comparisons, and `null`. Quoted `"string_length(title)"` is an error.
+Quoted `"string_length(title)"` is an error.
 
 ### Aggregates
 
@@ -407,9 +417,11 @@ Built-ins: `string_length`, `length`, `concat`, `coalesce`, `lower`, `upper`, `i
 aggregates {
     tag_count: Option<i64> = count(tags);
     has_comments: Option<bool> = exists(comments);
-    open_ticket_count: Option<i64> = count(tickets, filter: status == "open");
+    open_ticket_count: Option<i64> = count(tickets, filter: status == "open" && priority >= 2);
 }
 ```
+
+Aggregate `filter:` accepts any unified `Expr` over the destination resource (not just single-field equality).
 
 ---
 
@@ -491,7 +503,7 @@ let ticket = Ticket::intake(&ctx)
 
 ### Policies
 
-Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names, and compare the field with the actor's id (a UUID, integer or string key) as the field's type. Only UUID, integer and string fields hold a key: a `CiString`, `Date` or other type never matches, and a `forbid_if` on one fails closed. A `belongs_to` foreign key or the resource's own primary key also requires the actor's principal resource, so two actor resources with the same key don't match each other. An actor built with `Actor::new` alone has no principal resource and compares by key only, as does a plain scalar column that is neither a `belongs_to` foreign key nor the primary key. An actor with another type of key relates to nothing. `is_nil` and `eq` complete attributes and type-check the comparison value.
+Every check ends with `;`. `policy action(name)` is go-to-definition on the action. `actor_eq` / `actor_attribute_equals` require an `actor { field: Type; }` block on the resource. `relates_to` / `relates_to_actor` complete relationship or attribute names, and compare the field with the actor's id (a UUID, integer or string key) as the field's type. Only UUID, integer and string fields hold a key: a `CiString`, `Date` or other type never matches, and a `forbid_if` on one fails closed. A `belongs_to` foreign key or the resource's own primary key also requires the actor's principal resource, so two actor resources with the same key don't match each other. An actor built with `Actor::new` alone has no principal resource and compares by key only, as does a plain scalar column that is neither a `belongs_to` foreign key nor the primary key. An actor with another type of key relates to nothing. `expr(...)` accepts any unified Ash expression (including `^actor(...)`, `^tenant`, boolean logic, comparisons, and functions); `is_nil(field)` and `eq(field, value)` remain as DSL sugar desugaring directly to `Check::Expr(...)`. When an `expr(...)` check references `^actor(...)` and no actor is present, it short-circuits to `false`; when an actor is present but lacks the referenced attribute, that attribute fills to `null` and evaluates under strict three-valued logic.
 
 Policy evaluation follows Elixir Ash:
 
@@ -878,3 +890,132 @@ Field names beginning with `__ash_` are reserved for internal query values.
 it does not search for a visible operand. `count` and `exists` still count or test
 row-authorized records. See [Derived values](scoped-access.md#derived-values) for
 client comparisons, system scopes and the custom calculation contract.
+
+---
+
+## Upgrade Guide: Unified `Expr` (Breaking Changes)
+
+The five separate expression representations (`expr::Expr`, `Filter` enum variants,
+`AtomicExpr`, `AggregateFilter`, and `Check::IsNil`/`Check::Eq`) have been replaced
+by one owned `ash_core::Expr` AST, one unified evaluator (`ash_core::eval_expr`), and
+one unified SQL compiler (`ash_sql::QueryCompiler::compile_expr_scoped`).
+
+### 1. `CalculationDef` and `Expr` (owned AST & `CalculationSource`)
+
+Custom calculations moved off `Expr` onto `CalculationSource::{Expr, Custom}` and
+nested `custom(...)` inside expressions is now rejected at parse time (reference a
+named custom calculation instead). Hand-built calculations use `CalculationDef::from_expr`
+or `CalculationDef::custom`:
+
+```rust,ignore
+// Before
+static CALCS: &[CalculationDef] = &[
+    CalculationDef::new("len", AttrType::Integer, Expr::StringLength("subject")),
+    CalculationDef::new("shout", AttrType::String, Expr::Custom(shout)).dependencies(&["label"]),
+];
+if calc.expr.is_custom() { /* ... */ }
+let v = ash_core::eval(&expr, &fields)?;
+
+// After
+static CALCS: &[CalculationDef] = &[
+    CalculationDef::from_expr("len", AttrType::Integer, || Expr::field("subject").string_length()),
+    CalculationDef::custom("shout", AttrType::String, shout).dependencies(&["label"]),
+];
+if calc.is_custom() { /* ... */ }
+let v = expr.eval_local(&MyResource::DEF, &fields)?; // or ash_core::eval_expr(&expr, &ctx)
+```
+
+### 2. `Filter` newtype (`Filter::true_()` / `Filter::false_()` / `impl Into<Filter>`)
+
+`Filter` is now `pub struct Filter(Expr)`. Existing fluent constructors (`Filter::eq`,
+`Filter::and`, `&`, `|`, `!`, etc.) are unchanged, and `Query::filter` now accepts any
+`impl Into<Filter>` (including `Expr` / `expr!(...)`).
+
+```rust,ignore
+// Before
+let f = Filter::True;
+let g = Filter::And(vec![Filter::Eq("id".into(), id.into()), Filter::IsNil("deleted_at".into())]);
+let h = Filter::In("id".into(), ids);
+let c = Filter::Client(Box::new(client_expr));
+let matched = filter.eval(&fields);
+
+// After
+let f = Filter::true_();
+let g = Filter::and([Filter::eq("id", id), Filter::is_nil("deleted_at")]);
+let h = Filter::in_list("id", ids);
+let c = client_expr.into_filter();
+let matched = filter.matches_on(&MyResource::DEF, &fields); // or ash_core::eval_expr
+```
+
+### 3. `AtomicExpr` deleted
+
+`AtomicExpr` is removed; `AtomicUpdate`, `AtomicCondition`, `Atomic::Atomic`, and
+`AtomicContext::value_of` all use `Expr` directly, and `AtomicUpdate::apply` takes
+`&dyn EvalHost` (such as `&ash_core::RecordHost`).
+
+```rust,ignore
+// Before
+Atomic::Atomic {
+    set: vec![("count".into(), AtomicExpr::Add(Box::new(AtomicExpr::field("count")), Box::new(AtomicExpr::value(1i64))))],
+    conditions: vec![AtomicCondition::new(
+        AtomicExpr::DistinctFrom(Box::new(AtomicExpr::field("status")), Box::new(AtomicExpr::value("open"))),
+        vec!["status".into()],
+        on_err,
+    )],
+}
+
+// After
+Atomic::Atomic {
+    set: vec![("count".into(), Expr::field("count").add(Expr::lit(1i64)))],
+    conditions: vec![AtomicCondition::new(
+        Expr::field("status").is_distinct_from(Expr::lit("open")),
+        vec!["status".into()],
+        on_err,
+    )],
+}
+```
+
+### 4. `AggregateFilter` deleted
+
+`AggregateFilter` is removed; `AggregateDef::count_where` / `exists_where` / `first_where` / `sum_where`
+take `ExprSource`, and DSL `filter:` accepts arbitrary expressions.
+
+```rust,ignore
+// Before
+AggregateDef::count_where("open_count", "tickets", AggregateFilter::Eq("status", ConstValue::Str("open")))
+
+// After
+AggregateDef::count_where(
+    "open_count",
+    "tickets",
+    ExprSource::Dynamic(|| Expr::field("status").eq(Expr::lit("open"))),
+)
+```
+
+### 5. `Check::IsNil` and `Check::Eq` replaced by `Check::Expr`
+
+DSL syntax `is_nil(field)` and `eq(field, value)` remains supported as sugar, while
+hand-written `PolicyDef` uses `Check::Expr`:
+
+```rust,ignore
+// Before
+PolicyEffect::AuthorizeIf(Check::Eq { field: "name", value: ConstValue::Str("public") })
+PolicyEffect::AuthorizeIf(Check::IsNil { field: "archived_at" })
+
+// After
+PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::Dynamic(|| Expr::field("name").eq(Expr::lit("public")))))
+PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::Dynamic(|| Expr::is_nil(Expr::field("archived_at")))))
+```
+
+### 6. Literal-null `==` / `!=` & Template Syntax
+
+- Comparing against a **literal** `null` with `==`/`!=` (`x == null`, `Filter::eq("x", Value::Null)`)
+  is now a compile/bind-time error pointing to `is_nil(...)`. Runtime nulls (from nullable
+  columns, missing `^actor(attr)`, or optional `^arg(name)`) evaluate via strict SQL 3VL.
+  Transport layers (`ash-core::input` and `ash-graphql`) explicitly map client `eq: null`
+  to `Filter::is_nil` and `notEq: null` to `!Filter::is_nil`.
+- Template references use `^actor(...)`, `^arg(...)`, `^context(...)`, `^tenant`, and
+  `^atomic_ref(...)`. Bare `arg(...)` remains accepted as a deprecated alias.
+- `ash_sql` removes `compile_filter_node`, `compile_aggregate_filter`, and
+  `compile_atomic_expr` in favor of `QueryCompiler::compile_expr_scoped` (keeping
+  `compile_expr`, `compile_filter`, and `compile_filter_scoped` as thin entrypoints).

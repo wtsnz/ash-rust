@@ -189,7 +189,7 @@ resource! {
                         .await?;
                     let staff = Filter::in_list("role", vec![Value::from("agent"), Value::from("admin")]);
                     let agent = Agent::query(ctx)
-                        .filter(Filter::And(vec![Filter::eq("active", true), staff]))
+                        .filter(Filter::and(vec![Filter::eq("active", true), staff]))
                         .load_aggregate(Agent::open_assigned)
                         .sort(Agent::open_assigned)
                         .sort(Agent::name)

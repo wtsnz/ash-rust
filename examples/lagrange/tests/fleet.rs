@@ -51,7 +51,7 @@ async fn crew_sign_in<D: FleetDb>(h: Harness<D>) {
         .access()
         .credentials(
             &h.app.runtime().credential_reads::<CrewMember>(),
-            ash_core::Filter::Eq("id".into(), hired.id.into()),
+            ash_core::Filter::eq("id", hired.id),
             1,
         )
         .await
