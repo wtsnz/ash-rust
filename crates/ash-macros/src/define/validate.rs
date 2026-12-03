@@ -394,6 +394,40 @@ fn require_stringy_calc_field(
     }
 }
 
+fn is_vec_type(ty: &Type) -> bool {
+    let inner = option_inner(ty).unwrap_or(ty);
+    matches!(
+        inner,
+        Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Vec")
+    )
+}
+
+fn require_string_or_vec_calc_expr(
+    expr: &ExprSpec,
+    op: &str,
+    def: &ResourceDefinition,
+    args: &[ArgumentSpec],
+    errors: &mut Vec<Error>,
+) {
+    let field = match expr {
+        ExprSpec::Ref { path, field } if path.is_empty() => field,
+        ExprSpec::Arg { name, .. } => name,
+        _ => return,
+    };
+    if let Some(ty) = calc_operand_ty(field, def, args)
+        && !is_string_type(ty)
+        && !is_vec_type(ty)
+    {
+        errors.push(Error::new_spanned(
+            field,
+            format!(
+                "`{op}({field})` requires a string or list field, but `{field}` has type '{}'",
+                type_label(ty)
+            ),
+        ));
+    }
+}
+
 fn require_stringy_calc_expr(
     expr: &ExprSpec,
     op: &str,
@@ -490,7 +524,7 @@ fn validate_calc_expr(
                 }
                 BuiltinFnSpec::Length => {
                     if let Some(first) = call_args.first() {
-                        require_stringy_calc_expr(first, "length", def, args, errors);
+                        require_string_or_vec_calc_expr(first, "length", def, args, errors);
                     }
                 }
                 _ => {}

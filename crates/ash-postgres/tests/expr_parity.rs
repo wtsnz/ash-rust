@@ -1,0 +1,1114 @@
+//! Three-way differential expression parity test suite across Memory, SQLite, and Postgres.
+//!
+//! Seeds one identical edge-case dataset into all three backends and asserts identical results
+//! across query filters, calculations (SELECT/WHERE/ORDER BY), policy `expr(...)` checks,
+//! field-policy-guarded client filters, compound aggregate filters, atomic updates, templates,
+//! literal-null bind-time errors, and capability-gap errors.
+
+use ash_core::{
+    Actor, CiString, ClientExpr, CompiledQuery, DataLayer, Date, Decimal, Error, Expr, ExprRef,
+    FieldMap, Filter, Float, FragmentPart, Resource, Runtime, SqlFragment, TemplateEnv,
+    UtcDateTimeUsec, Value, expr, fill_template, resource,
+};
+use ash_memory::Memory;
+use ash_postgres::Postgres;
+use ash_sqlite::Sqlite;
+use uuid::Uuid;
+
+pub mod parity_child {
+    use super::*;
+
+    resource! {
+        ParityChild {
+            table "expr_parity_children";
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                item_id: Uuid;
+                active: bool;
+                weight: i64;
+                divisor: i64;
+                tag: Option<String>;
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [id, batch_id, item_id, active, weight, divisor, tag];
+                }
+                read read {
+                    primary;
+                }
+                update seed_whitespace {
+                    change atomic_update(tag, "\t " <> coalesce(tag, "") <> " \n");
+                }
+            }
+        }
+    }
+}
+
+pub mod parity_item {
+    use super::parity_child::ParityChild;
+    use super::*;
+
+    resource! {
+        ParityItem {
+            table "expr_parity_items";
+
+            actor {
+                role: String;
+                tier: Option<String>;
+            }
+
+            attributes {
+                id: Uuid [pk];
+                batch_id: Uuid;
+                label: String;
+                title: String;
+                note: Option<String>;
+                email: Option<CiString>;
+                score: Option<i64>;
+                divisor: i64;
+                ratio: Option<i64>;
+                amount: Option<Decimal>;
+                rate: Option<Float>;
+                due_date: Option<Date>;
+                created_stamp: Option<UtcDateTimeUsec>;
+                tags: Option<Vec<String>>;
+                public: bool;
+                owner_id: Option<Uuid>;
+                secret_code: Option<String>;
+            }
+
+            relationships {
+                has_many children: ParityChild [fk: item_id];
+            }
+
+            calculations {
+                div_result: Option<i64> = score / divisor;
+                rem_result: Option<i64> = rem(score, divisor);
+                trimmed_note: Option<String> = trim(note);
+                note_chars: Option<i64> = string_length(note);
+                strict_concat: Option<String> = title <> ":" <> note;
+                joined_label: Option<String> = string_join([title, note], ":");
+                tags_len: Option<i64> = length(tags);
+                distinct_from_alpha: bool = is_distinct_from(note, "alpha");
+                tier_label: String = if(score >= 10, upper(title), lower(title));
+                with_caret_arg(delta: i64): Option<i64> = score + ^arg(delta);
+                with_legacy_arg(delta: i64): Option<i64> = score + arg(delta);
+            }
+
+            aggregates {
+                active_heavy_count: Option<i64> =
+                    count(children, filter: active == true && weight >= 10 && !is_nil(tag));
+                has_go_child: Option<bool> =
+                    exists(children, filter: trim(tag) == "go" && weight / divisor >= 2);
+                go_weight_sum: Option<i64> =
+                    sum(children, weight, filter: trim(tag) == "go" && active == true);
+                first_active_tag: Option<String> =
+                    first(children, tag, filter: active == true && !is_nil(tag));
+            }
+
+            policies {
+                policy action_type(create) | action_type(update) {
+                    authorize_if always;
+                }
+                policy action(read) {
+                    authorize_if expr(public == true);
+                    authorize_if expr(owner_id == ^actor(id) || ^actor(role) == "admin");
+                }
+                policy action(read_not_banned) {
+                    authorize_if expr(!( ^actor(role) == "banned" ));
+                }
+                policy action(read_vip) {
+                    authorize_if expr(^actor(tier) == "vip");
+                }
+            }
+
+            field_policies {
+                field secret_code {
+                    authorize_if actor_attribute_equals(role, "admin");
+                }
+            }
+
+            actions {
+                create create {
+                    primary;
+                    accept [
+                        id, batch_id, label, title, note, email, score, divisor, ratio,
+                        amount, rate, due_date, created_stamp, tags, public, owner_id, secret_code
+                    ];
+                }
+                read read { primary; }
+                read read_not_banned {}
+                read read_vip {}
+                update atomic_transform {
+                    argument delta: i64;
+                    change atomic_update(score, score + ^arg(delta));
+                    change atomic_update(note, trim(note));
+                    change atomic_update(ratio, ^atomic_ref(score) / divisor);
+                }
+                update seed_whitespace {
+                    change atomic_update(note, "\t\n  " <> coalesce(note, "") <> " \r\n");
+                }
+            }
+        }
+    }
+}
+
+use parity_child::ParityChild;
+use parity_item::ParityItem;
+
+const RESOURCES: &[&ash_core::ResourceDef] = &[&ParityItem::DEF, &ParityChild::DEF];
+
+#[derive(Clone, Debug)]
+struct SeedIds {
+    batch: Uuid,
+    owner: Uuid,
+    other: Uuid,
+    r_alpha: Uuid,
+    r_zero_div: Uuid,
+    r_nulls: Uuid,
+    r_unicode: Uuid,
+    r_private: Uuid,
+}
+
+async fn seed_store<D: DataLayer>(runtime: &Runtime<D>, ids: &SeedIds) {
+    let sys = runtime.system().bootstrap();
+    let d1 = Date::parse("2025-01-15").unwrap();
+    let d2 = Date::parse("2025-06-20").unwrap();
+    let t1 = UtcDateTimeUsec::parse("2025-01-15T10:00:00Z").unwrap();
+    let t2 = UtcDateTimeUsec::parse("2025-06-20T12:30:00Z").unwrap();
+
+    // Row 1: positive score, non-zero divisor, normal note, CiString email, array with items
+    ParityItem::create(&sys)
+        .id(ids.r_alpha)
+        .batch_id(ids.batch)
+        .label("alpha")
+        .title("Alpha")
+        .note(Some("alpha".to_string()))
+        .email(Some(CiString::parse("Alice@Example.COM").unwrap()))
+        .score(Some(15))
+        .divisor(4)
+        .ratio(None)
+        .amount(Some(Decimal::parse("10.50").unwrap()))
+        .rate(Some(Float::parse("1.5").unwrap()))
+        .due_date(Some(d1.clone()))
+        .created_stamp(Some(t1.clone()))
+        .tags(Some(vec!["rust".into(), "ash".into()]))
+        .public(true)
+        .owner_id(Some(ids.owner))
+        .secret_code(Some("sec-alpha".into()))
+        .await
+        .unwrap();
+
+    // Row 2: negative score, ZERO divisor, tabs/newlines whitespace note, empty tags array
+    ParityItem::create(&sys)
+        .id(ids.r_zero_div)
+        .batch_id(ids.batch)
+        .label("zero_div")
+        .title("ZeroDiv")
+        .note(Some("hello".to_string()))
+        .email(Some(CiString::parse("bob@example.com").unwrap()))
+        .score(Some(-7))
+        .divisor(0)
+        .ratio(Some(99))
+        .amount(Some(Decimal::parse("-2.50").unwrap()))
+        .rate(Some(Float::parse("0.0").unwrap()))
+        .due_date(Some(d2.clone()))
+        .created_stamp(Some(t2.clone()))
+        .tags(Some(vec![]))
+        .public(true)
+        .owner_id(Some(ids.other))
+        .secret_code(Some("sec-zero".into()))
+        .await
+        .unwrap();
+    // Apply raw tabs/newlines via atomic_update so default create string trimming doesn't strip them.
+    let seeded_zero = ParityItem::seed_whitespace(&sys, ids.r_zero_div)
+        .await
+        .unwrap();
+    assert_eq!(seeded_zero.note.as_deref(), Some("\t\n  hello \r\n"));
+
+    // Row 3: all nullable fields NULL, score = None, tags = None
+    ParityItem::create(&sys)
+        .id(ids.r_nulls)
+        .batch_id(ids.batch)
+        .label("nulls")
+        .title("Nulls")
+        .note(None)
+        .email(None)
+        .score(None)
+        .divisor(2)
+        .ratio(None)
+        .amount(None)
+        .rate(None)
+        .due_date(None)
+        .created_stamp(None)
+        .tags(None)
+        .public(true)
+        .owner_id(None)
+        .secret_code(None)
+        .await
+        .unwrap();
+
+    // Row 4: Unicode "café" (4 chars, 5 UTF-8 bytes), score = 0, Decimal 5.00
+    ParityItem::create(&sys)
+        .id(ids.r_unicode)
+        .batch_id(ids.batch)
+        .label("unicode")
+        .title("Cafe")
+        .note(Some("café".to_string()))
+        .email(Some(CiString::parse("CAROL@EXAMPLE.ORG").unwrap()))
+        .score(Some(0))
+        .divisor(3)
+        .ratio(None)
+        .amount(Some(Decimal::parse("5.00").unwrap()))
+        .rate(Some(Float::parse("-3.25").unwrap()))
+        .due_date(Some(d1))
+        .created_stamp(Some(t1))
+        .tags(Some(vec!["sql".into()]))
+        .public(true)
+        .owner_id(Some(ids.owner))
+        .secret_code(Some("sec-unicode".into()))
+        .await
+        .unwrap();
+
+    // Row 5: private row (public = false), owned by `ids.owner`, whitespace-only note
+    ParityItem::create(&sys)
+        .id(ids.r_private)
+        .batch_id(ids.batch)
+        .label("private")
+        .title("Private")
+        .note(None)
+        .email(Some(CiString::parse("priv@example.com").unwrap()))
+        .score(Some(20))
+        .divisor(5)
+        .ratio(None)
+        .amount(Some(Decimal::parse("100.00").unwrap()))
+        .rate(Some(Float::parse("2.5").unwrap()))
+        .due_date(Some(d2))
+        .created_stamp(Some(t2))
+        .tags(Some(vec!["rust".into()]))
+        .public(false)
+        .owner_id(Some(ids.owner))
+        .secret_code(Some("sec-private".into()))
+        .await
+        .unwrap();
+    let seeded_private = ParityItem::seed_whitespace(&sys, ids.r_private)
+        .await
+        .unwrap();
+    assert_eq!(seeded_private.note.as_deref(), Some("\t\n   \r\n"));
+
+    // Seed children for compound aggregate filters
+    let children = [
+        // r_alpha children: 2 active heavy with tag, 1 matching trim(tag)=="go" && weight/divisor >= 2
+        (ids.r_alpha, true, 12, 3, Some("go"), true),
+        (ids.r_alpha, true, 15, 0, Some("go"), false), // divisor=0 -> weight/0 = NULL!
+        (ids.r_alpha, true, 5, 1, Some("small"), false),
+        (ids.r_alpha, false, 20, 2, Some("go"), false),
+        (ids.r_alpha, true, 30, 1, None, false),
+        // r_unicode children: 1 active heavy with non-go tag
+        (ids.r_unicode, true, 10, 2, Some("other"), false),
+    ];
+    for (idx, (item_id, active, weight, divisor, tag, wrap_ws)) in children.into_iter().enumerate()
+    {
+        // Deterministic UUIDs ordered by idx so `first` aggregate chooses deterministically.
+        let cid = Uuid::from_u128(
+            0x0000_0001_0000_0000_0000_0000_0000_0000
+                + (ids.batch.as_u128() & 0xffff_ffff_ffff_0000)
+                + idx as u128,
+        );
+        ParityChild::create(&sys)
+            .id(cid)
+            .batch_id(ids.batch)
+            .item_id(item_id)
+            .active(active)
+            .weight(weight)
+            .divisor(divisor)
+            .tag(tag.map(str::to_string))
+            .await
+            .unwrap();
+        if wrap_ws {
+            let seeded_child = ParityChild::seed_whitespace(&sys, cid).await.unwrap();
+            assert_eq!(seeded_child.tag.as_deref(), Some("\t go \n"));
+        }
+    }
+}
+
+async fn filter_labels<D: DataLayer>(
+    runtime: &Runtime<D>,
+    batch: Uuid,
+    filter: impl Into<Filter>,
+) -> Vec<String> {
+    let sys = runtime.system().bootstrap();
+    let f = Filter::eq("batch_id", batch) & filter.into();
+    let mut labels: Vec<String> = ParityItem::query(&sys)
+        .filter(f)
+        .all()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    labels.sort();
+    labels
+}
+
+#[derive(Debug, PartialEq)]
+struct CalcSnapshot {
+    label: String,
+    div_result: Option<i64>,
+    rem_result: Option<i64>,
+    trimmed_note: Option<String>,
+    note_chars: Option<i64>,
+    strict_concat: Option<String>,
+    joined_label: Option<String>,
+    tags_len: Option<i64>,
+    distinct_from_alpha: Option<bool>,
+    tier_label: Option<String>,
+    with_caret_arg: Option<i64>,
+    with_legacy_arg: Option<i64>,
+}
+
+async fn load_calcs<D: DataLayer>(runtime: &Runtime<D>, batch: Uuid) -> Vec<CalcSnapshot> {
+    let sys = runtime.system().bootstrap();
+    let mut delta_args = FieldMap::new();
+    delta_args.insert("delta".into(), Value::Int(5));
+
+    let rows = ParityItem::query(&sys)
+        .filter(Filter::eq("batch_id", batch))
+        .calc(ParityItem::div_result)
+        .calc(ParityItem::rem_result)
+        .calc(ParityItem::trimmed_note)
+        .calc(ParityItem::note_chars)
+        .calc(ParityItem::strict_concat)
+        .calc(ParityItem::joined_label)
+        .calc(ParityItem::tags_len)
+        .calc(ParityItem::distinct_from_alpha)
+        .calc(ParityItem::tier_label)
+        .calc_with_args(ParityItem::with_caret_arg, delta_args.clone())
+        .calc_with_args(ParityItem::with_legacy_arg, delta_args)
+        .sort(ParityItem::label)
+        .all()
+        .await
+        .unwrap();
+
+    rows.into_iter()
+        .map(|r| CalcSnapshot {
+            label: r.label,
+            div_result: r.div_result,
+            rem_result: r.rem_result,
+            trimmed_note: r.trimmed_note,
+            note_chars: r.note_chars,
+            strict_concat: r.strict_concat,
+            joined_label: r.joined_label,
+            tags_len: r.tags_len,
+            distinct_from_alpha: r.distinct_from_alpha,
+            tier_label: r.tier_label,
+            with_caret_arg: r.with_caret_arg,
+            with_legacy_arg: r.with_legacy_arg,
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct AggSnapshot {
+    label: String,
+    active_heavy_count: Option<i64>,
+    has_go_child: Option<bool>,
+    go_weight_sum: Option<i64>,
+    first_active_tag: Option<String>,
+}
+
+async fn load_aggs<D: DataLayer>(runtime: &Runtime<D>, batch: Uuid) -> Vec<AggSnapshot> {
+    let sys = runtime.system().bootstrap();
+    let rows = ParityItem::query(&sys)
+        .filter(Filter::eq("batch_id", batch))
+        .aggregate(ParityItem::active_heavy_count)
+        .aggregate(ParityItem::has_go_child)
+        .aggregate(ParityItem::go_weight_sum)
+        .aggregate(ParityItem::first_active_tag)
+        .sort(ParityItem::label)
+        .all()
+        .await
+        .unwrap();
+
+    rows.into_iter()
+        .map(|r| AggSnapshot {
+            label: r.label,
+            active_heavy_count: r.active_heavy_count,
+            has_go_child: r.has_go_child,
+            go_weight_sum: r.go_weight_sum,
+            first_active_tag: r.first_active_tag,
+        })
+        .collect()
+}
+
+async fn run_policy_checks<D: DataLayer>(
+    runtime: &Runtime<D>,
+    ids: &SeedIds,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let admin = Actor::new(Uuid::new_v4())
+        .with_attr("role", "admin")
+        .with_attr("tier", "vip");
+    let owner = Actor::new(ids.owner).with_attr("role", "member"); // note: missing `tier`!
+    let other = Actor::new(ids.other).with_attr("role", "member");
+    let banned = Actor::new(Uuid::new_v4()).with_attr("role", "banned");
+
+    let batch_f = Filter::eq("batch_id", ids.batch);
+    let read_labels = |ctx: ash_core::Context<D>, action: &'static str, filter: Filter| async move {
+        let mut labels: Vec<String> = ParityItem::query(&ctx)
+            .action(action)
+            .filter(filter)
+            .all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.label)
+            .collect();
+        labels.sort();
+        labels
+    };
+
+    let anon_read = read_labels(runtime.bind(None, None), "read", batch_f.clone()).await;
+    let owner_read = read_labels(
+        runtime.bind(Some(owner.clone()), None),
+        "read",
+        batch_f.clone(),
+    )
+    .await;
+    let other_read = read_labels(runtime.bind(Some(other), None), "read", batch_f.clone()).await;
+    let admin_read = read_labels(
+        runtime.bind(Some(admin.clone()), None),
+        "read",
+        batch_f.clone(),
+    )
+    .await;
+
+    // Missing actor must short-circuit `!(^actor(role) == "banned")` to false (PR #100/#101).
+    let anon_not_banned =
+        read_labels(runtime.bind(None, None), "read_not_banned", batch_f.clone()).await;
+    let banned_not_banned = read_labels(
+        runtime.bind(Some(banned), None),
+        "read_not_banned",
+        batch_f.clone(),
+    )
+    .await;
+
+    // Missing actor attribute `tier` fills to null -> `null == "vip"` is null -> denies.
+    let owner_vip = read_labels(runtime.bind(Some(owner), None), "read_vip", batch_f).await;
+
+    (
+        anon_read,
+        owner_read,
+        other_read,
+        admin_read,
+        anon_not_banned,
+        banned_not_banned,
+        owner_vip,
+    )
+}
+
+async fn run_client_field_policy_checks<D: DataLayer>(
+    runtime: &Runtime<D>,
+    ids: &SeedIds,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let member = Actor::new(ids.owner).with_attr("role", "member");
+    let ctx = runtime.bind(Some(member), None);
+    let batch_f = Filter::eq("batch_id", ids.batch);
+
+    let run = |client: Filter| {
+        let ctx = ctx.clone();
+        let batch_f = batch_f.clone();
+        async move {
+            let mut labels: Vec<String> = ParityItem::query(&ctx)
+                .filter(batch_f & ClientExpr::new(client).into_filter())
+                .all()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.label)
+                .collect();
+            labels.sort();
+            labels
+        }
+    };
+
+    // Single-field secret filter: hidden for member -> treated as null.
+    let secret_eq = run(Filter::eq("secret_code", "sec-alpha")).await;
+    let secret_is_nil = run(Filter::is_nil("secret_code")).await;
+    // Multi-field expression referencing hidden field + visible field.
+    let multi_expr = run(Filter::from_expr(Expr::or(vec![
+        Expr::field("secret_code").eq(Expr::lit("sec-alpha")),
+        Expr::field("label").eq(Expr::lit("unicode")),
+    ])))
+    .await;
+
+    (secret_eq, secret_is_nil, multi_expr)
+}
+
+async fn assert_literal_null_errors<D: DataLayer>(runtime: &Runtime<D>, batch: Uuid) {
+    let sys = runtime.system().bootstrap();
+    for bad in [
+        Filter::eq("note", Value::Null),
+        Filter::ne("note", Value::Null),
+    ] {
+        let err = ParityItem::query(&sys)
+            .filter(Filter::eq("batch_id", batch) & bad)
+            .all()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is_nil"),
+            "literal-null eq/ne must error pointing to is_nil, got: {err}"
+        );
+    }
+}
+
+async fn assert_capability_gaps<D: DataLayer>(runtime: &Runtime<D>, batch: Uuid) {
+    let sys = runtime.system().bootstrap();
+    for (name, bad_expr) in [
+        (
+            "parent",
+            Expr::Parent(Box::new(Expr::field("label").eq(Expr::lit("alpha")))),
+        ),
+        (
+            "multi_hop_ref",
+            Expr::Ref(ExprRef {
+                path: vec!["children".into()],
+                field: "tag".into(),
+            })
+            .eq(Expr::lit("go")),
+        ),
+        (
+            "multi_hop_exists",
+            Expr::Exists {
+                path: vec!["children".into(), "nested".into()],
+                predicate: Box::new(Expr::true_()),
+            },
+        ),
+    ] {
+        let err = ParityItem::query(&sys)
+            .filter(Filter::eq("batch_id", batch) & Filter::from_expr(bad_expr))
+            .all()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::UnsupportedPlanNode { .. }),
+            "{name} should fail with UnsupportedPlanNode, got: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn expr_parity_three_way_differential() {
+    let mem = Memory::new();
+    let sqlite = Sqlite::memory().await.unwrap();
+    sqlite.install(RESOURCES).await.unwrap();
+
+    let url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/ash_test".into());
+    let pg = match Postgres::connect(&url).await {
+        Ok(pg) => {
+            pg.install(RESOURCES).await.unwrap();
+            Some(pg)
+        }
+        Err(err) => {
+            assert!(
+                std::env::var("CI").is_err(),
+                "CI must run Postgres parity tests: {err}"
+            );
+            eprintln!("PostgreSQL not reachable ({err}); running Memory vs SQLite parity only");
+            None
+        }
+    };
+
+    let mem_rt = Runtime::new(mem);
+    let sqlite_rt = Runtime::new(sqlite);
+    let pg_rt = pg.map(Runtime::new);
+
+    let ids = SeedIds {
+        batch: Uuid::new_v4(),
+        owner: Uuid::new_v4(),
+        other: Uuid::new_v4(),
+        r_alpha: Uuid::new_v4(),
+        r_zero_div: Uuid::new_v4(),
+        r_nulls: Uuid::new_v4(),
+        r_unicode: Uuid::new_v4(),
+        r_private: Uuid::new_v4(),
+    };
+
+    seed_store(&mem_rt, &ids).await;
+    seed_store(&sqlite_rt, &ids).await;
+    if let Some(ref pg_rt) = pg_rt {
+        seed_store(pg_rt, &ids).await;
+    }
+
+    // 1. Query filter parity across §4.1 truth table + §4.2 discrepancy fixes + §10 rules
+    let filter_cases: Vec<(&str, Filter)> = vec![
+        // Strict 3VL eq / ne / comparisons (rows with NULL score excluded even under NOT!)
+        ("eq_score_15", expr!(score == 15).into()),
+        ("ne_score_15", expr!(score != 15).into()),
+        ("not_eq_score_15", expr!(!(score == 15)).into()),
+        ("gt_score_0", expr!(score > 0).into()),
+        ("gte_score_0", expr!(score >= 0).into()),
+        ("lt_score_0", expr!(score < 0).into()),
+        ("lte_score_0", expr!(score <= 0).into()),
+        ("neg_unary", expr!(-score == 7).into()),
+        // Kleene 3VL (§10 #8): `true OR null = true`, `false AND null = false`, `false OR null = null`
+        (
+            "kleene_true_or_null",
+            expr!(label == "nulls" || score == 15).into(),
+        ),
+        (
+            "kleene_false_and_null",
+            expr!(!(label == "alpha" && score == 999)).into(),
+        ),
+        ("kleene_not_null_eq", expr!(!(note == "alpha")).into()),
+        // Null-safe distinct / not distinct
+        (
+            "is_distinct_from_alpha",
+            expr!(is_distinct_from(note, "alpha")).into(),
+        ),
+        (
+            "is_not_distinct_from_alpha",
+            expr!(is_not_distinct_from(note, "alpha")).into(),
+        ),
+        (
+            "is_distinct_from_null",
+            expr!(is_distinct_from(note, null)).into(),
+        ),
+        (
+            "is_not_distinct_from_null",
+            expr!(is_not_distinct_from(note, null)).into(),
+        ),
+        // is_nil / !is_nil
+        ("is_nil_note", expr!(is_nil(note)).into()),
+        ("not_is_nil_note", expr!(!is_nil(note)).into()),
+        // IN list: empty, non-empty, and with NULL element (positive and negated)
+        ("in_empty", Filter::in_list("score", Vec::<Value>::new())),
+        (
+            "not_in_empty",
+            !Filter::in_list("score", Vec::<Value>::new()),
+        ),
+        (
+            "in_list_normal",
+            Filter::in_list("score", vec![Value::Int(0), Value::Int(15)]),
+        ),
+        (
+            "not_in_list_normal",
+            !Filter::in_list("score", vec![Value::Int(0), Value::Int(15)]),
+        ),
+        (
+            "in_list_with_null",
+            Filter::in_list("score", vec![Value::Int(15), Value::Null]),
+        ),
+        (
+            "not_in_list_with_null",
+            !Filter::in_list("score", vec![Value::Int(15), Value::Null]),
+        ),
+        // Array `has` (present, absent, null array positive and negated!)
+        ("has_rust", Filter::has("tags", "rust")),
+        ("not_has_rust", !Filter::has("tags", "rust")),
+        ("has_missing", Filter::has("tags", "elixir")),
+        // Text matching + contains(null, _) = null (§10 #8) + CiString
+        ("contains_lph", Filter::contains("note", "lph")),
+        ("not_contains_lph", !Filter::contains("note", "lph")),
+        ("starts_with_al", Filter::starts_with("title", "Al")),
+        ("ends_with_fe", Filter::ends_with("title", "fe")),
+        ("like_pattern", Filter::like("title", "%a%")),
+        ("ilike_pattern", Filter::ilike("title", "%ALPHA%")),
+        (
+            "cistring_eq",
+            Filter::eq("email", CiString::parse("alice@example.com").unwrap()),
+        ),
+        (
+            "cistring_contains",
+            Filter::contains("email", "example.org"),
+        ),
+        // Unicode char_length ("café" == 4) and array length
+        (
+            "unicode_string_length",
+            expr!(string_length(note) == 4).into(),
+        ),
+        ("array_length_2", expr!(length(tags) == 2).into()),
+        ("array_length_0", expr!(length(tags) == 0).into()),
+        // All-whitespace trim (§10 #6: strips \t, \n, \r, spaces on every backend)
+        ("trim_tabs_newlines", expr!(trim(note) == "hello").into()),
+        ("trim_whitespace_only", expr!(trim(note) == "").into()),
+        // Null-propagating concat vs null-skipping string_join
+        (
+            "strict_concat_eq",
+            expr!((title <> ":" <> note) == "Alpha:alpha").into(),
+        ),
+        (
+            "strict_concat_is_nil",
+            expr!(is_nil(title <> ":" <> note)).into(),
+        ),
+        (
+            "string_join_skips_null",
+            expr!(string_join([title, note], ":") == "Nulls").into(),
+        ),
+        // Division and remainder by zero -> NULL (never error!)
+        ("div_by_zero_is_nil", expr!(is_nil(score / divisor)).into()),
+        (
+            "div_non_zero_eq",
+            expr!((score / divisor) == 3).into(), // 15 / 4 = 3
+        ),
+        (
+            "rem_by_zero_is_nil",
+            expr!(is_nil(rem(score, divisor))).into(),
+        ),
+        (
+            "rem_non_zero_eq",
+            expr!(rem(score, divisor) == 3).into(), // 15 % 4 = 3
+        ),
+        // Coalesce, if/if_else, lower, upper
+        (
+            "coalesce_note",
+            expr!(coalesce(note, "fallback") == "fallback").into(),
+        ),
+        (
+            "if_branch",
+            expr!(if(score >= 10, "hi", "lo") == "hi").into(),
+        ),
+        ("lower_eq", expr!(lower(title) == "alpha").into()),
+        ("upper_eq", expr!(upper(title) == "CAFE").into()),
+        // Decimal, Float, Date, UtcDateTimeUsec, Uuid comparisons
+        (
+            "decimal_gt",
+            Filter::gt("amount", Decimal::parse("6.00").unwrap()),
+        ),
+        (
+            "decimal_eq_scale",
+            Filter::eq("amount", Decimal::parse("5.00").unwrap()),
+        ),
+        ("float_lt", Filter::lt("rate", Float::parse("0.0").unwrap())),
+        (
+            "date_gte",
+            Filter::gte("due_date", Date::parse("2025-06-01").unwrap()),
+        ),
+        (
+            "datetime_gt",
+            Filter::gt(
+                "created_stamp",
+                UtcDateTimeUsec::parse("2025-03-01T00:00:00Z").unwrap(),
+            ),
+        ),
+        ("uuid_eq", Filter::eq("owner_id", ids.owner)),
+        // Single-hop exists(rel, predicate)
+        (
+            "exists_child_go",
+            expr!(exists(children, active == true && trim(tag) == "go")).into(),
+        ),
+    ];
+
+    for (name, filter) in filter_cases {
+        let m = filter_labels(&mem_rt, ids.batch, filter.clone()).await;
+        let s = filter_labels(&sqlite_rt, ids.batch, filter.clone()).await;
+        assert_eq!(m, s, "Memory vs SQLite mismatch for filter `{name}`");
+        if let Some(ref pg_rt) = pg_rt {
+            let p = filter_labels(pg_rt, ids.batch, filter).await;
+            assert_eq!(m, p, "Memory vs Postgres mismatch for filter `{name}`");
+        }
+    }
+
+    // Spot-check key expected values so backends can't agree on a wrong answer!
+    assert_eq!(
+        filter_labels(&mem_rt, ids.batch, expr!(trim(note) == "hello")).await,
+        vec!["zero_div"]
+    );
+    assert_eq!(
+        filter_labels(&mem_rt, ids.batch, expr!(string_length(note) == 4)).await,
+        vec!["unicode"]
+    );
+    assert_eq!(
+        filter_labels(&mem_rt, ids.batch, expr!(is_nil(score / divisor))).await,
+        vec!["nulls", "zero_div"]
+    );
+    assert_eq!(
+        filter_labels(
+            &mem_rt,
+            ids.batch,
+            !Filter::in_list("score", vec![Value::Int(15), Value::Null])
+        )
+        .await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        filter_labels(&mem_rt, ids.batch, !Filter::has("tags", "rust")).await,
+        vec!["unicode", "zero_div"]
+    );
+    assert_eq!(
+        filter_labels(&mem_rt, ids.batch, expr!(label == "nulls" || score == 15)).await,
+        vec!["alpha", "nulls"]
+    );
+    assert_eq!(
+        filter_labels(&mem_rt, ids.batch, !Filter::contains("note", "lph")).await,
+        vec!["private", "unicode", "zero_div"]
+    );
+
+    // 2. Calculations parity (SELECT + WHERE + ORDER BY)
+    let m_calcs = load_calcs(&mem_rt, ids.batch).await;
+    let s_calcs = load_calcs(&sqlite_rt, ids.batch).await;
+    assert_eq!(m_calcs, s_calcs, "Memory vs SQLite calculation mismatch");
+    if let Some(ref pg_rt) = pg_rt {
+        let p_calcs = load_calcs(pg_rt, ids.batch).await;
+        assert_eq!(m_calcs, p_calcs, "Memory vs Postgres calculation mismatch");
+    }
+    let zero_calc = m_calcs.iter().find(|c| c.label == "zero_div").unwrap();
+    assert_eq!(zero_calc.div_result, None);
+    assert_eq!(zero_calc.rem_result, None);
+    assert_eq!(zero_calc.trimmed_note.as_deref(), Some("hello"));
+    assert_eq!(zero_calc.with_caret_arg, Some(-2));
+    assert_eq!(zero_calc.with_legacy_arg, Some(-2));
+    let unicode_calc = m_calcs.iter().find(|c| c.label == "unicode").unwrap();
+    assert_eq!(unicode_calc.note_chars, Some(4));
+    let nulls_calc = m_calcs.iter().find(|c| c.label == "nulls").unwrap();
+    assert_eq!(nulls_calc.strict_concat, None);
+    assert_eq!(nulls_calc.joined_label.as_deref(), Some("Nulls"));
+
+    // Filter + sort by calculated fields across all 3 backends
+    let calc_filter_sort = |rt_labels: Vec<String>| rt_labels;
+    let m_calc_sort = {
+        let sys = mem_rt.system().bootstrap();
+        ParityItem::query(&sys)
+            .filter(Filter::eq("batch_id", ids.batch) & Filter::eq("trimmed_note", "hello"))
+            .sort(ParityItem::note_chars)
+            .all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.label)
+            .collect::<Vec<_>>()
+    };
+    let s_calc_sort = {
+        let sys = sqlite_rt.system().bootstrap();
+        ParityItem::query(&sys)
+            .filter(Filter::eq("batch_id", ids.batch) & Filter::eq("trimmed_note", "hello"))
+            .sort(ParityItem::note_chars)
+            .all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.label)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(calc_filter_sort(m_calc_sort.clone()), s_calc_sort);
+    if let Some(ref pg_rt) = pg_rt {
+        let sys = pg_rt.system().bootstrap();
+        let p_calc_sort = ParityItem::query(&sys)
+            .filter(Filter::eq("batch_id", ids.batch) & Filter::eq("trimmed_note", "hello"))
+            .sort(ParityItem::note_chars)
+            .all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.label)
+            .collect::<Vec<_>>();
+        assert_eq!(m_calc_sort, p_calc_sort);
+    }
+
+    // 3. Policy `expr(...)` checks parity
+    let m_pol = run_policy_checks(&mem_rt, &ids).await;
+    let s_pol = run_policy_checks(&sqlite_rt, &ids).await;
+    assert_eq!(m_pol, s_pol, "Memory vs SQLite policy expr mismatch");
+    if let Some(ref pg_rt) = pg_rt {
+        let p_pol = run_policy_checks(pg_rt, &ids).await;
+        assert_eq!(m_pol, p_pol, "Memory vs Postgres policy expr mismatch");
+    }
+    assert_eq!(m_pol.0, vec!["alpha", "nulls", "unicode", "zero_div"]); // anon sees only public
+    assert_eq!(
+        m_pol.1,
+        vec!["alpha", "nulls", "private", "unicode", "zero_div"]
+    ); // owner sees own private too
+    assert_eq!(m_pol.2, vec!["alpha", "nulls", "unicode", "zero_div"]); // other does not see private
+    assert_eq!(
+        m_pol.3,
+        vec!["alpha", "nulls", "private", "unicode", "zero_div"]
+    ); // admin sees all
+    assert!(
+        m_pol.4.is_empty(),
+        "missing actor must short-circuit !(^actor(role) == \"banned\") to false"
+    );
+    assert!(m_pol.5.is_empty(), "banned actor must be denied");
+    assert!(
+        m_pol.6.is_empty(),
+        "missing actor attr ^actor(tier) fills to null -> denied"
+    );
+
+    // 4. Field-policy guarding on client filters
+    let m_fp = run_client_field_policy_checks(&mem_rt, &ids).await;
+    let s_fp = run_client_field_policy_checks(&sqlite_rt, &ids).await;
+    assert_eq!(m_fp, s_fp, "Memory vs SQLite client field-policy mismatch");
+    if let Some(ref pg_rt) = pg_rt {
+        let p_fp = run_client_field_policy_checks(pg_rt, &ids).await;
+        assert_eq!(
+            m_fp, p_fp,
+            "Memory vs Postgres client field-policy mismatch"
+        );
+    }
+    assert!(
+        m_fp.0.is_empty(),
+        "secret_code == \"sec-alpha\" must hide rows from member"
+    );
+    assert_eq!(
+        m_fp.1.len(),
+        5,
+        "is_nil(secret_code) sees all hidden values as null"
+    );
+    assert_eq!(m_fp.2, vec!["unicode"]);
+
+    // 5. Compound aggregate filters parity
+    let m_aggs = load_aggs(&mem_rt, ids.batch).await;
+    let s_aggs = load_aggs(&sqlite_rt, ids.batch).await;
+    assert_eq!(m_aggs, s_aggs, "Memory vs SQLite aggregate mismatch");
+    if let Some(ref pg_rt) = pg_rt {
+        let p_aggs = load_aggs(pg_rt, ids.batch).await;
+        assert_eq!(m_aggs, p_aggs, "Memory vs Postgres aggregate mismatch");
+    }
+    let alpha_agg = m_aggs.iter().find(|a| a.label == "alpha").unwrap();
+    assert_eq!(alpha_agg.active_heavy_count, Some(2));
+    assert_eq!(alpha_agg.has_go_child, Some(true));
+    assert_eq!(alpha_agg.go_weight_sum, Some(27));
+    assert_eq!(alpha_agg.first_active_tag.as_deref(), Some("\t go \n"));
+
+    // 6. Atomic update SET expressions (with ^arg, ^atomic_ref, trim, div-by-zero) on all 3 backends
+    let m_atomic = {
+        let sys = mem_rt.system().bootstrap();
+        let a = ParityItem::atomic_transform(&sys, ids.r_alpha)
+            .delta(5)
+            .await
+            .unwrap();
+        let z = ParityItem::atomic_transform(&sys, ids.r_zero_div)
+            .delta(5)
+            .await
+            .unwrap();
+        ((a.score, a.note, a.ratio), (z.score, z.note, z.ratio))
+    };
+    assert_eq!(m_atomic.0, (Some(20), Some("alpha".into()), Some(5))); // (15+5)/4 = 5
+    assert_eq!(m_atomic.1, (Some(-2), Some("hello".into()), None)); // (-7+5)/0 = NULL!
+
+    let s_atomic = {
+        let sys = sqlite_rt.system().bootstrap();
+        let a = ParityItem::atomic_transform(&sys, ids.r_alpha)
+            .delta(5)
+            .await
+            .unwrap();
+        let z = ParityItem::atomic_transform(&sys, ids.r_zero_div)
+            .delta(5)
+            .await
+            .unwrap();
+        ((a.score, a.note, a.ratio), (z.score, z.note, z.ratio))
+    };
+    assert_eq!(
+        m_atomic, s_atomic,
+        "Memory vs SQLite atomic update mismatch"
+    );
+
+    if let Some(ref pg_rt) = pg_rt {
+        let sys = pg_rt.system().bootstrap();
+        let a = ParityItem::atomic_transform(&sys, ids.r_alpha)
+            .delta(5)
+            .await
+            .unwrap();
+        let z = ParityItem::atomic_transform(&sys, ids.r_zero_div)
+            .delta(5)
+            .await
+            .unwrap();
+        let p_atomic = ((a.score, a.note, a.ratio), (z.score, z.note, z.ratio));
+        assert_eq!(
+            m_atomic, p_atomic,
+            "Memory vs Postgres atomic update mismatch"
+        );
+    }
+
+    // 7. Literal-null eq/ne bind-time error pointing to is_nil across all 3 backends
+    assert_literal_null_errors(&mem_rt, ids.batch).await;
+    assert_literal_null_errors(&sqlite_rt, ids.batch).await;
+    if let Some(ref pg_rt) = pg_rt {
+        assert_literal_null_errors(pg_rt, ids.batch).await;
+    }
+
+    // 8. Templates: anchored `now()` / `today()` + ^context + ^tenant
+    let tpl_expr = expr!(
+        now() == now() && today() == today() && ^context(req.zone) == "us-west" && ^tenant == "acme"
+    );
+    let mut ctx_map = FieldMap::new();
+    let mut req_map = FieldMap::new();
+    req_map.insert("zone".into(), Value::String("us-west".into()));
+    ctx_map.insert("req".into(), Value::Map(req_map));
+    let env = TemplateEnv::empty()
+        .with_context(&ctx_map)
+        .with_tenant(Some("acme"));
+    let (filled, _) = fill_template(&tpl_expr, &env).unwrap();
+    assert_eq!(
+        filled
+            .eval_local(&ParityItem::DEF, &FieldMap::new())
+            .unwrap(),
+        Value::Bool(true)
+    );
+
+    // 9. Numeric-only `+` rejects strings on Memory, SQLite, and Postgres
+    let string_add =
+        Filter::from_expr(Expr::field("title").add(Expr::lit("x")).eq(Expr::lit("ax")));
+    for (name, res) in [
+        (
+            "memory",
+            ParityItem::query(&mem_rt.system().bootstrap())
+                .filter(Filter::eq("batch_id", ids.batch) & string_add.clone())
+                .all()
+                .await
+                .is_err(),
+        ),
+        (
+            "sqlite",
+            ParityItem::query(&sqlite_rt.system().bootstrap())
+                .filter(Filter::eq("batch_id", ids.batch) & string_add.clone())
+                .all()
+                .await
+                .is_err(),
+        ),
+    ] {
+        assert!(res, "string `+` must error on {name}");
+    }
+    if let Some(ref pg_rt) = pg_rt {
+        assert!(
+            ParityItem::query(&pg_rt.system().bootstrap())
+                .filter(Filter::eq("batch_id", ids.batch) & string_add)
+                .all()
+                .await
+                .is_err(),
+            "string `+` must error on postgres"
+        );
+    }
+
+    // 10. Capability gaps: Fragment on Memory, Parent & multi-hop Ref/Exists on all 3 backends
+    static PG_ONLY_FRAG: SqlFragment = SqlFragment::new(
+        &[ash_core::DataLayerKind::Postgres],
+        &[FragmentPart::Sql("1 = 1")],
+    );
+    let frag_q = CompiledQuery {
+        filter: Some(PG_ONLY_FRAG.bind(FieldMap::new()).into_filter()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        frag_q.validate_data_layer(&ParityItem::DEF, ash_core::DataLayerKind::Memory),
+        Err(Error::UnsupportedPlanNode { .. })
+    ));
+
+    assert_capability_gaps(&mem_rt, ids.batch).await;
+    assert_capability_gaps(&sqlite_rt, ids.batch).await;
+    if let Some(ref pg_rt) = pg_rt {
+        assert_capability_gaps(pg_rt, ids.batch).await;
+    }
+}

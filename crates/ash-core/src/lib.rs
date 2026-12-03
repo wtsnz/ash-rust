@@ -67,7 +67,7 @@ pub use action::{
 };
 pub use actor::{Actor, ActorId};
 pub use aggregate::{AggregateDef, AggregateKind};
-pub use ash_macros::{AshEnum, AshTypedMap, AshUnion, Resource, define, domain, resource};
+pub use ash_macros::{AshEnum, AshTypedMap, AshUnion, Resource, define, domain, expr, resource};
 pub use atomic::{Atomic, AtomicCondition, AtomicContext, AtomicUpdate};
 pub use bulk::{
     BulkCreateOptions, BulkDestroyOptions, BulkResult, BulkTransaction, BulkUpdateOptions,
