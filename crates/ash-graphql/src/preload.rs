@@ -226,7 +226,7 @@ pub(crate) async fn load_selected<D: DataLayer>(
         load.add(resource, field);
     }
     let query = CompiledQuery {
-        filter: Some(Filter::In(pk.to_string(), ids)),
+        filter: Some(Filter::in_list(pk, ids)),
         select: Some(load.select),
         aggregates: load.aggregates,
         calculations: load.calculations,

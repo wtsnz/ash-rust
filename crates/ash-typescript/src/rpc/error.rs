@@ -33,11 +33,18 @@ pub struct Shape {
 /// A field as the client names it: `comments.authorId`, its parents' path first.
 pub(crate) fn field_path(path: &[String], field: &str) -> String {
     let field = to_camel_case(field);
-    if path.is_empty() { field } else { format!("{}.{field}", path.join(".")) }
+    if path.is_empty() {
+        field
+    } else {
+        format!("{}.{field}", path.join("."))
+    }
 }
 
 fn vars(pairs: &[(&str, Json)]) -> Map<String, Json> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
 }
 
 impl std::ops::Deref for Failure {
@@ -97,33 +104,62 @@ impl Failure {
     /// as the client's.
     fn on_field(self, path: &[String], field: &str) -> Self {
         let full = field_path(path, field);
-        self.fields(vec![full]).at(&path.iter().map(|p| to_camel_case(p)).collect::<Vec<_>>())
+        self.fields(vec![full])
+            .at(&path.iter().map(|p| to_camel_case(p)).collect::<Vec<_>>())
     }
 
     pub(crate) fn action_not_found(name: &str) -> Self {
-        Self::new("action_not_found", "Action not found", "RPC action %{actionName} not found")
-            .vars(&[("actionName", json!(name))])
-            .details(&[("suggestion", json!("Check that the action is properly configured in your domain's rpc block"))])
+        Self::new(
+            "action_not_found",
+            "Action not found",
+            "RPC action %{actionName} not found",
+        )
+        .vars(&[("actionName", json!(name))])
+        .details(&[(
+            "suggestion",
+            json!("Check that the action is properly configured in your domain's rpc block"),
+        )])
     }
 
     pub(crate) fn missing_required_parameter(parameter: &str) -> Self {
-        Self::new("missing_required_parameter", "Missing required parameter", "Required parameter %{parameter} is missing or empty")
-            .vars(&[("parameter", json!(parameter))])
-            .details(&[("suggestion", json!("Ensure %{parameter} parameter is provided and not empty"))])
+        Self::new(
+            "missing_required_parameter",
+            "Missing required parameter",
+            "Required parameter %{parameter} is missing or empty",
+        )
+        .vars(&[("parameter", json!(parameter))])
+        .details(&[(
+            "suggestion",
+            json!("Ensure %{parameter} parameter is provided and not empty"),
+        )])
     }
 
     pub(crate) fn invalid_fields_type(received: &Json) -> Self {
-        Self::new("invalid_fields_type", "Invalid fields type", "Fields parameter must be an array")
-            .vars(&[("received", json!(received.to_string()))])
-            .details(&[
-                ("expectedCode", json!("array")),
-                ("suggestion", json!("Wrap field names in an array, e.g., [\"field1\", \"field2\"]")),
-            ])
+        Self::new(
+            "invalid_fields_type",
+            "Invalid fields type",
+            "Fields parameter must be an array",
+        )
+        .vars(&[("received", json!(received.to_string()))])
+        .details(&[
+            ("expectedCode", json!("array")),
+            (
+                "suggestion",
+                json!("Wrap field names in an array, e.g., [\"field1\", \"field2\"]"),
+            ),
+        ])
     }
 
     pub(crate) fn empty_fields_array() -> Self {
-        Self::new("empty_fields_array", "Empty fields array", "Fields array cannot be empty")
-            .details(&[("suggestion", json!("Provide at least one field name in the fields array"))])
+        Self::new(
+            "empty_fields_array",
+            "Empty fields array",
+            "Fields array cannot be empty",
+        )
+        .details(&[(
+            "suggestion",
+            json!("Provide at least one field name in the fields array"),
+        )])
     }
 
     /// An unknown field of a typed map or member of a union, which AshTypescript names
@@ -151,60 +187,122 @@ impl Failure {
     }
 
     pub(crate) fn duplicate_field(path: &[String], field: &str) -> Self {
-        Self::new("duplicate_field", "Duplicate field", "Field %{field} was requested multiple times")
-            .vars(&[("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("suggestion", json!("Remove duplicate field specifications"))])
+        Self::new(
+            "duplicate_field",
+            "Duplicate field",
+            "Field %{field} was requested multiple times",
+        )
+        .vars(&[("field", json!(field_path(path, field)))])
+        .on_field(path, field)
+        .details(&[("suggestion", json!("Remove duplicate field specifications"))])
     }
 
     /// A field that needs a selection got none: a relationship, or a calculation of a
     /// type that has fields.
     pub(crate) fn requires_field_selection(path: &[String], field: &str, field_type: &str) -> Self {
-        Self::new("requires_field_selection", "Field selection required", "%{fieldType} %{field} requires field selection")
-            .vars(&[("fieldType", json!(capitalize(field_type))), ("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("suggestion", json!(format!("Specify which fields to select from this {field_type}")))])
+        Self::new(
+            "requires_field_selection",
+            "Field selection required",
+            "%{fieldType} %{field} requires field selection",
+        )
+        .vars(&[
+            ("fieldType", json!(capitalize(field_type))),
+            ("field", json!(field_path(path, field))),
+        ])
+        .on_field(path, field)
+        .details(&[(
+            "suggestion",
+            json!(format!(
+                "Specify which fields to select from this {field_type}"
+            )),
+        )])
     }
 
     pub(crate) fn field_does_not_support_nesting(path: &[String], field: &str) -> Self {
-        Self::new("field_does_not_support_nesting", "Field does not support nesting", "Field %{field} does not support nested field selection")
-            .vars(&[("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("suggestion", json!("Remove the nested specification for this field"))])
+        Self::new(
+            "field_does_not_support_nesting",
+            "Field does not support nesting",
+            "Field %{field} does not support nested field selection",
+        )
+        .vars(&[("field", json!(field_path(path, field)))])
+        .on_field(path, field)
+        .details(&[(
+            "suggestion",
+            json!("Remove the nested specification for this field"),
+        )])
     }
 
     pub(crate) fn invalid_field_selection(path: &[String], field: &str, field_type: &str) -> Self {
-        Self::new("invalid_field_selection", "Invalid field selection", "Cannot select fields from %{fieldType} %{field}")
-            .vars(&[("fieldType", json!(field_type)), ("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("suggestion", json!(format!("Remove the field selection for this {field_type} field")))])
+        Self::new(
+            "invalid_field_selection",
+            "Invalid field selection",
+            "Cannot select fields from %{fieldType} %{field}",
+        )
+        .vars(&[
+            ("fieldType", json!(field_type)),
+            ("field", json!(field_path(path, field))),
+        ])
+        .on_field(path, field)
+        .details(&[(
+            "suggestion",
+            json!(format!(
+                "Remove the field selection for this {field_type} field"
+            )),
+        )])
     }
 
     pub(crate) fn calculation_requires_args(path: &[String], field: &str) -> Self {
-        Self::new("invalid_field_format", "Calculation requires arguments", "Calculation %{field} requires arguments")
-            .vars(&[("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("suggestion", json!(format!("Provide arguments in the format: {{\"{field}\": {{\"args\": {{...}}}}}}")))])
+        Self::new(
+            "invalid_field_format",
+            "Calculation requires arguments",
+            "Calculation %{field} requires arguments",
+        )
+        .vars(&[("field", json!(field_path(path, field)))])
+        .on_field(path, field)
+        .details(&[(
+            "suggestion",
+            json!(format!(
+                "Provide arguments in the format: {{\"{field}\": {{\"args\": {{...}}}}}}"
+            )),
+        )])
     }
 
     pub(crate) fn invalid_calculation_args(path: &[String], field: &str) -> Self {
-        Self::new("invalid_calculation_args", "Invalid calculation arguments", "Invalid arguments for calculation %{field}")
-            .vars(&[("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("expected", json!("Map containing argument values or valid field selection format"))])
+        Self::new(
+            "invalid_calculation_args",
+            "Invalid calculation arguments",
+            "Invalid arguments for calculation %{field}",
+        )
+        .vars(&[("field", json!(field_path(path, field)))])
+        .on_field(path, field)
+        .details(&[(
+            "expected",
+            json!("Map containing argument values or valid field selection format"),
+        )])
     }
 
-    pub(crate) fn unsupported_field_combination(path: &[String], field: &str, field_type: &str, spec: &Json) -> Self {
+    pub(crate) fn unsupported_field_combination(
+        path: &[String],
+        field: &str,
+        field_type: &str,
+        spec: &Json,
+    ) -> Self {
         Self::new(
             "unsupported_field_combination",
             "Unsupported field combination",
             "Unsupported combination of field type and specification for %{field}",
         )
-        .vars(&[("field", json!(field_path(path, field))), ("fieldType", json!(field_type))])
+        .vars(&[
+            ("field", json!(field_path(path, field))),
+            ("fieldType", json!(field_type)),
+        ])
         .on_field(path, field)
         .details(&[
             ("fieldSpec", json!(spec.to_string())),
-            ("suggestion", json!("Check the documentation for valid field specification formats")),
+            (
+                "suggestion",
+                json!("Check the documentation for valid field specification formats"),
+            ),
         ])
     }
 
@@ -222,16 +320,26 @@ impl Failure {
             .vars(&[("field", json!(full))])
             .fields(vec![full])
             .at(&path.iter().map(|p| to_camel_case(p)).collect::<Vec<_>>())
-            .details(&[("suggestion", json!("Check that the field exists and is accessible"))])
+            .details(&[(
+                "suggestion",
+                json!("Check that the field exists and is accessible"),
+            )])
     }
 
     pub(crate) fn invalid_field_format(path: &[String], spec: &Json) -> Self {
-        Self::new("invalid_field_format", "Invalid field format", "Invalid field specification format")
-            .at(&path.iter().map(|p| to_camel_case(p)).collect::<Vec<_>>())
-            .details(&[
-                ("fieldSpec", json!(spec.to_string())),
-                ("suggestion", json!("Check the documentation for valid field specification formats")),
-            ])
+        Self::new(
+            "invalid_field_format",
+            "Invalid field format",
+            "Invalid field specification format",
+        )
+        .at(&path.iter().map(|p| to_camel_case(p)).collect::<Vec<_>>())
+        .details(&[
+            ("fieldSpec", json!(spec.to_string())),
+            (
+                "suggestion",
+                json!("Check the documentation for valid field specification formats"),
+            ),
+        ])
     }
 
     pub(crate) fn query_opts_on_non_relationship(path: &[String], field: &str, kind: &str) -> Self {
@@ -246,10 +354,17 @@ impl Failure {
     }
 
     pub(crate) fn query_opts_on_to_one(path: &[String], field: &str) -> Self {
-        Self::new("invalid_query_opts", "Invalid query options", "Relationship %{field} is to-one and does not accept query options")
-            .vars(&[("field", json!(field_path(path, field)))])
-            .on_field(path, field)
-            .details(&[("suggestion", json!("Use a plain nested field list for to-one relationships"))])
+        Self::new(
+            "invalid_query_opts",
+            "Invalid query options",
+            "Relationship %{field} is to-one and does not accept query options",
+        )
+        .vars(&[("field", json!(field_path(path, field)))])
+        .on_field(path, field)
+        .details(&[(
+            "suggestion",
+            json!("Use a plain nested field list for to-one relationships"),
+        )])
     }
 
     pub(crate) fn args_and_query_opts_combined(path: &[String], field: &str) -> Self {
@@ -260,7 +375,10 @@ impl Failure {
         )
         .vars(&[("field", json!(field_path(path, field)))])
         .on_field(path, field)
-        .details(&[("suggestion", json!("Remove the args key — relationships do not take arguments"))])
+        .details(&[(
+            "suggestion",
+            json!("Remove the args key — relationships do not take arguments"),
+        )])
     }
 
     pub(crate) fn page_and_limit_offset_combined(path: &[String], field: &str) -> Self {
@@ -271,7 +389,10 @@ impl Failure {
         )
         .vars(&[("field", json!(field_path(path, field)))])
         .on_field(path, field)
-        .details(&[("suggestion", json!("Use page for paginated results or bare limit/offset for a plain slice"))])
+        .details(&[(
+            "suggestion",
+            json!("Use page for paginated results or bare limit/offset for a plain slice"),
+        )])
     }
 
     pub(crate) fn nested_pagination_not_supported(path: &[String], field: &str) -> Self {
@@ -302,7 +423,11 @@ impl Failure {
 
     /// A filter, sort or page the action can't take: `unsupported` by its kind, or
     /// `disabled` by the RPC action's options. `field` names a relationship's.
-    pub(crate) fn option_not_supported(option: &str, reason: &str, at: Option<(&[String], &str)>) -> Self {
+    pub(crate) fn option_not_supported(
+        option: &str,
+        reason: &str,
+        at: Option<(&[String], &str)>,
+    ) -> Self {
         let (kind, short) = match option {
             "filter" => ("filter_not_supported", "Filter not supported"),
             "sort" => ("sort_not_supported", "Sort not supported"),
@@ -324,7 +449,8 @@ impl Failure {
                         "Remove the page parameter. It is unavailable because the action is not a list read (get?/non-read) or has no pagination configured",
                     ),
                 };
-                Self::new(kind, short, message).details(&[("reason", json!(reason)), ("suggestion", json!(suggestion))])
+                Self::new(kind, short, message)
+                    .details(&[("reason", json!(reason)), ("suggestion", json!(suggestion))])
             }
             Some((path, field)) => {
                 let (message, suggestion) = match option {
@@ -348,7 +474,13 @@ impl Failure {
     pub(crate) fn load_restricted(denied: bool, paths: Vec<String>) -> Self {
         let joined = json!(paths.join(", "));
         let (kind, short, message, key, suggestion) = if denied {
-            ("load_denied", "Load denied", "Loading the following fields is denied: %{fields}", "deniedPaths", "Remove these fields from your request")
+            (
+                "load_denied",
+                "Load denied",
+                "Loading the following fields is denied: %{fields}",
+                "deniedPaths",
+                "Remove these fields from your request",
+            )
         } else {
             (
                 "load_not_allowed",
@@ -365,17 +497,28 @@ impl Failure {
     }
 
     pub(crate) fn invalid_input_format(received: &Json) -> Self {
-        Self::new("invalid_input_format", "Invalid input format", "Input parameter must be a map")
-            .vars(&[("received", json!(inspect(received)))])
-            .details(&[("expected", json!("Map containing input parameters"))])
+        Self::new(
+            "invalid_input_format",
+            "Invalid input format",
+            "Input parameter must be a map",
+        )
+        .vars(&[("received", json!(inspect(received)))])
+        .details(&[("expected", json!("Map containing input parameters"))])
     }
 
     pub(crate) fn missing_get_by_fields(missing: Vec<String>) -> Self {
-        Self::new("missing_required_input", "Missing required getBy fields", "Required getBy fields are missing: %{fields}")
-            .vars(&[("fields", json!(missing.join(", ")))])
-            .fields(missing)
-            .at(&["get_by".to_string()])
-            .details(&[("suggestion", json!("Provide values for all required getBy fields"))])
+        Self::new(
+            "missing_required_input",
+            "Missing required getBy fields",
+            "Required getBy fields are missing: %{fields}",
+        )
+        .vars(&[("fields", json!(missing.join(", ")))])
+        .fields(missing)
+        .at(&["get_by".to_string()])
+        .details(&[(
+            "suggestion",
+            json!("Provide values for all required getBy fields"),
+        )])
     }
 
     pub(crate) fn unexpected_get_by_fields(extra: Vec<String>, allowed: Vec<String>) -> Self {
@@ -384,20 +527,35 @@ impl Failure {
             "Unexpected getBy fields",
             "Unexpected getBy fields: %{extraFields}. Allowed fields: %{allowedFields}",
         )
-        .vars(&[("extraFields", json!(extra.join(", "))), ("allowedFields", json!(allowed.join(", ")))])
+        .vars(&[
+            ("extraFields", json!(extra.join(", "))),
+            ("allowedFields", json!(allowed.join(", "))),
+        ])
         .fields(extra)
         .at(&["get_by".to_string()])
-        .details(&[("allowedFields", json!(allowed)), ("suggestion", json!("Only provide the allowed getBy fields: %{allowedFields}"))])
+        .details(&[
+            ("allowedFields", json!(allowed)),
+            (
+                "suggestion",
+                json!("Only provide the allowed getBy fields: %{allowedFields}"),
+            ),
+        ])
     }
 
     pub(crate) fn invalid_get_by(fields: &[String]) -> Self {
         Self::new(
             "invalid_get_by",
             "Invalid getBy value",
-            format!("getBy values must be scalar equality operands. Non-scalar value provided for: {}", fields.join(", ")),
+            format!(
+                "getBy values must be scalar equality operands. Non-scalar value provided for: {}",
+                fields.join(", ")
+            ),
         )
         .at(&["get_by".to_string()])
-        .details(&[("suggestion", json!("Provide a scalar value for each getBy field"))])
+        .details(&[(
+            "suggestion",
+            json!("Provide a scalar value for each getBy field"),
+        )])
     }
 
     pub(crate) fn unknown_page_keys(keys: Vec<String>) -> Self {
@@ -409,9 +567,16 @@ impl Failure {
     }
 
     pub(crate) fn invalid_pagination(received: &Json) -> Self {
-        Self::new("invalid_pagination", "Invalid pagination", "Invalid pagination parameter format")
-            .vars(&[("received", json!(inspect(received)))])
-            .details(&[("expected", json!("Map with pagination parameters (limit, offset, before, after, etc.)"))])
+        Self::new(
+            "invalid_pagination",
+            "Invalid pagination",
+            "Invalid pagination parameter format",
+        )
+        .vars(&[("received", json!(inspect(received)))])
+        .details(&[(
+            "expected",
+            json!("Map with pagination parameters (limit, offset, before, after, etc.)"),
+        )])
     }
 
     pub(crate) fn missing_identity(expected: Vec<String>, primary_key_only: bool) -> Self {
@@ -419,17 +584,23 @@ impl Failure {
         let (message, suggestion) = match (primary_key_only, expected.as_slice()) {
             (true, [key]) => (
                 format!("Identity is required. Provide the {key} value directly."),
-                format!("Pass the {key} value directly as the identity field (e.g., identity: \"your-{key}-here\")"),
+                format!(
+                    "Pass the {key} value directly as the identity field (e.g., identity: \"your-{key}-here\")"
+                ),
             ),
             _ => (
-                "Identity is required but not provided. Expected one of: [%{expectedKeys}]".to_string(),
+                "Identity is required but not provided. Expected one of: [%{expectedKeys}]"
+                    .to_string(),
                 format!("Provide identity fields for one of the configured identities: {joined}"),
             ),
         };
         Self::new("missing_identity", "Missing identity", message)
             .vars(&[("expectedKeys", json!(joined))])
             .at(&["identity".to_string()])
-            .details(&[("expectedKeys", json!(expected)), ("suggestion", json!(suggestion))])
+            .details(&[
+                ("expectedKeys", json!(expected)),
+                ("suggestion", json!(suggestion)),
+            ])
     }
 
     pub(crate) fn invalid_identity(provided: Vec<String>, expected: Vec<String>) -> Self {
@@ -451,25 +622,39 @@ impl Failure {
     pub(crate) fn invalid_identity_value(message: impl Into<String>) -> Self {
         Self::new("invalid_identity", "Invalid identity", message)
             .at(&["identity".to_string()])
-            .details(&[("suggestion", json!("Check the configured identities for this action"))])
+            .details(&[(
+                "suggestion",
+                json!("Check the configured identities for this action"),
+            )])
     }
 
     /// A problem a form validating input finds, as AshTypescript reports it: an invalid
     /// attribute at its field, its message filled in.
     pub(crate) fn form_error(field: &str, message: String) -> Self {
-        Self::new("invalid_attribute", "Invalid attribute", message).vars(&[("field", json!(field))]).fields(vec![field.to_string()]).at(&[field.to_string()])
+        Self::new("invalid_attribute", "Invalid attribute", message)
+            .vars(&[("field", json!(field))])
+            .fields(vec![field.to_string()])
+            .at(&[field.to_string()])
     }
 
     /// An error AshTypescript has no shape for: reported by its id alone, the error itself
     /// left to the server's [`Rpc::on_error`](super::Rpc::on_error).
     pub(crate) fn internal(error_id: String) -> Self {
-        let mut failure = Self::new("internal_error", "Internal error", format!("Something went wrong. Unique error id: {error_id}"));
+        let mut failure = Self::new(
+            "internal_error",
+            "Internal error",
+            format!("Something went wrong. Unique error id: {error_id}"),
+        );
         failure.error_id = Some(error_id);
         failure
     }
 
     pub(crate) fn invalid_keyset(value: &str, direction: &str) -> Self {
-        Self::new("invalid_keyset", "Invalid keyset", format!("Invalid value provided as a keyset for {direction}: {value:?}"))
+        Self::new(
+            "invalid_keyset",
+            "Invalid keyset",
+            format!("Invalid value provided as a keyset for {direction}: {value:?}"),
+        )
     }
 
     /// This error found under `path`, where a filter or sort put it.
@@ -486,7 +671,10 @@ impl Failure {
         if self.path.is_empty() {
             self.path = vec![json!(0)];
         }
-        self.rest = std::mem::take(&mut self.rest).into_iter().map(Failure::in_bulk).collect();
+        self.rest = std::mem::take(&mut self.rest)
+            .into_iter()
+            .map(Failure::in_bulk)
+            .collect();
         self
     }
 
@@ -494,19 +682,27 @@ impl Failure {
     /// does.
     pub(crate) fn required_as(mut self, argument: bool) -> Self {
         if self.kind == "required"
-            && let Some(field) = self.message.strip_prefix("argument ").and_then(|m| m.strip_suffix(" is required"))
+            && let Some(field) = self
+                .message
+                .strip_prefix("argument ")
+                .and_then(|m| m.strip_suffix(" is required"))
         {
             let what = if argument { "argument" } else { "attribute" };
             self.message = format!("{what} {field} is required");
         }
-        self.rest = std::mem::take(&mut self.rest).into_iter().map(|failure| failure.required_as(argument)).collect();
+        self.rest = std::mem::take(&mut self.rest)
+            .into_iter()
+            .map(|failure| failure.required_as(argument))
+            .collect();
         self
     }
 
     /// This error and those reported with it, each on its own.
     pub fn flatten(mut self) -> Vec<Failure> {
         let rest = std::mem::take(&mut self.rest);
-        std::iter::once(self).chain(rest.into_iter().flat_map(Failure::flatten)).collect()
+        std::iter::once(self)
+            .chain(rest.into_iter().flat_map(Failure::flatten))
+            .collect()
     }
 
     pub fn to_json(&self) -> Json {
@@ -532,17 +728,30 @@ impl Failure {
         Some(match err {
             Error::NotFound => Self::new("not_found", "Not found", "record not found"),
             Error::Forbidden => Self::new("forbidden", "Forbidden", "forbidden"),
-            Error::TenantRequired { resource } => Self::new("tenant_required", "Tenant required", err.to_string())
-                .vars(&[("resource", json!(resource))]),
+            Error::TenantRequired { resource } => {
+                Self::new("tenant_required", "Tenant required", err.to_string())
+                    .vars(&[("resource", json!(resource))])
+            }
             // A validation's message a template, its vars beside it, as Ash's.
-            Error::Validation { field, message, vars } => {
+            Error::Validation {
+                field,
+                message,
+                vars,
+            } => {
                 let field = to_camel_case(field);
                 // Its vars named as the client names fields, in the template too.
                 let message = vars.iter().fold(message.clone(), |message, (name, _)| {
-                    message.replace(&format!("%{{{name}}}"), &format!("%{{{}}}", to_camel_case(name)))
+                    message.replace(
+                        &format!("%{{{name}}}"),
+                        &format!("%{{{}}}", to_camel_case(name)),
+                    )
                 });
-                let mut failure = Self::new("invalid_attribute", "Invalid attribute", message).fields(vec![field.clone()]);
-                failure.vars = vars.iter().map(|(name, value)| (to_camel_case(name), value.to_plain_json())).collect();
+                let mut failure = Self::new("invalid_attribute", "Invalid attribute", message)
+                    .fields(vec![field.clone()]);
+                failure.vars = vars
+                    .iter()
+                    .map(|(name, value)| (to_camel_case(name), value.to_plain_json()))
+                    .collect();
                 failure.vars.insert("field".into(), json!(field));
                 failure
             }
@@ -560,7 +769,9 @@ impl Failure {
                     .fields(vec![field])
             }
             // An identity taken already, on its first field, as Ash reports it.
-            Error::IdentityConflict { fields, message, .. } => {
+            Error::IdentityConflict {
+                fields, message, ..
+            } => {
                 let field = to_camel_case(fields.first().map_or("", String::as_str));
                 Self::new("invalid_attribute", "Invalid attribute", message.clone())
                     .vars(&[("field", json!(field))])
@@ -569,17 +780,25 @@ impl Failure {
             Error::Multi { source, .. } => return Self::from_error(source),
             Error::Missing { field } => {
                 let camel = to_camel_case(field);
-                Self::new("required", "Required field", format!("argument {field} is required"))
-                    .vars(&[("field", json!(camel))])
-                    .fields(vec![camel])
+                Self::new(
+                    "required",
+                    "Required field",
+                    format!("argument {field} is required"),
+                )
+                .vars(&[("field", json!(camel))])
+                .fields(vec![camel])
             }
             // AshTypescript has no shape for Ash's `NoSuchInput`, nor for a malformed
             // filter, which it reports as internal errors; ash-rust says what's wrong.
             Error::NotAccepted { field, action } => {
                 let camel = to_camel_case(field);
-                Self::new("invalid_argument", "Invalid argument", format!("No such input `{field}` for action {action}"))
-                    .vars(&[("field", json!(camel))])
-                    .fields(vec![camel])
+                Self::new(
+                    "invalid_argument",
+                    "Invalid argument",
+                    format!("No such input `{field}` for action {action}"),
+                )
+                .vars(&[("field", json!(camel))])
+                .fields(vec![camel])
             }
             Error::Invalid(message) => Self::new("invalid", "Invalid", message.clone()),
             _ => return None,
@@ -592,7 +811,10 @@ impl Failure {
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect(),
+        Some(first) => first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
         None => String::new(),
     }
 }

@@ -170,7 +170,7 @@ async fn authentication_extends_a_register_action_it_finds() {
         .access()
         .credentials(
             &runtime.credential_reads::<Member>(),
-            ash_core::Filter::Eq("id".into(), member.id.into()),
+            ash_core::Filter::eq("id", member.id),
             1,
         )
         .await

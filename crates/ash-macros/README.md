@@ -13,10 +13,9 @@ It eliminates repetitive boilerplate by generating strongly-typed structs, stati
 ## What This Crate Provides
 
 - **`resource!` (and `define!`) Macro**:
-  - Declarative definition of attributes, identities, embedded resources, timestamps, relationships (`belongs_to`, `has_one`, `has_many`, `many_to_many`), calculations (including `(arg: Type)` and `arg(name)`), aggregates, and field-level policies.
-  - DRY action input declarations (`accept [field1, field2]`) where types are inferred directly from resource attributes.
+  - Declarative definition of attributes, identities, embedded resources, timestamps, relationships (`belongs_to`, `has_one`, `has_many`, `many_to_many`), calculations (including `(arg: Type)` and `^arg(name)`), aggregates with arbitrary expression filters, and resource/field policies (including `expr(...)`).
   - Query preparations on read actions (`prepare filter(...)`, `prepare sort(...)`, `prepare limit(...)`, `prepare offset(...)`).
-  - Rich expressions in calculations (`total = price * quantity`, `display = coalesce(...)`, `badge = if_else(...)`).
+  - Unified expression parser (`resource!` expressions and standalone `expr!(...)` macro) supporting `^actor(...)`, `^arg(...)`, `^context(...)`, `^tenant`, `^atomic_ref(...)`, arithmetic, string functions, `if`/`if_else`, `coalesce`, and `type(expr, Type)`.
   - Custom action arguments (`argument name: Type`), validations (`present`, `string_length`, `numericality`, `one_of`), and changes (`set`, `set_new`).
   - Optimistic locking, per action (`change optimistic_lock(version);`).
   - Per-resource storage (`store SqliteStore;` / `MemoryStore` / `PostgresStore`, or a custom `StoreTag`).

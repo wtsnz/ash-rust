@@ -99,10 +99,7 @@ async fn text_filters_match_literally_and_respect_case(db: TestDb) {
     assert_eq!(
         titles(
             &db,
-            !Filter::or([
-                Filter::ends_with("email", ".org"),
-                Filter::IsNil("email".into())
-            ])
+            !Filter::or([Filter::ends_with("email", ".org"), Filter::is_nil("email")])
         )
         .await,
         [sale.clone(), fire.clone()].concat()

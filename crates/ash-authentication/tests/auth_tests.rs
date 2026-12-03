@@ -71,7 +71,7 @@ async fn test_declarative_authentication_registration_and_sign_in() -> Result<()
         .access()
         .credentials(
             &ctx_runtime.credential_reads::<User>(),
-            ash_core::Filter::Eq("id".into(), user.id.into()),
+            ash_core::Filter::eq("id", user.id),
             1,
         )
         .await?;

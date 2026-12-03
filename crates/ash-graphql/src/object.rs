@@ -1,4 +1,3 @@
-use ash_core::eval as eval_expr;
 use ash_core::{AttrType, DataLayer, RelKind, RelatedQuery, RelationshipDef, ResourceDef};
 
 use async_graphql::Value as GqlValue;
@@ -83,7 +82,6 @@ pub fn build_resource_object<D: DataLayer + Clone + 'static>(
         let calc_name = calc.name;
         let calc_ty = calc.ty;
         let type_ref = attr_type_to_type_ref(resource.name, calc.name, calc.ty, true);
-        let expr = calc.expr;
         let has_field_policy = resource
             .field_policies
             .iter()
@@ -102,13 +100,14 @@ pub fn build_resource_object<D: DataLayer + Clone + 'static>(
                         return Ok(crate::composite::output_value(calc_ty, val));
                     }
 
-                    match eval_expr(&expr, map.fields()) {
-                        Ok(val) if !val.is_null() => {
-                            return Ok(Some(FieldValue::value(ash_value_to_graphql_value_typed(
-                                &val, calc_ty,
-                            ))));
-                        }
-                        _ => {}
+                    let mut fields = map.fields().clone();
+                    if ash_core::apply_named(resource, &mut fields, calc_name).is_ok()
+                        && let Some(val) = fields.get(calc_name)
+                        && !val.is_null()
+                    {
+                        return Ok(Some(FieldValue::value(ash_value_to_graphql_value_typed(
+                            val, calc_ty,
+                        ))));
                     }
                 }
                 Ok(None)

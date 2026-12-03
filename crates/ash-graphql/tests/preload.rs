@@ -171,14 +171,12 @@ static POST_FIELD_POLICIES: &[FieldPolicyDef] = &[
         "comment_count",
         &[PolicyEffect::AuthorizeIf(Check::And(&[
             Check::ActorPresent,
-            Check::IsNil { field: "label" },
+            Check::Expr(ash_core::ExprSource::Dynamic(|| {
+                Expr::is_nil(Expr::field("label"))
+            })),
         ]))],
     ),
 ];
-
-static IS_FIRST: Expr = Expr::Eq(&Expr::Field("title"), &Expr::LitString("A0P0"));
-static LABEL: Expr = Expr::Field("label");
-static OTHER: Expr = Expr::LitString("other");
 
 fn shout(fields: &FieldMap) -> Result<Value> {
     Ok(fields
@@ -226,18 +224,15 @@ static POST_DEF: ResourceDef = ResourceDef {
     aggregates: &[AggregateDef::count("comment_count", "comments")],
     calculations: &[
         // The first post's label, which it hasn't got; any other's "other".
-        CalculationDef::new(
-            "first_label",
-            AttrType::String,
-            Expr::IfElse {
-                cond: &IS_FIRST,
-                then_expr: &LABEL,
-                else_expr: &OTHER,
-            },
-        ),
+        CalculationDef::from_expr("first_label", AttrType::String, || {
+            Expr::if_else(
+                Expr::field("title").eq(Expr::lit("A0P0")),
+                Expr::field("label"),
+                Expr::lit("other"),
+            )
+        }),
         // Only Rust can compute this.
-        CalculationDef::new("shout", AttrType::String, Expr::Custom(shout))
-            .dependencies(&["title"]),
+        CalculationDef::custom("shout", AttrType::String, shout).dependencies(&["title"]),
     ],
     field_policies: POST_FIELD_POLICIES,
     ..AUTHOR_DEF

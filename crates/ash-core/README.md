@@ -23,7 +23,7 @@ It provides the abstractions for static resource metadata, action pipelines, val
   - **Field-Level Policies**: Granular attribute authorization and automatic read redaction via `FieldPolicyDef`.
 - **Query & Filter Engine**: Composable, type-safe query builder (`Query<R, D>`) supporting relational joins, aggregations, keyset (`page_keyset`), and offset (`page_offset`) pagination.
 - **Preparations Engine**: Query preparations on read actions that inject default filters, sorting, limits, and offsets.
-- **Expressions & Calculations**: Rich AST (`Expr`) supporting arithmetic, SQL string functions, coalesce, conditionals, and custom functions.
+- **Unified Expressions, Filters & Calculations**: Single owned `Expr` AST (modeled on Elixir `Ash.Expr`) shared across filters (`Filter(Expr)`), calculations (`CalculationSource::{Expr, Custom}`), policy `expr(...)` checks, aggregate filters, and atomic updates, backed by one template filler (`fill_template`) and one 3VL evaluator (`eval_expr`).
 - **Type-Safe Multi-Store Routing (`StoreRegistry` / `StoreTag`)**: Route operations across multiple instances of the same database engine (e.g. primary vs audit SQLite) or 3rd-party data layers with zero core changes and optional compile-time presence verification (`HasStore`).
 - **Tenant & Context Metadata**: Runtime-bound tenant isolation (`runtime.bind(actor, tenant)`) and arbitrary request metadata propagation to `ValidationContext`, `ChangeContext`, and generic actions. Event metadata requires an explicit allowlist.
 - **Transactional Pipelines (`Multi`)**: Composable atomic batches inspired by `Ash.Multi`. Steps can create, update, destroy, or compute derived data, guaranteeing all-or-nothing rollback on failure.

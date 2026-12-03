@@ -2,7 +2,7 @@
 //! and `not` lists, a `<Resource>Filter<Field>` input for each attribute, aggregate and
 //! calculation, and the related resource's filter input for each relationship.
 
-use ash_core::{AttrType, Filter, ResourceDef, Value};
+use ash_core::{AttrType, Expr, Filter, ResourceDef, Value};
 use async_graphql::Value as GqlValue;
 use async_graphql::dynamic::*;
 
@@ -176,7 +176,7 @@ fn parse_filter(
         {
             let destination = (rel.destination)();
             let inner = parse_filter(destination, nested)?;
-            if inner != Filter::True {
+            if !inner.is_true() {
                 filters.push(Filter::related(rel.name, inner));
             }
         }
@@ -195,22 +195,22 @@ fn parse_filter(
     };
     let and = list("and")?;
     if !and.is_empty() {
-        filters.push(Filter::And(and));
+        filters.push(Filter::and(and));
     }
     let or = list("or")?;
     if !or.is_empty() {
-        filters.push(Filter::Or(or));
+        filters.push(Filter::or(or));
     }
     // `not: [a, b]` excludes records matching all of them, as AshGraphql reads it.
     let not = list("not")?;
     if !not.is_empty() {
-        filters.push(Filter::Not(Box::new(Filter::And(not))));
+        filters.push(!Filter::and(not));
     }
 
     Ok(match filters.len() {
-        0 => Filter::True,
+        0 => Filter::true_(),
         1 => filters.remove(0),
-        _ => Filter::And(filters),
+        _ => Filter::and(filters),
     })
 }
 
@@ -270,8 +270,14 @@ fn parse_field_filter(
                     !Filter::is_nil(field)
                 }
             }
-            "eq" => Filter::eq(field, parse(value)?),
-            "notEq" => Filter::ne(field, parse(value)?),
+            "eq" => match parse(value)? {
+                Value::Null => Filter::is_nil(field),
+                v => Filter::eq(field, v),
+            },
+            "notEq" => match parse(value)? {
+                Value::Null => !Filter::is_nil(field),
+                v => Filter::ne(field, v),
+            },
             "lessThan" => Filter::lt(field, parse(value)?),
             "greaterThan" => Filter::gt(field, parse(value)?),
             "lessThanOrEqual" => Filter::lte(field, parse(value)?),
@@ -284,14 +290,12 @@ fn parse_field_filter(
                 Filter::in_list(field, values)
             }
             // Null-safe equality: nulls are equal to each other and to nothing else.
-            "isDistinctFrom" => match parse(value)? {
-                Value::Null => !Filter::is_nil(field),
-                v => Filter::or([Filter::is_nil(field), Filter::ne(field, v)]),
-            },
-            "isNotDistinctFrom" => match parse(value)? {
-                Value::Null => Filter::is_nil(field),
-                v => Filter::eq(field, v),
-            },
+            "isDistinctFrom" => {
+                Filter::from_expr(Expr::field(field).is_distinct_from(Expr::lit(parse(value)?)))
+            }
+            "isNotDistinctFrom" => {
+                Filter::from_expr(Expr::field(field).is_not_distinct_from(Expr::lit(parse(value)?)))
+            }
             "contains" => Filter::contains(field, text()?),
             "stringStartsWith" => Filter::starts_with(field, text()?),
             "stringEndsWith" => Filter::ends_with(field, text()?),

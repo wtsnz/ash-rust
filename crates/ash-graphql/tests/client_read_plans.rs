@@ -163,7 +163,7 @@ async fn subscriptions_reject_default_read_predicates_that_need_relationship_dat
         &[ActionDef::read("read")
             .primary()
             .preparations(&[PreparationDef::Filter(|| {
-                TrustedExpr::Filter(Filter::related("tags", Filter::True))
+                TrustedExpr::Filter(Filter::related("tags", Filter::true_()))
             })])];
     let resource = Box::leak(Box::new(ResourceDef {
         actions: READ,

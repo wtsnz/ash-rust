@@ -14,8 +14,7 @@ It enables lightning-fast unit testing, local prototyping, and embedded executio
 
 - **`Memory` Data Layer**: Implements `ash_core::DataLayer` backed by `Arc<Mutex<HashMap<String, HashMap<Uuid, FieldMap>>>>>`.
 - **Full In-Memory Query Engine**:
-  - Filter evaluation (`Eq`, `Gt`, `Gte`, `Lt`, `Lte`, `Nil`, `And`, `Or`, `Not`).
-  - Expression and calculations evaluation.
+  - Unified `Expr` evaluation for filters, calculations, policy checks, aggregate filters, and atomic updates via `ash_core::eval_expr` and `EvalHost`.
   - Multi-attribute sorting.
   - Relationships resolution (`belongs_to`, `has_one`, `has_many`, `many_to_many` via join tables).
   - Aggregates computation (`count`, `exists`, `sum`, `first`) with custom filter predicates.
