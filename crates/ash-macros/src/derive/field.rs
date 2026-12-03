@@ -140,7 +140,12 @@ impl FieldSpec {
                 ::ash_core::CalculationDef::new(
                     #name,
                     ::ash_core::AttrType::Integer,
-                    ::ash_core::Expr::StringLength(#source),
+                    ::ash_core::ExprSource::cached(|| {
+                        static CACHE: ::std::sync::OnceLock<::ash_core::StaticExpr> = ::std::sync::OnceLock::new();
+                        CACHE.get_or_init(|| ::ash_core::StaticExpr::new(
+                            ::ash_core::Expr::field(#source).string_length()
+                        ))
+                    }),
                 )
             }),
             _ => None,

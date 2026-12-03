@@ -3,13 +3,14 @@ mod aggregates;
 mod attributes;
 mod calculations;
 mod checks;
-mod statements;
+pub(crate) mod expr;
 mod helpers;
 mod identities;
 mod indexes;
 mod policies;
 mod recover;
 mod relationships;
+mod statements;
 
 use super::ast::*;
 use crate::ast_helpers::combine_errors;
@@ -410,8 +411,7 @@ fn parse_from_stream(input: ParseStream, errors: &mut Vec<Error>) -> ResourceDef
                 }
                 let _ = helpers::optional_semi(input);
             } else if section_ident == "statements" {
-                if let Some(parsed) =
-                    parse_braced_with(input, errors, statements::parse_statements)
+                if let Some(parsed) = parse_braced_with(input, errors, statements::parse_statements)
                 {
                     statements = parsed;
                 }
@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     fn test_quoted_calculation_string_is_an_error() {
-        use crate::define::ast::CalculationExprSpec;
+        use crate::define::ast::{BuiltinFnSpec, CalculationBodySpec, ExprSpec};
 
         let tokens = quote! {
             TestResource {
@@ -900,10 +900,17 @@ mod tests {
             parsed.errors
         );
         match &parsed.def.calculations[0].expr {
-            CalculationExprSpec::StringLength(field) => {
-                assert_eq!(field.to_string(), "subject");
-            }
-            other => panic!("expected StringLength ident, got {other:?}"),
+            CalculationBodySpec::Expr(ExprSpec::Call {
+                func: BuiltinFnSpec::StringLength,
+                args,
+                ..
+            }) => match args.as_slice() {
+                [ExprSpec::Ref { path, field }] if path.is_empty() => {
+                    assert_eq!(field.to_string(), "subject");
+                }
+                other => panic!("expected Ref(subject), got {other:?}"),
+            },
+            other => panic!("expected StringLength call, got {other:?}"),
         }
     }
 
@@ -1198,8 +1205,9 @@ mod tests {
             }
         });
         assert!(
-            err.to_string()
-                .contains("`include` needs a btree, gist, or spgist index; Postgres has no INCLUDE for `gin`"),
+            err.to_string().contains(
+                "`include` needs a btree, gist, or spgist index; Postgres has no INCLUDE for `gin`"
+            ),
             "got: {err}"
         );
     }

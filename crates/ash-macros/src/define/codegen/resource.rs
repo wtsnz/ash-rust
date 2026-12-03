@@ -1,9 +1,9 @@
-use super::calculations::calc_expr_to_tokens;
-use super::policies::lit_to_const_value;
+use super::calculations::expr_source_tokens;
 use crate::ast_helpers::{
-    argument_attr_type, is_bool, is_integer, is_string, is_uuid, option_inner, screaming_snake, snake_case,
+    argument_attr_type, is_bool, is_integer, is_string, is_uuid, option_inner, screaming_snake,
+    snake_case,
 };
-use crate::define::ast::{AggregateFilterSpec, AggregateKindSpec, RelType, ResourceDefinition};
+use crate::define::ast::{AggregateKindSpec, CalculationBodySpec, RelType, ResourceDefinition};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Error, Result, Type};
@@ -134,7 +134,9 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
     // A field a field policy may hide that isn't an `Option` is held as `Guarded`: its
     // value, or forbidden, as Ash holds a hidden field whatever its type.
     let guarded = |a: &crate::define::ast::AttributeSpec| {
-        option_inner(&a.ty).is_none() && !a.pk && def.field_policies.iter().any(|fp| fp.field == a.ident)
+        option_inner(&a.ty).is_none()
+            && !a.pk
+            && def.field_policies.iter().any(|fp| fp.field == a.ident)
     };
 
     // 1. Struct fields
@@ -381,54 +383,72 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
     let mut calc_defs = Vec::new();
     for c in &def.calculations {
         let name_str = c.ident.to_string();
-        let inner = option_inner(&c.ty).unwrap_or(&c.ty);
-        let ty_tokens = if is_string(inner) {
-            quote! { ::ash_core::AttrType::String }
-        } else if is_integer(inner) {
-            quote! { ::ash_core::AttrType::Integer }
-        } else if is_bool(inner) {
-            quote! { ::ash_core::AttrType::Boolean }
-        } else if is_uuid(inner) {
-            quote! { ::ash_core::AttrType::Uuid }
-        } else {
-            quote! { ::ash_core::AttrType::String }
-        };
-        let expr_tokens = calc_expr_to_tokens(&c.expr);
-        if c.arguments.is_empty() {
-            calc_defs.push(quote! {
-                ::ash_core::CalculationDef::new(
-                    #name_str,
-                    #ty_tokens,
-                    #expr_tokens,
-                )
-            });
-        } else {
-            let arg_defs: Vec<_> = c
-                .arguments
-                .iter()
-                .map(|arg| {
-                    let arg_name = arg.name.to_string();
-                    let arg_ty = &arg.ty;
-                    let arg_allow_nil = option_inner(arg_ty).is_some();
-                    let arg_type_tok = argument_attr_type(arg_ty);
-                    quote! {
-                        ::ash_core::ArgumentDef {
-                            name: #arg_name,
-                            ty: #arg_type_tok,
-                            allow_nil: #arg_allow_nil,
-                            default: ::std::option::Option::None,
-                        }
+        let ty_tokens = argument_attr_type(&c.ty);
+        let dependencies = c.dependencies.as_ref().map(|fields| {
+            let fields: Vec<_> = fields.iter().map(ToString::to_string).collect();
+            quote! { .dependencies(&[#(#fields),*]) }
+        });
+        let declassify = c.declassify.then(|| quote! { .declassify() });
+        let arg_defs: Vec<_> = c
+            .arguments
+            .iter()
+            .map(|arg| {
+                let arg_name = arg.name.to_string();
+                let arg_ty = &arg.ty;
+                let arg_allow_nil = option_inner(arg_ty).is_some();
+                let arg_type_tok = argument_attr_type(arg_ty);
+                quote! {
+                    ::ash_core::ArgumentDef {
+                        name: #arg_name,
+                        ty: #arg_type_tok,
+                        allow_nil: #arg_allow_nil,
+                        default: ::std::option::Option::None,
                     }
-                })
-                .collect();
-            calc_defs.push(quote! {
-                ::ash_core::CalculationDef::with_arguments(
-                    #name_str,
-                    #ty_tokens,
-                    #expr_tokens,
-                    &[#(#arg_defs),*],
-                )
-            });
+                }
+            })
+            .collect();
+        match &c.expr {
+            CalculationBodySpec::Expr(expr) => {
+                let src_tokens = expr_source_tokens(expr);
+                if arg_defs.is_empty() {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::new(
+                            #name_str,
+                            #ty_tokens,
+                            #src_tokens,
+                        ) #dependencies #declassify
+                    });
+                } else {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::with_arguments(
+                            #name_str,
+                            #ty_tokens,
+                            #src_tokens,
+                            &[#(#arg_defs),*],
+                        ) #dependencies #declassify
+                    });
+                }
+            }
+            CalculationBodySpec::Custom(path) => {
+                if arg_defs.is_empty() {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::custom(
+                            #name_str,
+                            #ty_tokens,
+                            #path,
+                        ) #dependencies #declassify
+                    });
+                } else {
+                    calc_defs.push(quote! {
+                        ::ash_core::CalculationDef::custom_with_arguments(
+                            #name_str,
+                            #ty_tokens,
+                            #path,
+                            &[#(#arg_defs),*],
+                        ) #dependencies #declassify
+                    });
+                }
+            }
         }
     }
 
@@ -475,19 +495,9 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
 
         let filter_tokens = match &agg.filter {
             None => quote! { ::std::option::Option::None },
-            Some(AggregateFilterSpec::Eq { field, value }) => {
-                let f_str = field.to_string();
-                let const_val = lit_to_const_value(value)?;
-                quote! {
-                    ::std::option::Option::Some(::ash_core::AggregateFilter::Eq(#f_str, #const_val))
-                }
-            }
-            Some(AggregateFilterSpec::Ne { field, value }) => {
-                let f_str = field.to_string();
-                let const_val = lit_to_const_value(value)?;
-                quote! {
-                    ::std::option::Option::Some(::ash_core::AggregateFilter::Ne(#f_str, #const_val))
-                }
+            Some(expr) => {
+                let src = expr_source_tokens(expr);
+                quote! { ::std::option::Option::Some(#src) }
             }
         };
 
@@ -826,7 +836,15 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
         } else if is_uuid(inner) {
             from_inits.push(quote! { #id: ::ash_core::optional_uuid(fields, #name_str)? });
         } else {
-            from_inits.push(quote! { #id: ::ash_core::optional_int(fields, #name_str)? });
+            from_inits.push(quote! {
+                #id: match fields.get(#name_str) {
+                    ::std::option::Option::Some(::ash_core::Value::Null)
+                    | ::std::option::Option::None => ::std::option::Option::None,
+                    ::std::option::Option::Some(v) => {
+                        ::std::option::Option::Some(<#inner as ::ash_core::AshType>::from_value(v)?)
+                    }
+                }
+            });
         }
     }
     for agg in &def.aggregates {
@@ -858,7 +876,15 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
         } else if is_uuid(inner) {
             from_inits.push(quote! { #id: ::ash_core::optional_uuid(fields, #name_str)? });
         } else {
-            from_inits.push(quote! { #id: ::ash_core::optional_int(fields, #name_str)? });
+            from_inits.push(quote! {
+                #id: match fields.get(#name_str) {
+                    ::std::option::Option::Some(::ash_core::Value::Null)
+                    | ::std::option::Option::None => ::std::option::Option::None,
+                    ::std::option::Option::Some(v) => {
+                        ::std::option::Option::Some(<#inner as ::ash_core::AshType>::from_value(v)?)
+                    }
+                }
+            });
         }
     }
     for r in &def.relationships {
@@ -924,7 +950,9 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
                         ::ash_core::Attr::new(#name_str);
                 });
             }
-        } else if (a.pk && is_uuid(ty)) || (!a.pk && (is_uuid(ty) || option_inner(ty).is_some_and(is_uuid))) {
+        } else if (a.pk && is_uuid(ty))
+            || (!a.pk && (is_uuid(ty) || option_inner(ty).is_some_and(is_uuid)))
+        {
             field_consts.push(quote! {
                 #(#o_attrs)*
                 pub const #id: ::ash_core::Attr<super::#resource, ::uuid::Uuid> =
@@ -1278,10 +1306,20 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
     // Each generic action with a `run` of its own, run by name: its input from values,
     // its result as one, as an API serving actions by name runs them.
     let mut generic_arms = Vec::new();
-    for act in def.actions.iter().filter(|act| act.kind == crate::define::ast::ActionKind::Generic && act.accept.is_empty()) {
-        let Some(run_expr) = &act.run_expr else { continue };
+    for act in def
+        .actions
+        .iter()
+        .filter(|act| act.kind == crate::define::ast::ActionKind::Generic && act.accept.is_empty())
+    {
+        let Some(run_expr) = &act.run_expr else {
+            continue;
+        };
         let name_str = act.name.to_string();
-        let input_struct = format_ident!("{}{}Input", resource, crate::ast_helpers::pascal_case(&name_str));
+        let input_struct = format_ident!(
+            "{}{}Input",
+            resource,
+            crate::ast_helpers::pascal_case(&name_str)
+        );
         let returns_ty = act.returns.clone().unwrap_or_else(|| syn::parse_quote!(()));
         let names: Vec<&syn::Ident> = act.arguments.iter().map(|arg| &arg.name).collect();
         let extracts = act.arguments.iter().map(|arg| {
@@ -1315,10 +1353,17 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
                 }
             }
         });
-        let call = |ctx: TokenStream| quote! {
-            let input = #input_struct { ctx: #ctx, #(#names,)* };
-            let fut = __call(#run_expr, input);
-            ::ash_core::run::<#resource, D, #returns_ty, _, _>(#ctx, #name_str, move || fut).await
+        let call = |ctx: TokenStream| {
+            quote! {
+                let input = #input_struct { ctx: #ctx, #(#names,)* };
+                let fut = __call(#run_expr, input);
+                ::ash_core::run::<#resource, D, #returns_ty, _, _>(#ctx, #name_str, move || async move {
+                        let value = fut.await?;
+                        #[allow(unused_imports)]
+                        use ::ash_core::returned::{AshOutput as _, OpaqueOutput as _};
+                        Ok((&&::ash_core::returned::PendingOutput::new(value)).output())
+                    }).await
+            }
         };
         let ran = if act.transaction {
             let inner = call(quote! { &tx });
@@ -1331,10 +1376,10 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
             quote! {
                 #[allow(unused_imports)]
                 use ::ash_core::returned::{AsAshValue as _, AsSerializedValue as _, NoValue as _};
-                (&&::ash_core::returned::Returned(__result)).value()
+                (&&::ash_core::returned::Returned(__result)).value().map(::ash_core::PresentedValue::Scalar)
             }
         } else {
-            quote! { let _ = __result; ::std::result::Result::Ok(::ash_core::Value::Null) }
+            quote! { let _ = __result; ::std::result::Result::Ok(::ash_core::PresentedValue::Scalar(::ash_core::Value::Null)) }
         };
         generic_arms.push(quote! {
             #name_str => {
@@ -1346,7 +1391,8 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
                     f(input)
                 }
                 #(#extracts)*
-                let __result: #returns_ty = #ran;
+                let (__result, __presented) = (#ran).into_parts();
+                if let Some(value) = __presented { return Ok(value); }
                 #value
             }
         });
@@ -1359,7 +1405,7 @@ pub fn expand_resource_struct(def: &ResourceDefinition) -> Result<TokenStream> {
                 ctx: &'a ::ash_core::Context<D>,
                 action: &'a str,
                 __input: ::ash_core::FieldMap,
-            ) -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ::ash_core::Result<::ash_core::Value>> + ::std::marker::Send + 'a>> {
+            ) -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ::ash_core::Result<::ash_core::PresentedValue>> + ::std::marker::Send + 'a>> {
                 ::std::boxed::Box::pin(async move {
                     match action {
                         #(#generic_arms)*

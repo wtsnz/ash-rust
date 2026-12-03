@@ -37,7 +37,7 @@ impl<D: FleetDb> Harness<D> {
         let mailer = MemoryMailer::new();
         let app = Lagrange::new(fleet, telemetry().await, mailer.clone());
         let sol = seed::sol(&app).await.expect("seed the Sol system");
-        let ctx = seed::contexts(&app, &sol);
+        let ctx = seed::contexts(&app, &sol).expect("sign in the crew");
         Self {
             backend,
             app,
@@ -55,15 +55,16 @@ impl<D: FleetDb> Harness<D> {
 
     /// The customs officer, inspecting cargo of `line`.
     pub fn customs(&self, line: &str) -> Context<D> {
-        self.ctx["Chen"].clone().with_tenant(line)
+        self.app
+            .runtime()
+            .bind(self.ctx["Chen"].actor().cloned(), Some(line.into()))
     }
 }
 
 /// A telemetry database, created in memory.
 pub async fn telemetry() -> Sqlite {
     let telemetry = Sqlite::memory().await.unwrap();
-    lagrange::Telemetry::new(telemetry.clone())
-        .install()
+    lagrange::Telemetry::install(&ash_core::Runtime::new(telemetry.clone()))
         .await
         .unwrap();
     telemetry
@@ -90,7 +91,9 @@ pub async fn postgres_fleet() -> Option<Postgres> {
         return None;
     };
     // Setup SQL runs through a pool of its own: the data layer's is tokio-postgres's.
-    let admin = sqlx::PgPool::connect(&base).await.expect("connect to DATABASE_URL");
+    let admin = sqlx::PgPool::connect(&base)
+        .await
+        .expect("connect to DATABASE_URL");
     // Extensions are database-wide and racing `CREATE EXTENSION` calls collide, so
     // install them once, under a lock, before any schema migrates.
     let mut tx = admin.begin().await.unwrap();

@@ -2,7 +2,7 @@
 //! and `not` lists, a `<Resource>Filter<Field>` input for each attribute, aggregate and
 //! calculation, and the related resource's filter input for each relationship.
 
-use ash_core::{AttrType, Filter, ResourceDef, Value};
+use ash_core::{AttrType, Expr, Filter, ResourceDef, Value};
 use async_graphql::Value as GqlValue;
 use async_graphql::dynamic::*;
 
@@ -26,8 +26,10 @@ fn is_text(ty: AttrType) -> bool {
 
 /// Whether a field of this type can be filtered at all.
 fn filterable(ty: AttrType) -> bool {
-    !matches!(ty, AttrType::Map | AttrType::Array { .. } | AttrType::Vector { .. } | AttrType::Binary)
-        && !ty.is_map_like()
+    !matches!(
+        ty,
+        AttrType::Map | AttrType::Array { .. } | AttrType::Vector { .. } | AttrType::Binary
+    ) && !ty.is_map_like()
 }
 
 /// The operators every filterable field takes, and those text fields add.
@@ -41,7 +43,13 @@ const OPERATORS: &[&str] = &[
     "isDistinctFrom",
     "isNotDistinctFrom",
 ];
-const TEXT_OPERATORS: &[&str] = &["contains", "stringStartsWith", "stringEndsWith", "like", "ilike"];
+const TEXT_OPERATORS: &[&str] = &[
+    "contains",
+    "stringStartsWith",
+    "stringEndsWith",
+    "like",
+    "ilike",
+];
 
 fn field_filter(name: String, ty: AttrType, items_nullable: bool) -> InputObject {
     let scalar = graphql_type_name(ty);
@@ -87,6 +95,9 @@ pub fn register_resource_filter_inputs(
         builder.register(field_filter(input, ty, items_nullable))
     };
     for attr in resource.attributes {
+        if resource.sensitive_attribute(attr.name) {
+            continue;
+        }
         builder = add(builder, attr.name, attr.ty, attr.allow_nil);
     }
     for agg in resource.aggregates {
@@ -114,21 +125,31 @@ fn field_type(resource: &ResourceDef, field: &str) -> Option<AttrType> {
         .or_else(|| resource.calculation(field).map(|calc| calc.ty))
 }
 
-/// Parses a `<Resource>FilterInput` into a [`Filter`] as `actor` may run it: fields its
-/// field policies hide read as null where they're hidden, as Ash reads a client's filter
-/// ([`ash_core::guard_input_filter`]). It reads the value as given (an argument's, or one
-/// a selection holds), so a relationship selected with a filter can be loaded ahead of
-/// its field.
+/// Parse client input while retaining its provenance. The scope-bound core planner
+/// applies field visibility and resolves relationship reads before execution.
 pub fn parse_resource_filter(
     resource: &'static ResourceDef,
-    actor: Option<&ash_core::Actor>,
     value: &GqlValue,
-) -> Result<Filter, async_graphql::Error> {
-    let filter = parse_filter(resource, value)?;
-    ash_core::guard_input_filter(resource, actor, filter).map_err(|e| async_graphql::Error::new(e.to_string()))
+) -> Result<ash_core::ClientExpr<Filter>, async_graphql::Error> {
+    parse_filter(resource, value).map(ash_core::ClientExpr::new)
 }
 
-fn parse_filter(resource: &'static ResourceDef, value: &GqlValue) -> Result<Filter, async_graphql::Error> {
+// Validate dependencies before field guards can simplify a hidden derived filter away.
+pub(crate) fn parse_subscription_filter(
+    resource: &'static ResourceDef,
+    value: &GqlValue,
+) -> Result<ash_core::ClientExpr<Filter>, async_graphql::Error> {
+    let filter = parse_filter(resource, value)?;
+    filter
+        .validate_snapshot(resource)
+        .map_err(|error| async_graphql::Error::new(error.to_string()))?;
+    Ok(ash_core::ClientExpr::new(filter))
+}
+
+fn parse_filter(
+    resource: &'static ResourceDef,
+    value: &GqlValue,
+) -> Result<Filter, async_graphql::Error> {
     let obj = object(value)?;
     let mut filters = Vec::new();
 
@@ -155,7 +176,7 @@ fn parse_filter(resource: &'static ResourceDef, value: &GqlValue) -> Result<Filt
         {
             let destination = (rel.destination)();
             let inner = parse_filter(destination, nested)?;
-            if inner != Filter::True {
+            if !inner.is_true() {
                 filters.push(Filter::related(rel.name, inner));
             }
         }
@@ -174,27 +195,30 @@ fn parse_filter(resource: &'static ResourceDef, value: &GqlValue) -> Result<Filt
     };
     let and = list("and")?;
     if !and.is_empty() {
-        filters.push(Filter::And(and));
+        filters.push(Filter::and(and));
     }
     let or = list("or")?;
     if !or.is_empty() {
-        filters.push(Filter::Or(or));
+        filters.push(Filter::or(or));
     }
     // `not: [a, b]` excludes records matching all of them, as AshGraphql reads it.
     let not = list("not")?;
     if !not.is_empty() {
-        filters.push(Filter::Not(Box::new(Filter::And(not))));
+        filters.push(!Filter::and(not));
     }
 
     Ok(match filters.len() {
-        0 => Filter::True,
+        0 => Filter::true_(),
         1 => filters.remove(0),
-        _ => Filter::And(filters),
+        _ => Filter::and(filters),
     })
 }
 
 /// The input object `value` holds.
-fn object(value: &GqlValue) -> Result<&async_graphql::indexmap::IndexMap<async_graphql::Name, GqlValue>, async_graphql::Error> {
+fn object(
+    value: &GqlValue,
+) -> Result<&async_graphql::indexmap::IndexMap<async_graphql::Name, GqlValue>, async_graphql::Error>
+{
     match value {
         GqlValue::Object(obj) => Ok(obj),
         _ => Err(async_graphql::Error::new("internal: not an object")),
@@ -217,7 +241,9 @@ fn parse_field_filter(
     let mut filters = Vec::new();
     for (op, value) in ops {
         let op = op.as_str();
-        if matches!(value, GqlValue::Null) && !matches!(op, "eq" | "isDistinctFrom" | "isNotDistinctFrom") {
+        if matches!(value, GqlValue::Null)
+            && !matches!(op, "eq" | "isDistinctFrom" | "isNotDistinctFrom")
+        {
             continue;
         }
         let parse = |value: &GqlValue| -> Result<Value, async_graphql::Error> {
@@ -244,8 +270,14 @@ fn parse_field_filter(
                     !Filter::is_nil(field)
                 }
             }
-            "eq" => Filter::eq(field, parse(value)?),
-            "notEq" => Filter::ne(field, parse(value)?),
+            "eq" => match parse(value)? {
+                Value::Null => Filter::is_nil(field),
+                v => Filter::eq(field, v),
+            },
+            "notEq" => match parse(value)? {
+                Value::Null => !Filter::is_nil(field),
+                v => Filter::ne(field, v),
+            },
             "lessThan" => Filter::lt(field, parse(value)?),
             "greaterThan" => Filter::gt(field, parse(value)?),
             "lessThanOrEqual" => Filter::lte(field, parse(value)?),
@@ -258,14 +290,12 @@ fn parse_field_filter(
                 Filter::in_list(field, values)
             }
             // Null-safe equality: nulls are equal to each other and to nothing else.
-            "isDistinctFrom" => match parse(value)? {
-                Value::Null => !Filter::is_nil(field),
-                v => Filter::or([Filter::is_nil(field), Filter::ne(field, v)]),
-            },
-            "isNotDistinctFrom" => match parse(value)? {
-                Value::Null => Filter::is_nil(field),
-                v => Filter::eq(field, v),
-            },
+            "isDistinctFrom" => {
+                Filter::from_expr(Expr::field(field).is_distinct_from(Expr::lit(parse(value)?)))
+            }
+            "isNotDistinctFrom" => {
+                Filter::from_expr(Expr::field(field).is_not_distinct_from(Expr::lit(parse(value)?)))
+            }
             "contains" => Filter::contains(field, text()?),
             "stringStartsWith" => Filter::starts_with(field, text()?),
             "stringEndsWith" => Filter::ends_with(field, text()?),

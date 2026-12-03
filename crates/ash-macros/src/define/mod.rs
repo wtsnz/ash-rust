@@ -1,6 +1,6 @@
 pub mod ast;
-mod codegen;
-mod parse;
+pub(crate) mod codegen;
+pub(crate) mod parse;
 mod token_walk;
 mod validate;
 

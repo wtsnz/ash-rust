@@ -16,6 +16,9 @@ pub fn action_named<'a>(def: &'a ResourceDef, name: &str) -> Result<&'a ActionDe
 
 pub fn read_action<'a>(def: &'a ResourceDef, name: Option<&str>) -> Result<&'a ActionDef> {
     let action = match name {
+        Some(name) if def.action(name).is_none() && name == def.default_read().name => {
+            def.default_read()
+        }
         Some(name) => action_named(def, name)?,
         None => def.default_read(),
     };
@@ -55,7 +58,11 @@ pub fn pk_name(def: &ResourceDef) -> Result<&'static str> {
         .ok_or(Error::NoPrimaryKey(def.name))
 }
 
-pub fn split_input(resource: &ResourceDef, action: &ActionDef, input: FieldMap) -> Result<(FieldMap, FieldMap)> {
+pub fn split_input(
+    resource: &ResourceDef,
+    action: &ActionDef,
+    input: FieldMap,
+) -> Result<(FieldMap, FieldMap)> {
     let mut fields = FieldMap::new();
     let mut arguments = FieldMap::new();
     for (field, mut value) in input {
@@ -101,7 +108,6 @@ pub(crate) fn cast_text(ty: AttrType, value: &mut Value) {
     }
 }
 
-
 /// Gives a new record its generated primary key where it has none: a UUID made here, as
 /// Ash's `uuid_primary_key`. Any other generated key (an integer, as Ash's
 /// `integer_primary_key`) the data layer assigns as it writes the record.
@@ -122,6 +128,7 @@ pub(crate) fn new_pk(def: &ResourceDef, fields: &FieldMap) -> Result<Value> {
 }
 
 pub fn apply_changes(
+    resource: &ResourceDef,
     fields: &mut FieldMap,
     action: &ActionDef,
     actor: Option<&Actor>,
@@ -131,6 +138,7 @@ pub fn apply_changes(
     let mut after_actions = Vec::new();
     let mut after_transactions = Vec::new();
     apply_changes_with_context(
+        resource,
         fields,
         action,
         actor,
@@ -143,8 +151,9 @@ pub fn apply_changes(
     )
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn apply_changes_with_hooks(
+    resource: &ResourceDef,
     fields: &mut FieldMap,
     action: &ActionDef,
     actor: Option<&Actor>,
@@ -154,6 +163,7 @@ pub fn apply_changes_with_hooks(
     after_transactions: &mut Vec<crate::action::DynamicAfterTransactionHook>,
 ) -> Result<()> {
     apply_changes_with_context(
+        resource,
         fields,
         action,
         actor,
@@ -168,6 +178,7 @@ pub fn apply_changes_with_hooks(
 
 #[allow(clippy::too_many_arguments)]
 pub fn apply_changes_with_context(
+    resource: &ResourceDef,
     fields: &mut FieldMap,
     action: &ActionDef,
     actor: Option<&Actor>,
@@ -191,7 +202,10 @@ pub fn apply_changes_with_context(
             },
             Change::RelateActor { field } => {
                 let actor = actor.ok_or(Error::Forbidden)?;
-                fields.insert((*field).to_string(), Value::Uuid(actor.id));
+                fields.insert(
+                    (*field).to_string(),
+                    relate_actor_value(resource, field, actor)?,
+                );
             }
             Change::SetFromArgument { field, argument } => {
                 if let Some(val) = arguments.get(*argument) {
@@ -232,7 +246,16 @@ pub fn apply_changes_with_context(
             // The lock version moves as the update is prepared; it's checked as it's written.
             Change::ManageRelationship { .. } | Change::OptimisticLock { .. } => {}
             Change::AtomicUpdate { field, expr } => {
-                let value = crate::expr::eval_with_args(expr, fields, arguments)?;
+                let atomic_update = crate::atomic::AtomicUpdate::default();
+                let env = crate::expr::TemplateEnv::from_parts(actor, tenant, metadata)
+                    .with_arguments(arguments)
+                    .with_argument_defs(action.arguments)
+                    .with_atomic_update(&atomic_update);
+                let resolved = expr.resolve(&env)?;
+                let value = crate::expr::eval_expr(
+                    &resolved,
+                    &crate::expr::EvalContext::record(resource, fields),
+                )?;
                 fields.insert((*field).to_string(), value);
             }
             Change::Func(f) => {
@@ -251,6 +274,39 @@ pub fn apply_changes_with_context(
         }
     }
     Ok(())
+}
+
+/// The value `change relate_actor(field)` writes: the actor's key as the field's type.
+/// A field that is a `belongs_to` foreign key or the resource's own primary key also
+/// requires the actor's principal resource to be the one it relates to.
+pub(crate) fn relate_actor_value(
+    resource: &ResourceDef,
+    field: &str,
+    actor: &Actor,
+) -> Result<Value> {
+    let attribute = resource.attribute(field).ok_or_else(|| {
+        Error::Invalid(format!(
+            "`relate_actor({field})` names no attribute on `{}`",
+            resource.name
+        ))
+    })?;
+    if let (Some(actual), Some(expected)) = (actor.resource(), resource.actor_resource_for(field))
+        && actual != expected
+    {
+        return Err(Error::Invalid(format!(
+            "actor of resource `{actual}` cannot relate to `{field}` on `{}`: it relates to a \
+             `{expected}` actor",
+            resource.name
+        )));
+    }
+    actor
+        .id
+        .value_for(attribute.ty)
+        .ok_or_else(|| Error::TypeMismatch {
+            field: field.to_string(),
+            expected: attribute.ty.name().into(),
+            got: actor.id.type_name().into(),
+        })
 }
 
 pub fn run_validations(
@@ -287,12 +343,21 @@ pub fn run_validations_with_context(
     // Every validation runs, and every failure is reported, as Ash's are.
     let mut errors = Vec::new();
     for validation in action.validations {
-        let ctx = crate::action::ValidationContext { record, fields, actor, tenant, metadata, arguments };
+        let ctx = crate::action::ValidationContext {
+            record,
+            fields,
+            actor,
+            tenant,
+            metadata,
+            arguments,
+        };
         let result = match validation {
             Validation::Present { field }
             | Validation::StringLength { field, .. }
             | Validation::OneOf { field, .. }
-            | Validation::Numericality { field, .. } => check_builtin_validation(validation, get_val(field)),
+            | Validation::Numericality { field, .. } => {
+                check_builtin_validation(validation, get_val(field))
+            }
             Validation::Custom(c) => c.validate(&ctx),
             Validation::Func(f) => f(&ctx),
         };
@@ -305,7 +370,10 @@ pub fn run_validations_with_context(
 
 /// Checks a built-in validation (`present`, `string_length`, `one_of`, `numericality`)
 /// against the value it validates, as its field will hold it.
-pub(crate) fn check_builtin_validation(validation: &Validation, value: Option<&Value>) -> Result<()> {
+pub(crate) fn check_builtin_validation(
+    validation: &Validation,
+    value: Option<&Value>,
+) -> Result<()> {
     let fails = match *validation {
         Validation::Present { .. } => match value {
             None | Some(Value::Null) => true,
@@ -319,7 +387,9 @@ pub(crate) fn check_builtin_validation(validation: &Validation, value: Option<&V
             }
             _ => false,
         },
-        Validation::OneOf { allowed, .. } => matches!(value, Some(Value::String(s)) if !allowed.contains(&s.as_str())),
+        Validation::OneOf { allowed, .. } => {
+            matches!(value, Some(Value::String(s)) if !allowed.contains(&s.as_str()))
+        }
         Validation::Numericality { field, min, max } => {
             // Integers, and floats and decimals stored as their text, as Ash's
             // numericality checks every kind of number.
@@ -332,7 +402,9 @@ pub(crate) fn check_builtin_validation(validation: &Validation, value: Option<&V
                 },
                 Some(_) => return Err(Error::validation(field, "must be a number", Vec::new())),
             };
-            number.is_some_and(|n| min.is_some_and(|min| n < min as f64) || max.is_some_and(|max| n > max as f64))
+            number.is_some_and(|n| {
+                min.is_some_and(|min| n < min as f64) || max.is_some_and(|max| n > max as f64)
+            })
         }
         Validation::Custom(_) | Validation::Func(_) => false,
     };
@@ -376,10 +448,7 @@ pub fn visible_scope(
     tenant: Option<String>,
 ) -> Result<(Option<Filter>, Option<String>)> {
     let (filter, tenant) = apply_tenant_scope(resource, filter, tenant)?;
-    Ok((
-        and_filters(filter, resource.primary_read_filter()),
-        tenant,
-    ))
+    Ok((and_filters(filter, resource.primary_read_filter()), tenant))
 }
 
 /// Stamp or require a tenant on write fields. Attribute strategy writes `tenant` onto `fields`.
@@ -471,9 +540,16 @@ pub(crate) fn check_type(attribute: &AttributeDef, value: &Value) -> Result<()> 
         | (AttrType::String, Value::String(_))
         | (AttrType::Integer, Value::Int(_))
         | (AttrType::Boolean, Value::Bool(_))
-        | (AttrType::Map | AttrType::Embedded(_) | AttrType::TypedMap { .. } | AttrType::Union { .. }, Value::Map(_))
+        | (
+            AttrType::Map
+            | AttrType::Embedded(_)
+            | AttrType::TypedMap { .. }
+            | AttrType::Union { .. },
+            Value::Map(_),
+        )
         | (AttrType::Array { .. }, Value::Array(_)) => true,
-        (AttrType::UtcDatetime { precision }, Value::String(got)) => match precision.normalize(got) {
+        (AttrType::UtcDatetime { precision }, Value::String(got)) => match precision.normalize(got)
+        {
             Ok(_) => true,
             Err(_) => {
                 return Err(Error::Constraint {
@@ -596,9 +672,17 @@ pub(crate) fn prepare_create_fields(def: &ResourceDef, fields: &mut FieldMap) {
 
 /// Values an update sets before its action's changes run: the next lock version, where
 /// the action has an optimistic lock (as Ash's adds one to it), and a new `updated_at`.
-pub(crate) fn prepare_update_fields(def: &ResourceDef, action: &ActionDef, existing: &FieldMap, fields: &mut FieldMap) {
+pub(crate) fn prepare_update_fields(
+    def: &ResourceDef,
+    action: &ActionDef,
+    existing: &FieldMap,
+    fields: &mut FieldMap,
+) {
     for version in action.optimistic_locks() {
-        fields.insert(version.to_string(), crate::engine::next_version(existing.get(version)));
+        fields.insert(
+            version.to_string(),
+            crate::engine::next_version(existing.get(version)),
+        );
     }
     if let Some((_created_at, updated_at)) = def.timestamps {
         fields.insert(

@@ -1,5 +1,5 @@
+use crate::expr::ExprSource;
 use crate::resource::AttrType;
-use crate::value::ConstValue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggregateKind {
@@ -9,18 +9,12 @@ pub enum AggregateKind {
     Sum { field: &'static str },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AggregateFilter {
-    Eq(&'static str, ConstValue),
-    Ne(&'static str, ConstValue),
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct AggregateDef {
     pub name: &'static str,
     pub relationship: &'static str,
     pub kind: AggregateKind,
-    pub filter: Option<AggregateFilter>,
+    pub filter: Option<ExprSource>,
     pub ty: AttrType,
 }
 
@@ -38,7 +32,7 @@ impl AggregateDef {
     pub const fn count_where(
         name: &'static str,
         relationship: &'static str,
-        filter: AggregateFilter,
+        filter: ExprSource,
     ) -> Self {
         Self {
             name,
@@ -62,7 +56,7 @@ impl AggregateDef {
     pub const fn exists_where(
         name: &'static str,
         relationship: &'static str,
-        filter: AggregateFilter,
+        filter: ExprSource,
     ) -> Self {
         Self {
             name,
@@ -93,7 +87,7 @@ impl AggregateDef {
         relationship: &'static str,
         field: &'static str,
         ty: AttrType,
-        filter: AggregateFilter,
+        filter: ExprSource,
     ) -> Self {
         Self {
             name,
@@ -104,11 +98,7 @@ impl AggregateDef {
         }
     }
 
-    pub const fn sum(
-        name: &'static str,
-        relationship: &'static str,
-        field: &'static str,
-    ) -> Self {
+    pub const fn sum(name: &'static str, relationship: &'static str, field: &'static str) -> Self {
         Self {
             name,
             relationship,
@@ -122,7 +112,7 @@ impl AggregateDef {
         name: &'static str,
         relationship: &'static str,
         field: &'static str,
-        filter: AggregateFilter,
+        filter: ExprSource,
     ) -> Self {
         Self {
             name,

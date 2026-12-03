@@ -2,11 +2,13 @@ use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::Ident;
 
-use crate::ast_helpers::{option_inner, pascal_case, snake_case};
+use crate::ast_helpers::{
+    is_bool, is_integer, is_string, is_uuid, option_inner, pascal_case, snake_case,
+};
 use crate::define::ast::{
-    ActionKind, AggregateFilterSpec, AggregateKindSpec, CalculationExprSpec, ChangeSpec,
-    PolicyCheckExpr, PolicyEffectSpec, PolicyWhenSpec, PreparationSpec, RelType,
-    ResourceDefinition, ValidationSpec,
+    ActionKind, AggregateKindSpec, BinaryOpSpec, BuiltinFnSpec, CalculationBodySpec, ChangeSpec,
+    ExprSpec, PolicyCheckExpr, PolicyEffectSpec, PolicyWhenSpec, PreparationSpec, RelType,
+    ResourceDefinition, UnaryOpSpec, ValidationSpec,
 };
 use quote::format_ident;
 use syn::spanned::Spanned;
@@ -33,6 +35,17 @@ fn expand_completion_namespaces(def: &ResourceDefinition) -> TokenStream {
         let ty = &a.ty;
         quote! { pub #id: #ty }
     });
+    let readable_fields = def
+        .attributes
+        .iter()
+        .map(|field| (&field.ident, &field.ty))
+        .chain(
+            def.calculations
+                .iter()
+                .map(|field| (&field.ident, &field.ty)),
+        )
+        .chain(def.aggregates.iter().map(|field| (&field.ident, &field.ty)))
+        .map(|(id, ty)| quote! { pub #id: #ty });
     let rel_fields = def.relationships.iter().map(|r| {
         let id = &r.ident;
         let dest = &r.dest;
@@ -64,6 +77,10 @@ fn expand_completion_namespaces(def: &ResourceDefinition) -> TokenStream {
         #[allow(dead_code, non_camel_case_types)]
         struct __AshAcceptFields {
             #(#attr_fields,)*
+        }
+        #[allow(dead_code, non_camel_case_types)]
+        struct __AshReadableFields {
+            #(#readable_fields,)*
         }
         #[allow(dead_code, non_camel_case_types)]
         struct __AshRelFields {
@@ -202,7 +219,9 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                         __ash_assert_assignable(&__ash_record.#field, &#argument);
                     });
                 }
-                ChangeSpec::RelateActor { field } | ChangeSpec::AtomicUpdate { field, .. } | ChangeSpec::OptimisticLock { field } => {
+                ChangeSpec::RelateActor { field }
+                | ChangeSpec::AtomicUpdate { field, .. }
+                | ChangeSpec::OptimisticLock { field } => {
                     field_probes.push(quote_spanned! { field.span() =>
                         let _ = &__ash_record.#field;
                     });
@@ -247,17 +266,21 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
             match prep {
                 PreparationSpec::Sort { field, .. } => {
                     field_probes.push(ns_field_probe(
-                        &Ident::new("__ash_accept", field.span()),
+                        &Ident::new("__ash_readable", field.span()),
                         field,
                     ));
                 }
                 PreparationSpec::Filter { expr } => {
-                    let filter_tokens = super::actions::filter_expr_to_tokens(expr, resource);
+                    let expr_tokens = super::calculations::expr_to_tokens(expr);
+                    collect_expr_readable_probes(expr, &mut field_probes);
                     field_probes.push(quote! {
-                        let _: ::ash_core::Filter = #filter_tokens;
+                        let _: ::ash_core::Filter = ::ash_core::Filter::from_expr(#expr_tokens);
                     });
                 }
-                PreparationSpec::Limit(_) | PreparationSpec::Offset(_) | PreparationSpec::AfterAction(_) => {}
+                PreparationSpec::TrustedFilter(_)
+                | PreparationSpec::Limit(_)
+                | PreparationSpec::Offset(_)
+                | PreparationSpec::AfterAction(_) => {}
             }
         }
 
@@ -310,10 +333,7 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
         quote! {}
     };
 
-    let calc_mod = format_ident!(
-        "__ash_{}_calc_probe",
-        snake_case(&resource.to_string())
-    );
+    let calc_mod = format_ident!("__ash_{}_calc_probe", snake_case(&resource.to_string()));
     let calc_helpers = if def.calculations.is_empty() {
         quote! {}
     } else {
@@ -334,6 +354,28 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                         self.as_ref()
                             .map(|s| s.chars().count() as i64)
                             .unwrap_or(0)
+                    }
+                }
+                impl __AshStrLen for ::ash_core::CiString {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.as_str().chars().count() as i64
+                    }
+                }
+                impl __AshStrLen for ::std::option::Option<::ash_core::CiString> {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.as_ref()
+                            .map(|s| s.as_str().chars().count() as i64)
+                            .unwrap_or(0)
+                    }
+                }
+                impl<T> __AshStrLen for ::std::vec::Vec<T> {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.len() as i64
+                    }
+                }
+                impl<T> __AshStrLen for ::std::option::Option<::std::vec::Vec<T>> {
+                    fn __ash_str_len(&self) -> i64 {
+                        self.as_ref().map(|v| v.len() as i64).unwrap_or(0)
                     }
                 }
                 pub trait __AshStrCase {
@@ -359,9 +401,159 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                         self.map(|s| s.to_uppercase())
                     }
                 }
+                impl __AshStrCase for ::ash_core::CiString {
+                    type Out = ::ash_core::CiString;
+                    fn __ash_lower(self) -> Self::Out {
+                        self
+                    }
+                    fn __ash_upper(self) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshStrCase for ::std::option::Option<::ash_core::CiString> {
+                    type Out = ::std::option::Option<::ash_core::CiString>;
+                    fn __ash_lower(self) -> Self::Out {
+                        self
+                    }
+                    fn __ash_upper(self) -> Self::Out {
+                        self
+                    }
+                }
+                pub trait __AshNumNeg {
+                    type Out;
+                    fn __ash_neg(self) -> Self::Out;
+                }
+                impl __AshNumNeg for i64 {
+                    type Out = i64;
+                    fn __ash_neg(self) -> Self::Out {
+                        -self
+                    }
+                }
+                impl __AshNumNeg for f64 {
+                    type Out = f64;
+                    fn __ash_neg(self) -> Self::Out {
+                        -self
+                    }
+                }
+                impl __AshNumNeg for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_neg(self) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumNeg for ::ash_core::Decimal {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_neg(self) -> Self::Out {
+                        self
+                    }
+                }
+                pub trait __AshNumArith<Rhs> {
+                    type Out;
+                    fn __ash_arith(self, rhs: Rhs) -> Self::Out;
+                }
+                impl __AshNumArith<i64> for i64 {
+                    type Out = i64;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for i64 {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_arith(self, rhs: ::ash_core::Decimal) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<i64> for ::ash_core::Decimal {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for ::ash_core::Decimal {
+                    type Out = ::ash_core::Decimal;
+                    fn __ash_arith(self, _: ::ash_core::Decimal) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for i64 {
+                    type Out = f64;
+                    fn __ash_arith(self, rhs: f64) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<i64> for f64 {
+                    type Out = f64;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for f64 {
+                    type Out = f64;
+                    fn __ash_arith(self, _: f64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for f64 {
+                    type Out = f64;
+                    fn __ash_arith(self, _: ::ash_core::Decimal) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for ::ash_core::Decimal {
+                    type Out = f64;
+                    fn __ash_arith(self, rhs: f64) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for i64 {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, rhs: ::ash_core::Float) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<i64> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: i64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: ::ash_core::Float) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<f64> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: f64) -> Self::Out {
+                        self
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for f64 {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, rhs: ::ash_core::Float) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<::ash_core::Float> for ::ash_core::Decimal {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, rhs: ::ash_core::Float) -> Self::Out {
+                        rhs
+                    }
+                }
+                impl __AshNumArith<::ash_core::Decimal> for ::ash_core::Float {
+                    type Out = ::ash_core::Float;
+                    fn __ash_arith(self, _: ::ash_core::Decimal) -> Self::Out {
+                        self
+                    }
+                }
                 pub trait __AshCalcFits<Declared> {}
                 impl<T> __AshCalcFits<T> for T {}
                 impl<T> __AshCalcFits<::std::option::Option<T>> for T {}
+                impl __AshCalcFits<::ash_core::Float> for f64 {}
+                impl __AshCalcFits<::std::option::Option<::ash_core::Float>> for f64 {}
+                impl __AshCalcFits<f64> for ::ash_core::Float {}
+                impl __AshCalcFits<::std::option::Option<f64>> for ::ash_core::Float {}
                 pub fn __ash_calc_fits<Declared, Inferred: __AshCalcFits<Declared>>(
                     _: &Declared,
                     _: &Inferred,
@@ -374,7 +566,10 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
         quote! {}
     } else {
         quote! {
-            use #calc_mod::{__AshCalcFits, __AshStrCase, __AshStrLen, __ash_calc_fits};
+            use #calc_mod::{
+                __AshCalcFits, __AshNumArith, __AshNumNeg, __AshStrCase, __AshStrLen,
+                __ash_calc_fits,
+            };
         }
     };
 
@@ -434,6 +629,7 @@ pub fn expand_ide_probe(def: &ResourceDefinition) -> TokenStream {
                 if false {
                     let __ash_accept: &__AshAcceptFields = loop {};
                     let __ash_rel: &__AshRelFields = loop {};
+                    let __ash_readable: &__AshReadableFields = loop {};
                     let __ash_actions: &__AshActionNames = loop {};
                     #actor_bind
                     #(#action_probes)*
@@ -505,10 +701,7 @@ fn expand_cross_section_probes(def: &ResourceDefinition) -> Vec<TokenStream> {
 
     for agg in &def.aggregates {
         let rel = &agg.relationship;
-        probes.push(ns_field_probe(
-            &Ident::new("__ash_rel", rel.span()),
-            rel,
-        ));
+        probes.push(ns_field_probe(&Ident::new("__ash_rel", rel.span()), rel));
         match &agg.kind {
             AggregateKindSpec::First { field } | AggregateKindSpec::Sum { field } => {
                 if let Some(r) = def.relationships.iter().find(|r| r.ident == *rel) {
@@ -517,13 +710,12 @@ fn expand_cross_section_probes(def: &ResourceDefinition) -> Vec<TokenStream> {
             }
             AggregateKindSpec::Count | AggregateKindSpec::Exists => {}
         }
-        if let Some(filter) = &agg.filter {
-            let field = match filter {
-                AggregateFilterSpec::Eq { field, .. } | AggregateFilterSpec::Ne { field, .. } => {
-                    field
-                }
-            };
-            if let Some(r) = def.relationships.iter().find(|r| r.ident == *rel) {
+        if let Some(filter) = &agg.filter
+            && let Some(r) = def.relationships.iter().find(|r| r.ident == *rel)
+        {
+            let mut fields = Vec::new();
+            collect_local_ref_idents(filter, &mut fields);
+            for field in fields {
                 probes.push(dest_field_probe(&r.dest, field));
             }
         }
@@ -543,17 +735,14 @@ fn expand_cross_section_probes(def: &ResourceDefinition) -> Vec<TokenStream> {
 
     for identity in &def.identities {
         for key in &identity.keys {
-            probes.push(ns_field_probe(
-                &Ident::new("__ash_accept", key.span()),
-                key,
-            ));
+            probes.push(ns_field_probe(&Ident::new("__ash_accept", key.span()), key));
         }
     }
 
     for fp in &def.field_policies {
         let field = &fp.field;
         probes.push(ns_field_probe(
-            &Ident::new("__ash_accept", field.span()),
+            &Ident::new("__ash_readable", field.span()),
             field,
         ));
         for check in &fp.checks {
@@ -585,8 +774,16 @@ fn expand_cross_section_probes(def: &ResourceDefinition) -> Vec<TokenStream> {
                 let _ = &#name;
             });
         }
-        collect_calc_field_probes(&calc.expr, &mut calc_probes);
-        if let Some(typed) = calc_expr_typed(&calc.expr) {
+        collect_calc_body_probes(&calc.expr, &mut calc_probes);
+        for field in calc.dependencies.iter().flatten() {
+            calc_probes.push(ns_field_probe(
+                &Ident::new("__ash_accept", field.span()),
+                field,
+            ));
+        }
+        if let CalculationBodySpec::Expr(expr) = &calc.expr
+            && let Some(typed) = calc_expr_typed(def, expr)
+        {
             let ty = &calc.ty;
             calc_probes.push(quote! {
                 let __ash_declared: #ty = loop {};
@@ -621,6 +818,135 @@ fn policy_slot_probe(def: &ResourceDefinition, field: &Ident) -> TokenStream {
     }
 }
 
+fn collect_local_ref_idents<'a>(expr: &'a ExprSpec, out: &mut Vec<&'a Ident>) {
+    match expr {
+        ExprSpec::Ref { path, field } if path.is_empty() => out.push(field),
+        ExprSpec::Unary { expr, .. } | ExprSpec::Cast { expr, .. } => {
+            collect_local_ref_idents(expr, out);
+        }
+        ExprSpec::Binary { left, right, .. } => {
+            collect_local_ref_idents(left, out);
+            collect_local_ref_idents(right, out);
+        }
+        ExprSpec::And(parts, _)
+        | ExprSpec::Or(parts, _)
+        | ExprSpec::Call { args: parts, .. }
+        | ExprSpec::Array(parts, _) => {
+            for part in parts {
+                collect_local_ref_idents(part, out);
+            }
+        }
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_local_ref_idents(cond, out);
+            collect_local_ref_idents(then_expr, out);
+            collect_local_ref_idents(else_expr, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_readable_probes(expr: &ExprSpec, probes: &mut Vec<TokenStream>) {
+    let mut fields = Vec::new();
+    collect_local_ref_idents(expr, &mut fields);
+    for field in fields {
+        probes.push(ns_field_probe(
+            &Ident::new("__ash_readable", field.span()),
+            field,
+        ));
+    }
+}
+
+fn expr_lit_tokens(expr: &ExprSpec) -> Option<(proc_macro2::Span, TokenStream)> {
+    match expr {
+        ExprSpec::LitInt(n, s) => Some((*s, quote_spanned! { *s => #n })),
+        ExprSpec::LitFloat(f, s) => Some((*s, quote_spanned! { *s => #f })),
+        ExprSpec::LitString(v, s) => Some((*s, quote_spanned! { *s => #v })),
+        ExprSpec::LitBool(b, s) => Some((*s, quote_spanned! { *s => #b })),
+        _ => None,
+    }
+}
+
+fn collect_policy_expr_probes(
+    def: &ResourceDefinition,
+    expr: &ExprSpec,
+    probes: &mut Vec<TokenStream>,
+) {
+    match expr {
+        ExprSpec::Ref { path, field } if path.is_empty() => {
+            probes.push(policy_slot_probe(def, field));
+        }
+        ExprSpec::Actor(path, _) => {
+            if def.actor.is_some()
+                && let Some(attr) = path.first()
+                && attr != "id"
+            {
+                probes.push(ns_field_probe(
+                    &Ident::new("__ash_actor", attr.span()),
+                    attr,
+                ));
+            }
+        }
+        ExprSpec::Binary {
+            op: BinaryOpSpec::Eq | BinaryOpSpec::Ne,
+            left,
+            right,
+            ..
+        } => {
+            collect_policy_expr_probes(def, left, probes);
+            collect_policy_expr_probes(def, right, probes);
+            if let ExprSpec::Ref { path, field } = left.as_ref()
+                && path.is_empty()
+                && let Some((span, val_tok)) = expr_lit_tokens(right)
+                && let Some(attr) = def.attributes.iter().find(|a| a.ident == *field)
+            {
+                let inner = option_inner(&attr.ty).unwrap_or(&attr.ty);
+                if is_string(inner) || is_integer(inner) || is_bool(inner) || is_uuid(inner) {
+                    if option_inner(&attr.ty).is_some() {
+                        probes.push(quote_spanned! { span =>
+                            __ash_assert_assignable_optional(&__ash_record.#field, &#val_tok);
+                        });
+                    } else {
+                        probes.push(quote_spanned! { span =>
+                            __ash_assert_assignable(&__ash_record.#field, &#val_tok);
+                        });
+                    }
+                }
+            }
+        }
+        ExprSpec::Binary { left, right, .. } => {
+            collect_policy_expr_probes(def, left, probes);
+            collect_policy_expr_probes(def, right, probes);
+        }
+        ExprSpec::Unary { expr, .. } | ExprSpec::Cast { expr, .. } => {
+            collect_policy_expr_probes(def, expr, probes);
+        }
+        ExprSpec::And(parts, _)
+        | ExprSpec::Or(parts, _)
+        | ExprSpec::Call { args: parts, .. }
+        | ExprSpec::Array(parts, _) => {
+            for part in parts {
+                collect_policy_expr_probes(def, part, probes);
+            }
+        }
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_policy_expr_probes(def, cond, probes);
+            collect_policy_expr_probes(def, then_expr, probes);
+            collect_policy_expr_probes(def, else_expr, probes);
+        }
+        _ => {}
+    }
+}
+
 fn collect_policy_check_probes(
     def: &ResourceDefinition,
     _resource: &Ident,
@@ -628,22 +954,11 @@ fn collect_policy_check_probes(
     probes: &mut Vec<TokenStream>,
 ) {
     match check {
-        PolicyCheckExpr::RelatesToActor(field) | PolicyCheckExpr::IsNil(field) => {
+        PolicyCheckExpr::RelatesToActor(field) => {
             probes.push(policy_slot_probe(def, field));
         }
-        PolicyCheckExpr::Eq { field, value } => {
-            probes.push(policy_slot_probe(def, field));
-            if let Some(attr) = def.attributes.iter().find(|a| a.ident == *field) {
-                if option_inner(&attr.ty).is_some() {
-                    probes.push(quote_spanned! { value.span() =>
-                        __ash_assert_assignable_optional(&__ash_record.#field, &#value);
-                    });
-                } else {
-                    probes.push(quote_spanned! { value.span() =>
-                        __ash_assert_assignable(&__ash_record.#field, &#value);
-                    });
-                }
-            }
+        PolicyCheckExpr::Expr(expr) => {
+            collect_policy_expr_probes(def, expr, probes);
         }
         PolicyCheckExpr::ActorAttributeEquals { attr, value } => {
             if def.actor.is_some() {
@@ -671,60 +986,10 @@ fn collect_policy_check_probes(
     }
 }
 
-fn collect_calc_field_probes(expr: &CalculationExprSpec, probes: &mut Vec<TokenStream>) {
-    match expr {
-        CalculationExprSpec::Field(field) => {
-            probes.push(quote_spanned! { field.span() =>
-                let _ = &__ash_record.#field;
-            });
-        }
-        CalculationExprSpec::Arg(ident) => {
-            probes.push(quote_spanned! { ident.span() =>
-                let _ = &#ident;
-            });
-        }
-        CalculationExprSpec::StringLength(field) => {
-            probes.push(quote_spanned! { field.span() =>
-                let _ = &__ash_record.#field;
-            });
-        }
-        CalculationExprSpec::Add(left, right)
-        | CalculationExprSpec::Sub(left, right)
-        | CalculationExprSpec::Mul(left, right)
-        | CalculationExprSpec::Div(left, right)
-        | CalculationExprSpec::Eq(left, right)
-        | CalculationExprSpec::Ne(left, right)
-        | CalculationExprSpec::Gt(left, right)
-        | CalculationExprSpec::Gte(left, right)
-        | CalculationExprSpec::Lt(left, right)
-        | CalculationExprSpec::Lte(left, right) => {
-            collect_calc_field_probes(left, probes);
-            collect_calc_field_probes(right, probes);
-        }
-        CalculationExprSpec::Concat(parts) | CalculationExprSpec::Coalesce(parts) => {
-            for part in parts {
-                collect_calc_field_probes(part, probes);
-            }
-        }
-        CalculationExprSpec::Lower(inner)
-        | CalculationExprSpec::Upper(inner)
-        | CalculationExprSpec::Length(inner) => {
-            collect_calc_field_probes(inner, probes);
-        }
-        CalculationExprSpec::IfElse {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_calc_field_probes(cond, probes);
-            collect_calc_field_probes(then_expr, probes);
-            collect_calc_field_probes(else_expr, probes);
-        }
-        CalculationExprSpec::LitInt(_)
-        | CalculationExprSpec::LitString(_)
-        | CalculationExprSpec::LitBool(_)
-        | CalculationExprSpec::Null => {}
-        CalculationExprSpec::Custom(path) => {
+fn collect_calc_body_probes(body: &CalculationBodySpec, probes: &mut Vec<TokenStream>) {
+    match body {
+        CalculationBodySpec::Expr(expr) => collect_calc_expr_probes(expr, probes),
+        CalculationBodySpec::Custom(path) => {
             probes.push(quote_spanned! { path.span() =>
                 let _: fn(&::ash_core::FieldMap) -> ::ash_core::Result<::ash_core::Value> = #path;
             });
@@ -732,101 +997,154 @@ fn collect_calc_field_probes(expr: &CalculationExprSpec, probes: &mut Vec<TokenS
     }
 }
 
-fn calc_expr_typed(expr: &CalculationExprSpec) -> Option<TokenStream> {
+fn collect_calc_expr_probes(expr: &ExprSpec, probes: &mut Vec<TokenStream>) {
     match expr {
-        CalculationExprSpec::Field(field) => Some(quote_spanned! { field.span() =>
-            __ash_record.#field.clone()
-        }),
-        CalculationExprSpec::Arg(ident) => Some(quote_spanned! { ident.span() =>
-            #ident.clone()
-        }),
-        CalculationExprSpec::StringLength(field) => Some(quote_spanned! { field.span() =>
-            __AshStrLen::__ash_str_len(&__ash_record.#field)
-        }),
-        CalculationExprSpec::LitInt(n) => Some(quote! { #n }),
-        CalculationExprSpec::LitString(s) => {
-            Some(quote! { ::std::string::String::from(#s) })
+        ExprSpec::Ref { path, field } if path.is_empty() => {
+            probes.push(quote_spanned! { field.span() =>
+                let _ = &__ash_record.#field;
+            });
         }
-        CalculationExprSpec::LitBool(b) => Some(quote! { #b }),
-        CalculationExprSpec::Length(inner) => {
-            let inner = calc_expr_typed(inner)?;
-            Some(quote! { __AshStrLen::__ash_str_len(&#inner) })
+        ExprSpec::Arg { name, .. } => {
+            probes.push(quote_spanned! { name.span() =>
+                let _ = &#name;
+            });
         }
-        CalculationExprSpec::Lower(inner) => {
-            let inner = calc_expr_typed(inner)?;
-            Some(quote! { __AshStrCase::__ash_lower(#inner) })
+        ExprSpec::Unary { expr, .. } | ExprSpec::Cast { expr, .. } => {
+            collect_calc_expr_probes(expr, probes);
         }
-        CalculationExprSpec::Upper(inner) => {
-            let inner = calc_expr_typed(inner)?;
-            Some(quote! { __AshStrCase::__ash_upper(#inner) })
+        ExprSpec::Binary { left, right, .. } => {
+            collect_calc_expr_probes(left, probes);
+            collect_calc_expr_probes(right, probes);
         }
-        CalculationExprSpec::Add(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) + (#right) })
-        }
-        CalculationExprSpec::Sub(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) - (#right) })
-        }
-        CalculationExprSpec::Mul(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) * (#right) })
-        }
-        CalculationExprSpec::Div(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) / (#right) })
-        }
-        CalculationExprSpec::Eq(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) == (#right) })
-        }
-        CalculationExprSpec::Ne(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) != (#right) })
-        }
-        CalculationExprSpec::Gt(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) > (#right) })
-        }
-        CalculationExprSpec::Gte(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) >= (#right) })
-        }
-        CalculationExprSpec::Lt(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) < (#right) })
-        }
-        CalculationExprSpec::Lte(left, right) => {
-            let left = calc_expr_typed(left)?;
-            let right = calc_expr_typed(right)?;
-            Some(quote! { (#left) <= (#right) })
-        }
-        CalculationExprSpec::Concat(parts) => {
-            let typed: Vec<_> = parts.iter().map(calc_expr_typed).collect::<Option<_>>()?;
-            let mut typed = typed.into_iter();
-            let mut acc = typed.next()?;
-            for part in typed {
-                acc = quote! { ::std::format!("{}{}", #acc, #part) };
+        ExprSpec::And(parts, _)
+        | ExprSpec::Or(parts, _)
+        | ExprSpec::Call { args: parts, .. }
+        | ExprSpec::Array(parts, _) => {
+            for part in parts {
+                collect_calc_expr_probes(part, probes);
             }
-            Some(acc)
         }
-        CalculationExprSpec::IfElse {
+        ExprSpec::If {
             cond,
             then_expr,
             else_expr,
+            ..
         } => {
-            let cond = calc_expr_typed(cond)?;
-            let then_expr = calc_expr_typed(then_expr)?;
-            let else_expr = calc_expr_typed(else_expr)?;
+            collect_calc_expr_probes(cond, probes);
+            collect_calc_expr_probes(then_expr, probes);
+            collect_calc_expr_probes(else_expr, probes);
+        }
+        ExprSpec::Fragment(path, _) => {
+            probes.push(quote! { let _: ::ash_core::SqlFragment = #path; });
+        }
+        _ => {}
+    }
+}
+
+fn calc_expr_typed(def: &ResourceDefinition, expr: &ExprSpec) -> Option<TokenStream> {
+    match expr {
+        ExprSpec::Ref { path, field } if path.is_empty() => {
+            let is_opt = def
+                .attributes
+                .iter()
+                .find(|a| a.ident == *field)
+                .is_some_and(|a| option_inner(&a.ty).is_some())
+                || def.calculations.iter().any(|c| c.ident == *field)
+                || def.aggregates.iter().any(|a| a.ident == *field);
+            if is_opt {
+                Some(quote_spanned! { field.span() =>
+                    __ash_record.#field.clone().unwrap()
+                })
+            } else {
+                Some(quote_spanned! { field.span() =>
+                    __ash_record.#field.clone()
+                })
+            }
+        }
+        ExprSpec::Arg { name, .. } => Some(quote_spanned! { name.span() =>
+            #name.clone()
+        }),
+        ExprSpec::LitInt(n, _) => Some(quote! { #n }),
+        ExprSpec::LitFloat(f, _) => Some(quote! { #f }),
+        ExprSpec::LitString(s, _) => Some(quote! { ::std::string::String::from(#s) }),
+        ExprSpec::LitBool(b, _) => Some(quote! { #b }),
+        ExprSpec::Unary { op, expr, .. } => match op {
+            UnaryOpSpec::Not => {
+                let inner = calc_expr_typed(def, expr)?;
+                Some(quote! { !(#inner) })
+            }
+            UnaryOpSpec::IsNil => Some(quote! { true }),
+            UnaryOpSpec::Neg => {
+                let inner = calc_expr_typed(def, expr)?;
+                Some(quote! { __AshNumNeg::__ash_neg(#inner) })
+            }
+        },
+        ExprSpec::Call { func, args, .. } => match func {
+            BuiltinFnSpec::StringLength | BuiltinFnSpec::Length => {
+                let inner = calc_expr_typed(def, args.first()?)?;
+                Some(quote! { __AshStrLen::__ash_str_len(&#inner) })
+            }
+            BuiltinFnSpec::Lower => {
+                let inner = calc_expr_typed(def, args.first()?)?;
+                Some(quote! { __AshStrCase::__ash_lower(#inner) })
+            }
+            BuiltinFnSpec::Upper | BuiltinFnSpec::Trim => {
+                let inner = calc_expr_typed(def, args.first()?)?;
+                Some(quote! { __AshStrCase::__ash_upper(#inner) })
+            }
+            BuiltinFnSpec::Concat => {
+                let typed: Vec<_> = args
+                    .iter()
+                    .map(|a| calc_expr_typed(def, a))
+                    .collect::<Option<_>>()?;
+                let mut typed = typed.into_iter();
+                let mut acc = typed.next()?;
+                for part in typed {
+                    acc = quote! { ::std::format!("{}{}", #acc, #part) };
+                }
+                Some(acc)
+            }
+            BuiltinFnSpec::StringJoin => Some(quote! { ::std::string::String::new() }),
+            BuiltinFnSpec::Contains
+            | BuiltinFnSpec::StartsWith
+            | BuiltinFnSpec::EndsWith
+            | BuiltinFnSpec::Like
+            | BuiltinFnSpec::ILike => Some(quote! { true }),
+            BuiltinFnSpec::Coalesce | BuiltinFnSpec::Now | BuiltinFnSpec::Today => None,
+        },
+        ExprSpec::Binary {
+            op, left, right, ..
+        } => {
+            let l = calc_expr_typed(def, left)?;
+            let r = calc_expr_typed(def, right)?;
+            match op {
+                BinaryOpSpec::Add | BinaryOpSpec::Sub | BinaryOpSpec::Mul | BinaryOpSpec::Div => {
+                    Some(quote! { __AshNumArith::__ash_arith(#l, #r) })
+                }
+                BinaryOpSpec::Rem => Some(quote! { (#l) % (#r) }),
+                BinaryOpSpec::Eq
+                | BinaryOpSpec::Ne
+                | BinaryOpSpec::Gt
+                | BinaryOpSpec::Gte
+                | BinaryOpSpec::Lt
+                | BinaryOpSpec::Lte
+                | BinaryOpSpec::IsDistinctFrom
+                | BinaryOpSpec::IsNotDistinctFrom
+                | BinaryOpSpec::In
+                | BinaryOpSpec::Has => Some(quote! { true }),
+                BinaryOpSpec::Concat => Some(quote! { ::std::format!("{}{}", #l, #r) }),
+            }
+        }
+        ExprSpec::And(_, _) | ExprSpec::Or(_, _) | ExprSpec::Exists { .. } => Some(quote! { true }),
+        ExprSpec::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            let cond = calc_expr_typed(def, cond)?;
+            let then_expr = calc_expr_typed(def, then_expr)?;
+            let else_expr = calc_expr_typed(def, else_expr)?;
             Some(quote! {
                 if #cond {
                     #then_expr
@@ -835,9 +1153,7 @@ fn calc_expr_typed(expr: &CalculationExprSpec) -> Option<TokenStream> {
                 }
             })
         }
-        CalculationExprSpec::Coalesce(_)
-        | CalculationExprSpec::Null
-        | CalculationExprSpec::Custom(_) => None,
+        _ => None,
     }
 }
 
@@ -1018,10 +1334,7 @@ mod tests {
             out.contains("__ash_calc_fits"),
             "missing declared-type fit: {out}"
         );
-        assert!(
-            out.contains("__ash_str_len"),
-            "missing length probe: {out}"
-        );
+        assert!(out.contains("__ash_str_len"), "missing length probe: {out}");
     }
 
     #[test]
@@ -1096,7 +1409,7 @@ mod tests {
         });
         let out = expand_ide_probe(&def).to_string();
         assert!(out.contains("archived"), "missing filter field: {out}");
-        assert!(out.contains("eq"), "missing eq operator: {out}");
+        assert!(out.contains("Eq"), "missing Eq operator: {out}");
         assert!(out.contains("Filter"), "missing Filter type: {out}");
         assert!(out.contains("TestResource"), "missing resource path: {out}");
     }
@@ -1132,10 +1445,7 @@ mod tests {
             out.contains("__ash_rel"),
             "relates_to should complete from the relationship namespace: {out}"
         );
-        assert!(
-            out.contains("assignee_id"),
-            "missing is_nil field: {out}"
-        );
+        assert!(out.contains("assignee_id"), "missing is_nil field: {out}");
         assert!(out.contains("status"), "missing eq field: {out}");
         assert!(
             out.contains("__ash_assert_assignable"),
@@ -1153,7 +1463,7 @@ mod tests {
                     title: String;
                 }
                 calculations {
-                    ranked: Option<String> = custom(my_rank_calculator);
+                    ranked: Option<String> [depends_on []] = custom(my_rank_calculator);
                 }
                 actions {
                     create open {
@@ -1182,7 +1492,10 @@ mod tests {
             out.contains("CustomChange"),
             "missing CustomChange bound: {out}"
         );
-        assert!(out.contains("AuditLogger"), "missing custom change path: {out}");
+        assert!(
+            out.contains("AuditLogger"),
+            "missing custom change path: {out}"
+        );
         assert!(
             out.contains("ChangeContext"),
             "missing change func context: {out}"
@@ -1261,10 +1574,7 @@ mod tests {
             "missing actor namespace: {out}"
         );
         assert!(out.contains("__ash_accept"), "missing accept bind: {out}");
-        assert!(
-            out.contains("__ash_actions"),
-            "missing action bind: {out}"
-        );
+        assert!(out.contains("__ash_actions"), "missing action bind: {out}");
         assert!(
             !out.contains("Context < :: ash_core :: NoDataLayer >"),
             "policy action probes should not instantiate builders: {out}"
@@ -1345,7 +1655,10 @@ mod tests {
             }
         });
         let out = expand_ide_probe(&def).to_string();
-        assert!(out.contains("__ash_slot"), "missing empty accept cursor: {out}");
+        assert!(
+            out.contains("__ash_slot"),
+            "missing empty accept cursor: {out}"
+        );
         assert!(
             out.contains("rust_analyzer"),
             "empty accept cursor must be rust-analyzer only: {out}"

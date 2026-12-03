@@ -51,8 +51,8 @@ use std::sync::Arc;
 use ash_core::input::{action_input, field_type, filter_input, sort_input, value_input};
 use ash_core::{
     ActionDef, ActionKind, AttrType, CompiledQuery, Context, Countable, DataLayer, Error, FieldMap,
-    Filter, KeysetCursor, MetadataDef, PreparationDef, RelKind, RelatedQuery, Resource,
-    ResourceDef, Sort, TransactionSupport, Value,
+    Filter, MetadataDef, PreparationDef, RelKind, RelatedQuery, Resource, ResourceDef, Sort,
+    TransactionSupport, Value,
 };
 use serde_json::{Map, Value as Json, json};
 
@@ -68,8 +68,11 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What a generic action does, supplied with its RPC action: the context it runs in, and
 /// its input, cast to its arguments' types.
-pub type GenericRunner<D> =
-    Arc<dyn Fn(Context<D>, FieldMap) -> BoxFuture<'static, ash_core::Result<Value>> + Send + Sync>;
+pub type GenericRunner<D> = Arc<
+    dyn Fn(Context<D>, FieldMap) -> BoxFuture<'static, ash_core::Result<ash_core::PresentedValue>>
+        + Send
+        + Sync,
+>;
 
 /// Told of each error AshTypescript has no shape for, with the id its client was given.
 pub type ErrorReporter = Arc<dyn Fn(&str, &Error) + Send + Sync>;
@@ -209,13 +212,14 @@ struct Shown {
 }
 
 /// `record`'s metadata as the request shows it.
-fn metadata_json(record: &FieldMap, shown: &[Shown]) -> Map<String, Json> {
+fn metadata_json(record: &ash_core::View, shown: &[Shown]) -> ash_core::Result<Map<String, Json>> {
     shown
         .iter()
         .map(|field| {
-            let value = ash_core::get_metadata(record, field.def.name)
-                .map_or(Json::Null, |value| to_json(Some(field.def.ty), value));
-            (field.name.clone(), value)
+            let value = record.metadata(field.def)?.map_or(Json::Null, |value| {
+                to_json(Some(field.def.ty), &value.to_value())
+            });
+            Ok((field.name.clone(), value))
         })
         .collect()
 }
@@ -383,7 +387,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             Arc::new(
                 move |ctx: Context<D>,
                       input: FieldMap|
-                      -> BoxFuture<'static, ash_core::Result<Value>> {
+                      -> BoxFuture<'static, ash_core::Result<ash_core::PresentedValue>> {
                     Box::pin(async move { R::run_generic(&ctx, name, input).await })
                 },
             ) as GenericRunner<D>
@@ -424,7 +428,19 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             let run = Arc::clone(&run);
             Box::pin(async move {
                 let inner = ctx.clone();
-                ash_core::run::<R, D, Value, _, _>(&ctx, def.name, move || run(inner, input)).await
+                ash_core::run::<R, D, Value, _, _>(&ctx, def.name, move || async move {
+                    use ash_core::returned::OpaqueOutput as _;
+                    let value = run(inner, input).await?;
+                    Ok((&ash_core::returned::PendingOutput::new(value)).output())
+                })
+                .await
+                .and_then(|result| {
+                    let (value, _) = result.into_parts();
+                    match def.result_type() {
+                        Some(ty) => ctx.present_value(ty, value),
+                        None => Ok(ash_core::PresentedValue::Scalar(Value::Null)),
+                    }
+                })
             })
         });
         self.declare(name);
@@ -688,20 +704,25 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                 read.name,
                 &FieldMap::new(),
                 ash_core::ReadRequest {
-                    filter: Some(Filter::eq(pk, id.clone())),
+                    filter: Some(
+                        ash_core::ClientExpr::new(Filter::eq(pk, id.clone())).into_filter(),
+                    ),
                     limit: Some(1),
                     ..Default::default()
                 },
             )
             .await
             .map_err(|e| self.failure(e))?;
-        rows.into_iter().next().ok_or_else(|| {
-            Failure::new(
-                "not_found",
-                "Not found",
-                format!("record with id: {:?} not found", id.to_string()),
-            )
-        })
+        rows.into_iter()
+            .next()
+            .map(ash_core::View::into_fields)
+            .ok_or_else(|| {
+                Failure::new(
+                    "not_found",
+                    "Not found",
+                    format!("record with id: {:?} not found", id.to_string()),
+                )
+            })
     }
 
     async fn answer(&self, ctx: &Context<D>, request: &Json) -> Result<Answer, Vec<Failure>> {
@@ -763,7 +784,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
 
         // What it selects.
         let rules = Rules {
-            actor: ctx.actor.as_ref(),
+            env: ctx.template_env(),
             enable_filter: options.enable_filter,
             enable_sort: options.enable_sort,
             loads: &options.loads,
@@ -819,8 +840,15 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         let input =
             action_input(resource, action, &raw_input).map_err(|e| self.failure_of(action, e))?;
         // What a write notes on its record, as the request shows it.
-        let metadata =
-            |stored: &FieldMap| (!shown.is_empty()).then(|| metadata_json(stored, &shown));
+        let metadata = |stored: &ash_core::View| -> Result<_, Failure> {
+            if shown.is_empty() {
+                Ok(None)
+            } else {
+                metadata_json(stored, &shown)
+                    .map(Some)
+                    .map_err(|e| self.failure(e))
+            }
+        };
 
         match action.kind {
             ActionKind::Read if get => {
@@ -844,7 +872,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                 let stored = ash_core::create_dynamic(&ctx, resource, action, input)
                     .await
                     .map_err(|e| self.failure_of(action, e))?;
-                let metadata = metadata(&stored);
+                let metadata = metadata(&stored)?;
                 Ok(Answer {
                     data: self.written(&ctx, resource, stored, &selection).await?,
                     metadata,
@@ -860,7 +888,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                             Error::NotFound => self.failure(e),
                             e => self.failure_of(action, e).in_bulk(),
                         })?;
-                let metadata = metadata(&stored);
+                let metadata = metadata(&stored)?;
                 Ok(Answer {
                     data: self.written(&ctx, resource, stored, &selection).await?,
                     metadata,
@@ -893,8 +921,11 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                     Err(Error::NotFound) => Ok(nothing().into()),
                     Err(e) => Err(self.failure_of(action, e)),
                     Ok(mut stored) => {
-                        let metadata = metadata(&stored);
-                        stored.extend(loaded);
+                        let metadata = metadata(&stored)?;
+                        stored.merge_selected(
+                            &loaded,
+                            &selection.of(|name| resource.attribute(name).is_none()),
+                        );
                         let rows = self
                             .render(&ctx, resource, vec![stored], &selection)
                             .await?;
@@ -910,15 +941,15 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                     .runner
                     .as_ref()
                     .ok_or_else(|| Failure::action_not_found(name))?;
-                let value = runner(ctx, input)
+                let value = runner(ctx.clone(), input)
                     .await
                     .map_err(|e| self.failure_of(action, e))?;
                 // An action returning nothing answers an empty object, as AshTypescript's
                 // (`:ok`) does.
-                Ok(if action.returns.is_none() {
+                Ok(if action.result_type().is_none() {
                     json!({})
                 } else {
-                    to_json(action.returns, &value)
+                    to_json(action.result_type(), &value.to_value())
                 }
                 .into())
             }
@@ -953,7 +984,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                 .collect()
         };
         let filter = match given.filter(|value| !value.is_null()) {
-            None if identities.is_empty() => Filter::True,
+            None if identities.is_empty() => Filter::true_(),
             None => {
                 return Err(Failure::missing_identity(
                     expected(),
@@ -1038,18 +1069,15 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             .or_else(|| resource.primary_read())
             .ok_or_else(|| self.failure(Error::NoPrimaryRead(resource.name)))?;
         let query = CompiledQuery {
-            filter: Some(filter),
-            tenant: ctx.tenant.clone(),
+            filter: Some(ash_core::ClientExpr::new(filter).into_filter()),
+
             limit: Some(1),
             select: Some(vec![pk.to_string()]),
             ..CompiledQuery::default()
         };
-        let scoped =
-            ash_core::scope_read(resource, read, ctx.actor.as_ref(), &FieldMap::new(), query)
-                .map_err(|e| self.failure(e))?;
         let rows = ctx
-            .data
-            .run_query(resource, &scoped)
+            .access()
+            .read(resource, read.name, &FieldMap::new(), read_request(query))
             .await
             .map_err(|e| self.failure(e))?;
         rows.first()
@@ -1066,25 +1094,29 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         rpc: &RpcAction<D>,
         selection: &Selection,
         input: FieldMap,
-        get_by: Vec<Filter>,
+        get_by: Vec<ash_core::ClientExpr<Filter>>,
         shown: &[Shown],
     ) -> Result<Option<Json>, Failure> {
         let resource = rpc.resource;
         let base = CompiledQuery {
-            filter: Some(Filter::and(get_by)),
+            filter: Some(Filter::and(
+                get_by.into_iter().map(ash_core::ClientExpr::into_filter),
+            )),
             sort: prepared_sort(rpc.action),
-            tenant: ctx.tenant.clone(),
+
             ..CompiledQuery::default()
         };
-        let scoped = ash_core::scope_read(resource, rpc.action, ctx.actor.as_ref(), &input, base)
+        let scoped = ctx
+            .access()
+            .prepare_read(resource, rpc.action.name, &input, read_request(base))
             .map_err(|e| self.failure(e))?;
         let rows = read_rows(
             ctx,
-            resource,
+            &scoped,
             selection,
             CompiledQuery {
                 limit: Some(2),
-                ..scoped
+                ..scoped.query().clone()
             },
         )
         .await
@@ -1113,15 +1145,11 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         shown: &[Shown],
     ) -> Result<Json, Failure> {
         let (resource, action) = (rpc.resource, rpc.action);
-        let actor = ctx.actor.as_ref();
         let mut filters = Vec::new();
         if let Some(filter) = request.get("filter").filter(|value| !value.is_null()) {
             let filter = filter_input(resource, &self.names.filter(resource, filter))
                 .map_err(|e| self.failure(e).under("filter"))?;
-            filters.push(
-                ash_core::guard_input_filter(resource, actor, filter)
-                    .map_err(|e| self.failure(e))?,
-            );
+            filters.push(filter.into_filter());
         }
         // The action's sort, then the client's, as AshTypescript sorts its query after
         // running the read's preparations.
@@ -1133,21 +1161,25 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         {
             let given = sort_input(resource, &self.names.sort(resource, &text))
                 .map_err(|e| self.failure(e).under("sort"))?;
+            let env = ctx.template_env();
             sort.extend(
-                ash_core::guard_input_sort(resource, actor, given).map_err(|e| self.failure(e))?,
+                ash_core::plan_client_sort_with_env(resource, &env, given)
+                    .map_err(|e| self.failure(e))?,
             );
         }
         let base = CompiledQuery {
             filter: Some(Filter::and(filters)),
             sort,
-            tenant: ctx.tenant.clone(),
+
             ..CompiledQuery::default()
         };
-        let scoped = ash_core::scope_read(resource, action, actor, &input, base)
+        let scoped = ctx
+            .access()
+            .prepare_read(resource, action.name, &input, read_request(base))
             .map_err(|e| self.failure(e))?;
 
         let Some(pagination) = action.pagination else {
-            let rows = read_rows(ctx, resource, selection, scoped)
+            let rows = read_rows(ctx, &scoped, selection, scoped.query().clone())
                 .await
                 .map_err(|e| self.failure(e))?;
             return Ok(Json::Array(
@@ -1187,7 +1219,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                     "Limit is required",
                 ));
             }
-            let rows = read_rows(ctx, resource, selection, scoped)
+            let rows = read_rows(ctx, &scoped, selection, scoped.query().clone())
                 .await
                 .map_err(|e| self.failure(e))?;
             return Ok(Json::Array(
@@ -1197,7 +1229,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         };
         // The smallest of the page's size, the read's own limit and its largest page, as
         // Ash takes it.
-        let limit = [Some(limit), scoped.limit, pagination.max_page_size]
+        let limit = [Some(limit), scoped.query().limit, pagination.max_page_size]
             .into_iter()
             .flatten()
             .min()
@@ -1207,11 +1239,11 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         {
             let counted = CompiledQuery {
                 sort: Vec::new(),
-                ..scoped.clone()
+                ..scoped.query().clone()
             };
             Some(
-                ctx.data
-                    .count(resource, &counted)
+                ctx.access()
+                    .count_prepared(&scoped, read_request(counted))
                     .await
                     .map_err(|e| self.failure(e))?,
             )
@@ -1225,12 +1257,12 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             let offset = page.offset.unwrap_or(0);
             let mut rows = read_rows(
                 ctx,
-                resource,
+                &scoped,
                 selection,
                 CompiledQuery {
                     limit: Some(limit + 1),
                     offset: Some(offset),
-                    ..scoped
+                    ..scoped.query().clone()
                 },
             )
             .await
@@ -1262,34 +1294,22 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         rpc: &RpcAction<D>,
         input: &FieldMap,
         selection: &Selection,
-        scoped: CompiledQuery,
+        scoped: ash_core::PreparedRead<'_>,
         limit: usize,
         page: &PageRequest,
         shown: &[Shown],
     ) -> Result<KeysetPage, Failure> {
         let resource = rpc.resource;
-        let sort = ash_core::keyset_sort(resource, scoped.sort.clone());
-        let pk = resource.primary_key().map(|attr| attr.name).unwrap_or("id");
+        let sort = ash_core::keyset_sort(resource, scoped.query().sort.clone());
         // Ash reads before a keyset when given both.
         let backward = page.before.is_some();
-        let mut filter = scoped.filter.clone();
+        let mut filter = scoped.query().filter.clone();
         if let Some(cursor) = page.before.as_deref().or(page.after.as_deref()) {
             let direction = if backward { "before" } else { "after" };
-            let keyset = KeysetCursor::decode(cursor)
-                .filter(|keyset| {
-                    keyset.values.len() == sort.len()
-                        && keyset
-                            .values
-                            .iter()
-                            .zip(&sort)
-                            .all(|((field, _), s)| *field == s.field)
-                })
-                .ok_or_else(|| Failure::invalid_keyset(cursor, direction))?;
-            let values = ash_core::keyset_values(resource, &keyset, &sort);
-            if let Some(after) = ash_core::build_keyset_filter(resource, &sort, &values, !backward)
-            {
-                filter = Some(Filter::and(filter.into_iter().chain([after])));
-            }
+            let after = ctx
+                .keyset_filter(resource, rpc.action.name, &sort, cursor, !backward)
+                .map_err(|_| Failure::invalid_keyset(cursor, direction))?;
+            filter = Some(Filter::and(filter.into_iter().chain([after])));
         }
         let read_sort: Vec<Sort> = sort
             .iter()
@@ -1300,13 +1320,14 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             sort: read_sort,
             limit: Some(limit + 1),
             offset: None,
-            ..scoped
+            ..scoped.query().clone()
         };
-        let mut rows = read_rows(
+        let mut rows = read_rows_with_keyset(
             ctx,
-            resource,
+            &scoped,
             &selection.keeping(sort.iter().map(|s| s.field.as_str())),
             query,
+            Some(sort.clone()),
         )
         .await
         .map_err(|e| self.failure(e))?;
@@ -1315,20 +1336,10 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         if backward {
             rows.reverse();
         }
-        let cursor = |row: Option<&FieldMap>| -> Json {
-            row.map_or(Json::Null, |row| {
-                let id = row.get(pk).cloned().unwrap_or(Value::Null);
-                let values = sort
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.field.clone(),
-                            row.get(&s.field).cloned().unwrap_or(Value::Null),
-                        )
-                    })
-                    .collect();
-                Json::String(KeysetCursor { id, values }.encode())
-            })
+        let cursor = |row: Option<&ash_core::View>| {
+            row.and_then(ash_core::View::keyset)
+                .map(|token| Json::String(token.to_owned()))
+                .unwrap_or(Json::Null)
         };
         let (previous, next) = (cursor(rows.first()), cursor(rows.last()));
         let results = self
@@ -1352,28 +1363,33 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         resource: &'static ResourceDef,
         id: Value,
         selection: &Selection,
-    ) -> Result<FieldMap, Failure> {
+    ) -> Result<ash_core::View, Failure> {
         let loads = selection.of(|name| resource.attribute(name).is_none());
         let Some(pk) = resource.primary_key().filter(|_| !loads.is_empty()) else {
-            return Ok(FieldMap::new());
+            return Ok(ash_core::View::default());
         };
         let query = CompiledQuery {
             filter: Some(Filter::eq(pk.name, id)),
-            tenant: ctx.tenant.clone(),
-            actor: ctx.actor.clone(),
+
             calculation_args: selection.calculation_args.clone(),
             ..CompiledQuery::default()
         };
-        let row = read_rows(ctx, resource, selection, query)
+        let scoped = ctx
+            .access()
+            .prepare_read(
+                resource,
+                resource.default_read().name,
+                &FieldMap::new(),
+                read_request(query),
+            )
+            .map_err(|e| self.failure(e))?;
+        let row = read_rows(ctx, &scoped, selection, scoped.query().clone())
             .await
             .map_err(|e| self.failure(e))?
             .into_iter()
             .next()
             .unwrap_or_default();
-        Ok(loads
-            .into_iter()
-            .filter_map(|name| row.get(&name).cloned().map(|value| (name, value)))
-            .collect())
+        Ok(row)
     }
 
     /// A written record, as the client selected it: its aggregates and calculations read as
@@ -1382,7 +1398,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         &self,
         ctx: &Context<D>,
         resource: &'static ResourceDef,
-        mut stored: FieldMap,
+        mut stored: ash_core::View,
         selection: &Selection,
     ) -> Result<Json, Failure> {
         if let Some(id) = resource
@@ -1391,7 +1407,11 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             .filter(|id| !id.is_null())
             .cloned()
         {
-            stored.extend(self.loads_of(ctx, resource, id, selection).await?);
+            let loaded = self.loads_of(ctx, resource, id, selection).await?;
+            stored.merge_selected(
+                &loaded,
+                &selection.of(|name| resource.attribute(name).is_none()),
+            );
         }
         let rows = self.render(ctx, resource, vec![stored], selection).await?;
         Ok(rows.into_iter().next().unwrap_or(Json::Null))
@@ -1404,15 +1424,17 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         &self,
         ctx: &Context<D>,
         rpc: &RpcAction<D>,
-        input: &FieldMap,
-        mut rows: Vec<FieldMap>,
+        _input: &FieldMap,
+        views: Vec<ash_core::View>,
         selection: &Selection,
         shown: &[Shown],
     ) -> Result<Vec<Json>, Failure> {
-        ash_core::after_read(rpc.action, input, &mut rows).map_err(|e| self.failure(e))?;
-        let metadata: Vec<Map<String, Json>> =
-            rows.iter().map(|row| metadata_json(row, shown)).collect();
-        let mut rendered = self.render(ctx, rpc.resource, rows, selection).await?;
+        let metadata = views
+            .iter()
+            .map(|view| metadata_json(view, shown))
+            .collect::<ash_core::Result<Vec<_>>>()
+            .map_err(|e| self.failure(e))?;
+        let mut rendered = self.render(ctx, rpc.resource, views, selection).await?;
         for (record, metadata) in rendered.iter_mut().zip(metadata) {
             if let Json::Object(record) = record {
                 record.extend(metadata);
@@ -1426,7 +1448,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         &'a self,
         ctx: &'a Context<D>,
         resource: &'static ResourceDef,
-        rows: Vec<FieldMap>,
+        rows: Vec<ash_core::View>,
         selection: &'a Selection,
     ) -> BoxFuture<'a, Result<Vec<Json>, Failure>> {
         Box::pin(async move {
@@ -1456,13 +1478,17 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                     .expect("parsed against the resource");
                 let dest = (rel.destination)();
                 let many = matches!(rel.kind, RelKind::HasMany | RelKind::ManyToMany);
+                let sources: Vec<ash_core::RelationshipSource> = rows
+                    .iter()
+                    .map(|row| row.relationship_source(rel))
+                    .collect();
                 let values: Vec<Json> = match &nested.page {
                     None => {
                         let groups = ash_core::load_related_query(
                             ctx,
                             resource,
                             rel_name,
-                            &rows,
+                            &sources,
                             &nested.query,
                         )
                         .await
@@ -1490,7 +1516,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                             .collect()
                     }
                     Some(page) => {
-                        self.nested_pages(ctx, resource, rel_name, dest, &rows, nested, page)
+                        self.nested_pages(ctx, resource, rel_name, dest, &sources, nested, page)
                             .await?
                     }
                 };
@@ -1510,11 +1536,10 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         resource: &'static ResourceDef,
         rel_name: &str,
         dest: &'static ResourceDef,
-        rows: &[FieldMap],
+        rows: &[ash_core::RelationshipSource],
         nested: &fields::Nested,
         page: &NestedPage,
     ) -> Result<Vec<Json>, Failure> {
-        let pk = dest.primary_key().map(|attr| attr.name).unwrap_or("id");
         let mut query: RelatedQuery = nested.query.clone();
         // The request's sort, then the read's prepared sort, then the primary key to break
         // ties, as Ash adds its stability sort to the prepared query.
@@ -1529,23 +1554,12 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         if page.keyset {
             if let Some(cursor) = page.before.as_deref().or(page.after.as_deref()) {
                 let direction = if backward { "before" } else { "after" };
-                let keyset = KeysetCursor::decode(cursor)
-                    .filter(|keyset| {
-                        keyset.values.len() == sort.len()
-                            && keyset
-                                .values
-                                .iter()
-                                .zip(&sort)
-                                .all(|((field, _), s)| field == &s.field)
-                    })
-                    .ok_or_else(|| Failure::invalid_keyset(cursor, direction))?;
-                let values = ash_core::keyset_values(dest, &keyset, &sort);
-                if let Some(after) = ash_core::build_keyset_filter(dest, &sort, &values, !backward)
-                {
-                    query.filter =
-                        Some(Filter::and(query.filter.take().into_iter().chain([after])));
-                }
+                let after = ctx
+                    .keyset_filter(dest, dest.default_read().name, &sort, cursor, !backward)
+                    .map_err(|_| Failure::invalid_keyset(cursor, direction))?;
+                query.filter = Some(Filter::and(query.filter.take().into_iter().chain([after])));
             }
+            query.cursor_sort = Some(sort.clone());
             if backward {
                 sort = sort.iter().map(Sort::reversed).collect();
             }
@@ -1596,20 +1610,9 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
             if backward {
                 group.reverse();
             }
-            let cursor = |row: Option<&FieldMap>| -> Json {
-                row.map_or(Json::Null, |row| {
-                    let id = row.get(pk).cloned().unwrap_or(Value::Null);
-                    let values = sort
-                        .iter()
-                        .map(|s| {
-                            (
-                                s.field.clone(),
-                                row.get(&s.field).cloned().unwrap_or(Value::Null),
-                            )
-                        })
-                        .collect();
-                    Json::String(KeysetCursor { id, values }.encode())
-                })
+            let cursor = |row: Option<&ash_core::View>| -> Json {
+                row.and_then(ash_core::View::keyset)
+                    .map_or(Json::Null, |token| Json::String(token.to_owned()))
             };
             let (previous, next) = (cursor(group.first()), cursor(group.last()));
             let results = self.render(ctx, dest, group, &nested.selection).await?;
@@ -1634,7 +1637,7 @@ struct Parsed<'a, D> {
     get: bool,
     selection: Selection,
     input: Json,
-    get_by: Vec<Filter>,
+    get_by: Vec<ash_core::ClientExpr<Filter>>,
     page: Option<PageRequest>,
     /// The action metadata the request shows.
     shown: Vec<Shown>,
@@ -1763,7 +1766,7 @@ fn get_by_filters(
     resource: &ResourceDef,
     fields: &[&'static str],
     given: Option<&Json>,
-) -> Result<Vec<Filter>, Failure> {
+) -> Result<Vec<ash_core::ClientExpr<Filter>>, Failure> {
     let empty = Map::new();
     let given = given.and_then(Json::as_object).unwrap_or(&empty);
     let provided: HashMap<String, &Json> = given
@@ -1804,7 +1807,7 @@ fn get_by_filters(
                 Failure::from_error(&e)
                     .unwrap_or_else(|| Failure::new("invalid", "Invalid", e.to_string()))
             })?;
-            Ok(Filter::eq(*field, value))
+            Ok(ash_core::ClientExpr::new(Filter::eq(*field, value)))
         })
         .collect()
 }
@@ -1851,24 +1854,46 @@ fn prepared_sort(action: &ActionDef) -> Vec<Sort> {
 /// may see them.
 async fn read_rows<D: DataLayer>(
     ctx: &Context<D>,
-    resource: &'static ResourceDef,
+    read: &ash_core::PreparedRead<'_>,
     selection: &Selection,
     query: CompiledQuery,
-) -> ash_core::Result<Vec<FieldMap>> {
-    let query = CompiledQuery {
-        select: Some(selection.attributes(resource)),
-        aggregates: selection.of(|name| resource.aggregate(name).is_some()),
-        calculations: selection.of(|name| resource.calculation(name).is_some()),
-        calculation_args: selection.calculation_args.clone(),
-        ..query
-    };
-    let mut rows = ctx.data.run_query(resource, &query).await?;
-    for row in &mut rows {
-        ash_core::redact_fields(resource, ctx.actor.as_ref(), row)?;
-    }
-    Ok(rows)
+) -> ash_core::Result<Vec<ash_core::View>> {
+    read_rows_with_keyset(ctx, read, selection, query, None).await
 }
 
+async fn read_rows_with_keyset<D: DataLayer>(
+    ctx: &Context<D>,
+    read: &ash_core::PreparedRead<'_>,
+    selection: &Selection,
+    query: CompiledQuery,
+    keyset: Option<Vec<Sort>>,
+) -> ash_core::Result<Vec<ash_core::View>> {
+    let resource = read.resource();
+    let mut request = read_request(query);
+    request.select = Some(selection.attributes(resource));
+    request.aggregates = selection.of(|name| resource.aggregate(name).is_some());
+    request.calculations = selection.of(|name| resource.calculation(name).is_some());
+    request.calculation_args = selection.calculation_args.clone();
+    request.keyset = keyset;
+    ctx.access().read_prepared(read, request).await
+}
+
+/// Discard compiler identity fields; core supplies identity and plans execution.
+pub(crate) fn read_request(query: CompiledQuery) -> ash_core::ReadRequest {
+    ash_core::ReadRequest {
+        lock: query.lock,
+        distinct_on: query.distinct_on,
+        select: query.select,
+        calculations: query.calculations,
+        calculation_args: query.calculation_args,
+        aggregates: query.aggregates,
+        filter: query.filter,
+        sort: query.sort,
+        limit: query.limit,
+        offset: query.offset,
+        keyset: None,
+    }
+}
 /// A value as JSON, as AshTypescript formats its field's type: a float a number, a
 /// decimal its text.
 fn to_json(ty: Option<AttrType>, value: &Value) -> Json {
@@ -2001,7 +2026,8 @@ pub mod axum {
     }
 
     /// The RPC endpoints for `rpc`, each request in the context `context` makes of its
-    /// headers.
+    /// headers. Bind it through Runtime in trusted request setup; request payloads
+    /// cannot replace its actor or tenant.
     pub fn rpc_router<D: TransactionSupport + 'static>(
         rpc: Rpc<D>,
         context: impl Fn(&HeaderMap) -> Context<D> + Send + Sync + 'static,
