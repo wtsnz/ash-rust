@@ -10,11 +10,10 @@
 //! record's rows then limited and offset.
 
 use ash_core::{
-    CompiledQuery, Context, DataLayer, Filter, RelKind, RelatedQuery, RelationshipDef, ResourceDef,
-    Value, field_policy_fields, load_related_query,
+    CompiledQuery, Context, DataLayer, Filter, RelatedQuery, RelationshipDef, ResourceDef, Value,
+    ViewLoad, field_policy_fields, load_views,
 };
 use async_graphql::{SelectionField, Value as GqlValue};
-use futures_util::future::{BoxFuture, try_join_all};
 
 use crate::filter::parse_resource_filter;
 use crate::names::camel;
@@ -259,94 +258,75 @@ struct Wanted<'a> {
     children: Vec<SelectionField<'a>>,
 }
 
-/// Loads every relationship `fields` selects on `records` of `resource`, as `ash` reads
-/// them, and the relationships selected under those, in turn. `records` are as the
-/// requester may see them (see `Context::present`); each related row is made so too.
-pub(crate) fn preload<'a, D: DataLayer>(
-    ash: &'a Context<D>,
+fn build_view_loads<'a>(
     resource: &'static ResourceDef,
+    env: &ash_core::TemplateEnv<'_>,
     fields: Vec<SelectionField<'a>>,
-    records: &'a mut [ash_core::View],
-) -> BoxFuture<'a, async_graphql::Result<()>> {
-    Box::pin(async move {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut wanted: Vec<Wanted<'a>> = Vec::new();
-        for field in fields {
-            let Some(rel) = resource
-                .relationships
-                .iter()
-                .find(|rel| camel(rel.name) == field.name())
-            else {
-                continue;
-            };
-            let key = preloaded_key(rel.name, &field)?;
-            let children: Vec<SelectionField<'a>> = field.selection_set().collect();
-            match wanted.iter_mut().find(|w| w.key == key) {
-                Some(same) => same.children.extend(children),
-                None => {
-                    let arguments = field.arguments()?;
-                    let env = ash.template_env();
-                    let query = related_query(
-                        (rel.destination)(),
-                        &env,
-                        arguments.iter().map(|(name, value)| (name.as_str(), value)),
-                    )?;
-                    wanted.push(Wanted {
-                        rel,
-                        key,
-                        query,
-                        children,
-                    });
-                }
+) -> async_graphql::Result<Vec<ViewLoad>> {
+    let mut wanted: Vec<Wanted<'a>> = Vec::new();
+    for field in fields {
+        let Some(rel) = resource
+            .relationships
+            .iter()
+            .find(|rel| camel(rel.name) == field.name())
+        else {
+            continue;
+        };
+        let key = preloaded_key(rel.name, &field)?;
+        let children: Vec<SelectionField<'a>> = field.selection_set().collect();
+        match wanted.iter_mut().find(|w| w.key == key) {
+            Some(same) => same.children.extend(children),
+            None => {
+                let arguments = field.arguments()?;
+                let query = related_query(
+                    (rel.destination)(),
+                    env,
+                    arguments.iter().map(|(name, value)| (name.as_str(), value)),
+                )?;
+                wanted.push(Wanted {
+                    rel,
+                    key,
+                    query,
+                    children,
+                });
             }
         }
-        if wanted.is_empty() {
-            return Ok(());
-        }
-
-        let records_ref: &[ash_core::View] = records;
-        let loaded = try_join_all(wanted.into_iter().map(
+    }
+    wanted
+        .into_iter()
+        .map(
             |Wanted {
                  rel,
                  key,
                  query,
                  children,
-             }| async move {
+             }| {
                 let destination = (rel.destination)();
                 let sort: Vec<String> = query.sort.iter().map(|sort| sort.field.clone()).collect();
                 let query = Load::of(destination, &children, sort.iter().map(String::as_str))
                     .onto_related(query);
-                let sources: Vec<ash_core::RelationshipSource> = records_ref
-                    .iter()
-                    .map(|record| record.relationship_source(rel))
-                    .collect();
-                let related = load_related_query(ash, resource, rel.name, &sources, &query)
-                    .await
-                    .map_err(|e| async_graphql::Error::new(e.to_string()))?;
-                // Every related row once, as the requester may see it, so what's selected
-                // under it loads in one go too.
-                let counts: Vec<usize> = related.iter().map(Vec::len).collect();
-                let mut rows: Vec<ash_core::View> = related.into_iter().flatten().collect();
-                preload(ash, destination, children, &mut rows).await?;
-
-                let to_one = matches!(rel.kind, RelKind::BelongsTo | RelKind::HasOne);
-                let mut rows = rows.into_iter();
-                let values: Vec<Vec<ash_core::View>> = counts
-                    .into_iter()
-                    .map(|count| rows.by_ref().take(count).collect())
-                    .collect();
-                Ok::<_, async_graphql::Error>((key, values, to_one))
+                let nested = build_view_loads(destination, env, children)?;
+                Ok(ViewLoad::keyed(rel.name, key, query, nested))
             },
-        ))
-        .await?;
+        )
+        .collect()
+}
 
-        for (key, values, to_one) in loaded {
-            for (record, value) in records.iter_mut().zip(values) {
-                record.with_loaded(key.clone(), value, to_one);
-            }
-        }
-        Ok(())
-    })
+/// Loads every relationship `fields` selects on `records` of `resource`, as `ash` reads
+/// them, and the relationships selected under those, in turn. `records` are as the
+/// requester may see them (see `Context::present`); each related row is made so too.
+pub(crate) async fn preload<'a, D: DataLayer>(
+    ash: &'a Context<D>,
+    resource: &'static ResourceDef,
+    fields: Vec<SelectionField<'a>>,
+    records: &'a mut [ash_core::View],
+) -> async_graphql::Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let env = ash.template_env();
+    let loads = build_view_loads(resource, &env, fields)?;
+    load_views(ash, resource, records, &loads)
+        .await
+        .map_err(|e| async_graphql::Error::new(e.to_string()))
 }

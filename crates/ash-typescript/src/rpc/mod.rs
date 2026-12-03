@@ -1443,12 +1443,29 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         Ok(rendered)
     }
 
-    /// `rows` as the client selected them, their relationships loaded in turn.
-    fn render<'a>(
+    /// `rows` as the client selected them, delegating non-paged nested relationship trees
+    /// to `ash_core::load_views` for breadth-first batch loading.
+    async fn render(
+        &self,
+        ctx: &Context<D>,
+        resource: &'static ResourceDef,
+        mut rows: Vec<ash_core::View>,
+        selection: &Selection,
+    ) -> Result<Vec<Json>, Failure> {
+        let loads = selection_view_loads(resource, selection);
+        if !loads.is_empty() && !rows.is_empty() {
+            ash_core::load_views(ctx, resource, &mut rows, &loads)
+                .await
+                .map_err(|e| self.failure(e))?;
+        }
+        self.render_loaded(ctx, resource, &rows, selection).await
+    }
+
+    fn render_loaded<'a>(
         &'a self,
         ctx: &'a Context<D>,
         resource: &'static ResourceDef,
-        rows: Vec<ash_core::View>,
+        rows: &'a [ash_core::View],
         selection: &'a Selection,
     ) -> BoxFuture<'a, Result<Vec<Json>, Failure>> {
         Box::pin(async move {
@@ -1478,29 +1495,29 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                     .expect("parsed against the resource");
                 let dest = (rel.destination)();
                 let many = matches!(rel.kind, RelKind::HasMany | RelKind::ManyToMany);
-                let sources: Vec<ash_core::RelationshipSource> = rows
-                    .iter()
-                    .map(|row| row.relationship_source(rel))
-                    .collect();
                 let values: Vec<Json> = match &nested.page {
                     None => {
-                        let groups = ash_core::load_related_query(
-                            ctx,
-                            resource,
-                            rel_name,
-                            &sources,
-                            &nested.query,
-                        )
-                        .await
-                        .map_err(|e| self.failure(e))?;
-                        let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
+                        let mut sizes: Vec<usize> = Vec::with_capacity(rows.len());
+                        let mut flat: Vec<ash_core::View> = Vec::new();
+                        for row in rows {
+                            let before = flat.len();
+                            match row.nested(rel_name) {
+                                Some(ash_core::PresentedValue::Record(view)) => {
+                                    flat.push(view.clone());
+                                }
+                                Some(ash_core::PresentedValue::Array(items)) => {
+                                    for item in items {
+                                        if let ash_core::PresentedValue::Record(view) = item {
+                                            flat.push(view.clone());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            sizes.push(flat.len() - before);
+                        }
                         let mut rendered = self
-                            .render(
-                                ctx,
-                                dest,
-                                groups.into_iter().flatten().collect(),
-                                &nested.selection,
-                            )
+                            .render_loaded(ctx, dest, &flat, &nested.selection)
                             .await?
                             .into_iter();
                         sizes
@@ -1516,6 +1533,10 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                             .collect()
                     }
                     Some(page) => {
+                        let sources: Vec<ash_core::RelationshipSource> = rows
+                            .iter()
+                            .map(|row| row.relationship_source(rel))
+                            .collect();
                         self.nested_pages(ctx, resource, rel_name, dest, &sources, nested, page)
                             .await?
                     }
@@ -1601,7 +1622,8 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         } else {
             vec![Json::Null; rows.len()]
         };
-        let mut out = Vec::with_capacity(groups.len());
+        let mut page_meta: Vec<(usize, bool, Json, Json, Json)> = Vec::with_capacity(groups.len());
+        let mut flat_kept: Vec<ash_core::View> = Vec::new();
         for (mut group, count) in groups.into_iter().zip(counts) {
             let has_more = limit.is_some_and(|limit| group.len() > limit);
             if let Some(limit) = limit {
@@ -1615,7 +1637,16 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
                     .map_or(Json::Null, |token| Json::String(token.to_owned()))
             };
             let (previous, next) = (cursor(group.first()), cursor(group.last()));
-            let results = self.render(ctx, dest, group, &nested.selection).await?;
+            page_meta.push((group.len(), has_more, previous, next, count));
+            flat_kept.extend(group);
+        }
+        let mut rendered = self
+            .render(ctx, dest, flat_kept, &nested.selection)
+            .await?
+            .into_iter();
+        let mut out = Vec::with_capacity(page_meta.len());
+        for (size, has_more, previous, next, count) in page_meta {
+            let results: Vec<Json> = rendered.by_ref().take(size).collect();
             out.push(if page.keyset {
                 json!({
                     "results": results, "hasMore": has_more, "limit": limit, "after": page.after, "before": page.before,
@@ -1627,6 +1658,32 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         }
         Ok(out)
     }
+}
+
+/// Builds a recursive [`ash_core::ViewLoad`] tree for every non-paged relationship in
+/// `selection`, stopping at paged boundaries so paged children keep their envelope metadata.
+fn selection_view_loads(
+    resource: &'static ResourceDef,
+    selection: &Selection,
+) -> Vec<ash_core::ViewLoad> {
+    selection
+        .relationships
+        .iter()
+        .filter(|(_, nested)| nested.page.is_none())
+        .map(|(rel_name, nested)| {
+            let rel = resource
+                .relationship(rel_name)
+                .expect("parsed against the resource");
+            let dest = (rel.destination)();
+            let child_loads = selection_view_loads(dest, &nested.selection);
+            ash_core::ViewLoad::keyed(
+                rel_name.clone(),
+                rel_name.clone(),
+                nested.query.clone(),
+                child_loads,
+            )
+        })
+        .collect()
 }
 
 /// A request, checked: the action it runs, in the context it runs in, what it selects,
