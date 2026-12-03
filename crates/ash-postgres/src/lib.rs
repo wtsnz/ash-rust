@@ -693,7 +693,7 @@ impl DataLayer for Postgres {
             .rows(&compiled, query.lock.is_some())
             .await
             .map_err(map_failure)?;
-        let plan = RowPlan::new(&rows, resource, query);
+        let plan = RowPlan::new(&rows, resource, query)?;
         rows.iter().map(|row| plan.read(row)).collect()
     }
 
@@ -722,7 +722,7 @@ impl DataLayer for Postgres {
             .map_err(map_failure)?;
         // Each row's key, by its place in `keys`, so a key given twice gets its rows twice.
         let mut per_key = vec![Vec::new(); keys.len()];
-        let plan = RowPlan::new(&rows, resource, query);
+        let plan = RowPlan::new(&rows, resource, query)?;
         for row in &rows {
             let ord: i64 = row.try_get("__ash_ord").map_err(map_pg)?;
             if let Some(rows) = usize::try_from(ord - 1)
@@ -783,7 +783,7 @@ impl DataLayer for Postgres {
         )
         .await
         .map_err(map_pg)?;
-        let plan = RowPlan::new(&rows, resource, page);
+        let plan = RowPlan::new(&rows, resource, page)?;
         let records = rows
             .iter()
             .map(|row| plan.read(row))
@@ -1284,13 +1284,13 @@ impl MigrationExecutor for PgMigrationExecutor {
 /// A record written with `RETURNING *`.
 fn row_to_fields(row: &Row, resource: &ResourceDef) -> Result<FieldMap> {
     let query = CompiledQuery::default();
-    RowPlan::new(std::slice::from_ref(row), resource, &query).read(row)
+    RowPlan::new(std::slice::from_ref(row), resource, &query)?.read(row)
 }
 
 /// Records written with `RETURNING *`, the plan worked out once for them all.
 fn rows_to_fields(rows: &[Row], resource: &ResourceDef) -> Result<Vec<FieldMap>> {
     let query = CompiledQuery::default();
-    let plan = RowPlan::new(rows, resource, &query);
+    let plan = RowPlan::new(rows, resource, &query)?;
     rows.iter().map(|row| plan.read(row)).collect()
 }
 
@@ -1298,16 +1298,16 @@ fn rows_to_fields(rows: &[Row], resource: &ResourceDef) -> Result<Vec<FieldMap>>
 /// result: tokio-postgres finds a column by name by searching every column, so looking
 /// each field up by name in each row cost a search per field per row.
 struct RowPlan<'q> {
-    resource: &'q ResourceDef,
-    query: &'q CompiledQuery,
     /// Each field read: its name, type, and column, if the result has it.
     fields: Vec<(String, AttrType, Option<usize>)>,
+    /// Rust-side custom calculations pre-resolved once per query (visibility + dependencies).
+    custom_calcs: Vec<ash_core::derived::PreparedCalculation<'q>>,
 }
 
 impl<'q> RowPlan<'q> {
     /// The plan for `rows` that `query` read: the attributes it selected, and the
     /// calculations and aggregates it asked for.
-    fn new(rows: &[Row], resource: &'q ResourceDef, query: &'q CompiledQuery) -> Self {
+    fn new(rows: &[Row], resource: &'q ResourceDef, query: &'q CompiledQuery) -> Result<Self> {
         let columns = rows.first().map(Row::columns).unwrap_or_default();
         let column = |name: &str| columns.iter().position(|col| col.name() == name);
         let mut fields = Vec::with_capacity(
@@ -1341,11 +1341,24 @@ impl<'q> RowPlan<'q> {
                 }
             }
         }
-        Self {
-            resource,
-            query,
-            fields,
+        let mut custom_calcs = Vec::new();
+        let now = ash_core::UtcDateTimeUsec::now();
+        for calc in query.custom_calculations(resource) {
+            let mut env = query.template_env().with_now(now.clone());
+            if let Some(args) = query.calculation_args.get(calc.name) {
+                env = env.with_arguments(args);
+            }
+            custom_calcs.push(ash_core::derived::PreparedCalculation::prepare(
+                resource,
+                env,
+                calc.name,
+                query.needs_trusted_value(calc.name),
+            )?);
         }
+        Ok(Self {
+            fields,
+            custom_calcs,
+        })
     }
 
     /// A row as the record it holds, with what only Rust computes from it.
@@ -1355,25 +1368,8 @@ impl<'q> RowPlan<'q> {
             let value = column.map_or(Value::Null, |idx| extract_column_value(row, idx, ty));
             map.insert(name.to_string(), value);
         }
-        for calc in self.query.custom_calculations(self.resource) {
-            let args = self
-                .query
-                .calculation_args
-                .get(calc.name)
-                .cloned()
-                .unwrap_or_default();
-            let env = ash_core::TemplateEnv::empty()
-                .with_actor(self.query.actor.as_ref())
-                .with_tenant(self.query.tenant.as_deref())
-                .with_context(&self.query.context)
-                .with_arguments(&args);
-            ash_core::derived::apply_calculation_with_env(
-                self.resource,
-                &env,
-                &mut map,
-                calc.name,
-                self.query.needs_trusted_value(calc.name),
-            )?;
+        for calc in &self.custom_calcs {
+            calc.apply(&mut map, &ash_core::RecordHost)?;
         }
         Ok(map)
     }

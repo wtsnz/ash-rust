@@ -14,6 +14,7 @@ static EMPTY_FIELDS: LazyLock<FieldMap> = LazyLock::new(FieldMap::new);
 
 /// Environment used to instantiate templates (`^actor`, `^arg`, `^context`, `^tenant`,
 /// `^atomic_ref`, `now()`, `today()`, and unbound calculation fragments).
+#[derive(Clone)]
 pub struct TemplateEnv<'a> {
     pub actor: Option<&'a Actor>,
     pub tenant: Option<&'a str>,
@@ -41,6 +42,23 @@ impl<'a> TemplateEnv<'a> {
             arguments: &EMPTY_FIELDS,
             argument_defs: &[],
             context: &EMPTY_FIELDS,
+            atomic_update: None,
+            now: None,
+        }
+    }
+
+    /// Constructs a request-scoped environment carrying `actor`, `tenant`, and `context`.
+    pub fn from_parts(
+        actor: Option<&'a Actor>,
+        tenant: Option<&'a str>,
+        context: &'a FieldMap,
+    ) -> Self {
+        TemplateEnv {
+            actor,
+            tenant,
+            arguments: &EMPTY_FIELDS,
+            argument_defs: &[],
+            context,
             atomic_update: None,
             now: None,
         }
@@ -78,6 +96,13 @@ impl<'a> TemplateEnv<'a> {
 
     pub fn with_now(mut self, now: UtcDateTimeUsec) -> Self {
         self.now = Some(now);
+        self
+    }
+
+    /// Anchors `now` to the current UTC timestamp if not already set, so every expression
+    /// filled with this environment observes the same `now()` / `today()`.
+    pub fn anchor_now(mut self) -> Self {
+        self.now.get_or_insert_with(UtcDateTimeUsec::now);
         self
     }
 }

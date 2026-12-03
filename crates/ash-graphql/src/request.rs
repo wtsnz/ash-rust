@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use ash_core::{Actor, Context, DataLayer};
+use ash_core::{Context, DataLayer};
 use async_graphql::dataloader::DataLoader;
 use async_graphql::dynamic::ResolverContext;
 use async_graphql::extensions::{
@@ -21,15 +21,6 @@ pub(crate) fn request_context<'a, D: Send + Sync + 'static>(
 ) -> async_graphql::Result<Cow<'a, Context<D>>> {
     let context = ctx.ctx.data::<Context<D>>()?;
     Ok(Cow::Borrowed(context))
-}
-
-/// The policy identity of the bound scope, including explicit system authority.
-pub(crate) fn request_actor<'a, D: Send + Sync + 'static>(
-    ctx: &ResolverContext<'a>,
-) -> Option<&'a Actor> {
-    ctx.ctx
-        .data_opt::<Context<D>>()
-        .and_then(|context| context.authorization_actor())
 }
 
 /// Network adapters require request-local binding, even when the schema has a default.

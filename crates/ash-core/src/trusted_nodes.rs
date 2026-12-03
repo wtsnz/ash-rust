@@ -240,16 +240,22 @@ impl crate::CompiledQuery {
                         .expr
                         .validate_data_layer(destination, layer)?;
                 }
-                crate::related_read_filter(
+                crate::related_read_filter_with_context(
                     destination,
                     self.actor.as_ref(),
                     self.tenant.as_deref(),
+                    &self.context,
                 )?
                 .validate_data_layer(destination, layer)?;
                 if let Some(through) = relationship.through {
                     let join = through();
-                    crate::related_read_filter(join, self.actor.as_ref(), self.tenant.as_deref())?
-                        .validate_data_layer(join, layer)?;
+                    crate::related_read_filter_with_context(
+                        join,
+                        self.actor.as_ref(),
+                        self.tenant.as_deref(),
+                        &self.context,
+                    )?
+                    .validate_data_layer(join, layer)?;
                 }
             }
         }

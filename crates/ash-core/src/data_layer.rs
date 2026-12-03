@@ -78,6 +78,12 @@ pub enum PerKey<'a> {
 }
 
 impl CompiledQuery {
+    /// Builds a [`TemplateEnv`](crate::TemplateEnv) carrying this query's actor, tenant,
+    /// and request context metadata.
+    pub fn template_env(&self) -> crate::TemplateEnv<'_> {
+        crate::TemplateEnv::from_parts(self.actor.as_ref(), self.tenant.as_deref(), &self.context)
+    }
+
     /// Only explicit server predicates and sorts may require an unprojected value.
     pub fn needs_trusted_value(&self, field: &str) -> bool {
         let mut fields = Vec::new();

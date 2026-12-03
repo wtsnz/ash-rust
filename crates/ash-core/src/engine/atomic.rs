@@ -90,10 +90,7 @@ impl Guards {
         query.filter = match query
             .filter
             .map(|filter| {
-                let env = TemplateEnv::empty()
-                    .with_actor(ctx.authorization_actor())
-                    .with_tenant(query.tenant.as_deref())
-                    .with_context(ctx.metadata());
+                let env = ctx.template_env().with_tenant(query.tenant.as_deref());
                 crate::read_plan::plan_filled_filter(resource, &env, filter)
             })
             .transpose()
@@ -205,10 +202,7 @@ pub(crate) fn read_scope(
     if let Some(ref rf) = read_filter {
         crate::expr::check_literal_null_eq(rf.as_expr())?;
     }
-    let env = TemplateEnv::empty()
-        .with_actor(actor)
-        .with_tenant(tenant)
-        .with_context(context);
+    let env = TemplateEnv::from_parts(actor, tenant, context);
     let policies = crate::policy::compile_read_filter_with_env(resource, read, &env)?;
     Ok(Some(Filter::and(read_filter.into_iter().chain(policies))))
 }
@@ -629,11 +623,7 @@ fn plan_update(
                 }
             }
             Change::AtomicUpdate { field, expr } => {
-                crate::expr::check_literal_null_eq(&expr.get().expr)?;
-                let env = TemplateEnv::empty()
-                    .with_actor(actor)
-                    .with_tenant(tenant)
-                    .with_context(context)
+                let env = TemplateEnv::from_parts(actor, tenant, context)
                     .with_arguments(arguments)
                     .with_argument_defs(action.arguments)
                     .with_atomic_update(&update);
@@ -685,10 +675,7 @@ fn plan_update(
     // Policies no record passes refuse it once its validations have passed on what it
     // sets, as Ash validates a changeset's input before authorizing it.
     let allowed = if authorize {
-        let policy_env = TemplateEnv::empty()
-            .with_actor(authorization_actor)
-            .with_tenant(tenant)
-            .with_context(context)
+        let policy_env = TemplateEnv::from_parts(authorization_actor, tenant, context)
             .with_arguments(arguments)
             .with_argument_defs(action.arguments);
         write_filter_with_env(resource, action, &policy_env)?

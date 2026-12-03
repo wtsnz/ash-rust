@@ -327,9 +327,9 @@ pub(crate) fn scoped_read<D: DataLayer>(
         None => None,
     };
     let sort = match ctx.args.get("sort").filter(|value| !value.is_null()) {
-        Some(sort) => ash_core::plan_client_sort(
+        Some(sort) => ash_core::plan_client_sort_with_env(
             resource,
-            ash.authorization_actor(),
+            &ash.template_env(),
             parse_resource_sort(resource, sort.as_value())?,
         )
         .map_err(|e| async_graphql::Error::new(e.to_string()))?,

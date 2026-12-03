@@ -123,8 +123,14 @@ pub struct QueryCompiler<'a, D: SqlDialect> {
     /// [`compile_select_per_key`](Self::compile_select_per_key)).
     per_key: Option<String>,
     project_values: bool,
+    /// True only while compiling directly inside a client `PlanNode::Projected` expression
+    /// (cleared inside trusted calculation bodies) so unplanned client `Exists` is rejected
+    /// without breaking trusted calculations that use `exists(...)`.
+    in_client_projection: bool,
     force_inline_aggregates: bool,
     calc_stack: Vec<&'static str>,
+    /// Query-anchored timestamp so every `now()` / `today()` within one compiled statement agrees.
+    now: Option<ash_core::UtcDateTimeUsec>,
 }
 
 impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
@@ -143,8 +149,19 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             expr_scope: None,
             per_key: None,
             project_values: false,
+            in_client_projection: false,
             force_inline_aggregates: false,
             calc_stack: Vec::new(),
+            now: None,
+        }
+    }
+
+    fn template_env(&self) -> TemplateEnv<'_> {
+        let env =
+            TemplateEnv::from_parts(self.actor.as_ref(), self.tenant.as_deref(), &self.context);
+        match self.now.clone() {
+            Some(now) => env.with_now(now),
+            None => env,
         }
     }
 
@@ -169,19 +186,14 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 ));
             }
         };
-        let raw = src.get();
-        ash_core::check_literal_null_eq(&raw.expr)?;
         let args = self.calc_args.get(calc.name).cloned();
-        let mut env = TemplateEnv::empty()
-            .with_actor(self.actor.as_ref())
-            .with_tenant(self.tenant.as_deref())
-            .with_context(&self.context)
-            .with_argument_defs(calc.arguments);
+        let mut env = self.template_env().with_argument_defs(calc.arguments);
         if let Some(ref args_map) = args {
             env = env.with_arguments(args_map);
         }
         let resolved = src.resolve(&env)?;
         let outer_args = std::mem::replace(&mut self.current_calc_args, args);
+        let outer_client = std::mem::replace(&mut self.in_client_projection, false);
         self.calc_stack.push(calc.name);
         let scope = self.expr_scope.clone();
         let compiled = self.compile_expr_scoped(
@@ -192,6 +204,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             SqlPosition::Value,
         );
         self.calc_stack.pop();
+        self.in_client_projection = outer_client;
         self.current_calc_args = outer_args;
         compiled
     }
@@ -348,35 +361,22 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         }
     }
 
-    fn unify_expr_list_type(&self, resource: &ResourceDef, args: &[Expr]) -> Option<AttrType> {
-        let mut acc: Option<(&Expr, AttrType)> = None;
-        for arg in args {
-            let Some(t) = self.expr_type(resource, arg) else {
-                continue;
-            };
-            acc = match acc {
-                None => Some((arg, t)),
-                Some((prev_e, prev_t)) => {
-                    let unified = ash_core::unify_branch_types(
-                        prev_e,
-                        Some(prev_t),
-                        arg,
-                        Some(t),
-                        "coalesce",
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or(prev_t);
-                    let next_e = if unified == t && !matches!(arg, Expr::Lit(Value::String(_))) {
-                        arg
-                    } else {
-                        prev_e
-                    };
-                    Some((next_e, unified))
-                }
-            };
-        }
-        acc.map(|(_, t)| t)
+    fn unify_branch_list<'e, I>(
+        &self,
+        resource: &ResourceDef,
+        args: I,
+        field: &str,
+    ) -> Option<AttrType>
+    where
+        I: IntoIterator<Item = &'e Expr>,
+    {
+        ash_core::unify_expr_types(args, field, false, |arg| {
+            Ok(self
+                .expr_type(resource, arg)
+                .or_else(|| ash_core::strong_lit_type(arg)))
+        })
+        .ok()
+        .flatten()
     }
 
     fn expr_type(&self, resource: &ResourceDef, expr: &Expr) -> Option<AttrType> {
@@ -419,7 +419,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             Expr::Call {
                 func: BuiltinFn::Coalesce,
                 args,
-            } => self.unify_expr_list_type(resource, args),
+            } => self.unify_branch_list(resource, args, "coalesce"),
             Expr::Call {
                 func: BuiltinFn::Now,
                 ..
@@ -440,7 +440,9 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             Expr::Unary {
                 op: UnaryOp::Neg,
                 expr,
-            } => self.expr_type(resource, expr),
+            } => self
+                .expr_type(resource, expr)
+                .or_else(|| ash_core::strong_lit_type(expr)),
             Expr::Unary {
                 op: UnaryOp::Not | UnaryOp::IsNil,
                 ..
@@ -478,15 +480,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 then_expr,
                 else_expr,
                 ..
-            } => {
-                let tt = self.expr_type(resource, then_expr);
-                let et = self.expr_type(resource, else_expr);
-                ash_core::unify_branch_types(then_expr, tt, else_expr, et, "if")
-                    .ok()
-                    .flatten()
-                    .or(tt)
-                    .or(et)
-            }
+            } => self.unify_branch_list(resource, [then_expr.as_ref(), else_expr.as_ref()], "if"),
             Expr::Plan(node) => match node.as_ref() {
                 PlanNode::Projected(p) => self.expr_type(resource, p.inner()),
                 PlanNode::Keyset(_) | PlanNode::Traversal(_) => Some(AttrType::Boolean),
@@ -693,13 +687,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     None,
                     SqlPosition::Predicate,
                 )?;
-                let tt = self.expr_type(resource, then_expr);
-                let et = self.expr_type(resource, else_expr);
-                let branch_ty = ash_core::unify_branch_types(then_expr, tt, else_expr, et, "if")
-                    .ok()
-                    .flatten()
-                    .or(tt)
-                    .or(et)
+                let branch_ty = self
+                    .unify_branch_list(resource, [then_expr.as_ref(), else_expr.as_ref()], "if")
                     .or(expected_ty)
                     .or_else(|| Self::lit_type(then_expr))
                     .or_else(|| Self::lit_type(else_expr));
@@ -729,7 +718,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 }
             }
             Expr::Exists { path, predicate } => {
-                if self.project_values {
+                if self.in_client_projection {
                     return Err(Error::Invalid(
                         "unplanned `exists` cannot be compiled in a client-projected expression"
                             .into(),
@@ -747,12 +736,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     });
                 }
                 let filter = Filter::related(&path[0], Filter::from_expr((**predicate).clone()));
-                let planned = ash_core::plan_filter(
-                    resource,
-                    self.actor.as_ref(),
-                    self.tenant.as_deref(),
-                    ash_core::TrustedExpr::Filter(filter),
-                )?;
+                let env = self.template_env();
+                let planned = ash_core::plan_filled_filter(resource, &env, filter)?;
                 self.compile_filter_scoped(resource, &planned, scope_alias)
             }
             Expr::Plan(node) => match node.as_ref() {
@@ -767,7 +752,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                     SqlPosition::Predicate,
                 ),
                 PlanNode::Projected(inner) => {
-                    let outer = std::mem::replace(&mut self.project_values, true);
+                    let outer_project = std::mem::replace(&mut self.project_values, true);
+                    let outer_client = std::mem::replace(&mut self.in_client_projection, true);
                     let result = self.compile_expr_scoped(
                         resource,
                         inner.inner(),
@@ -775,7 +761,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                         expected_ty,
                         pos,
                     );
-                    self.project_values = outer;
+                    self.project_values = outer_project;
+                    self.in_client_projection = outer_client;
                     result
                 }
                 PlanNode::Traversal(node) => self.compile_traversal(resource, node, scope_alias),
@@ -1047,7 +1034,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
                 Some(ty) => self.dialect.cast_list_param(ty, &param),
                 None => param,
             };
-            return Ok(self.dialect.render_in_list(&op_sql, &param));
+            return Ok(self.dialect.render_in_list_typed(&op_sql, &param, ty));
         }
 
         // List with NULL elements: emit explicit SQL `IN (a, b, ...)`
@@ -1229,7 +1216,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             BuiltinFn::Coalesce => {
                 expect_arity(1, usize::MAX)?;
                 let ty = self
-                    .unify_expr_list_type(resource, args)
+                    .unify_branch_list(resource, args, "coalesce")
                     .or(expected_ty)
                     .or_else(|| args.iter().find_map(Self::lit_type));
                 let mut compiled = Vec::with_capacity(args.len());
@@ -1424,12 +1411,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         let Some(src) = filter else {
             return Ok(None);
         };
-        let raw = src.get();
-        ash_core::check_literal_null_eq(&raw.expr)?;
-        let env = TemplateEnv::empty()
-            .with_actor(self.actor.as_ref())
-            .with_tenant(self.tenant.as_deref())
-            .with_context(&self.context);
+        let env = self.template_env();
         let resolved = src.resolve(&env)?;
         let compiled = self.compile_expr_scoped(
             dest,
@@ -1498,10 +1480,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         alias: Option<&str>,
         build_value: impl FnOnce(&mut Self) -> Result<String>,
     ) -> Result<String> {
-        let env = TemplateEnv::empty()
-            .with_actor(self.actor.as_ref())
-            .with_tenant(self.tenant.as_deref())
-            .with_context(&self.context);
+        let env = self.template_env();
         if self.project_values
             && let Some(condition) = ash_core::field_read_condition_with_env(resource, field, &env)?
         {
@@ -1751,23 +1730,19 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
     ) -> Result<String> {
         // This API accepts an unsealed, caller-built cursor. Its effective sort has
         // client field visibility, unlike the Runtime's authenticated cursor path.
+        let env = self.template_env();
         let sorts = ash_core::keyset_sort(
             resource,
-            ash_core::plan_client_sort(
+            ash_core::plan_client_sort_with_env(
                 resource,
-                self.actor.as_ref(),
+                &env,
                 ash_core::ClientExpr::new(sorts.to_vec()),
             )?,
         );
         let values = ash_core::keyset_values(resource, cursor, &sorts);
         let filter = ash_core::build_keyset_filter(resource, &sorts, &values, true)
             .ok_or_else(|| Error::Invalid("keyset cursor requires an effective sort".into()))?;
-        let filter = ash_core::plan_filter(
-            resource,
-            self.actor.as_ref(),
-            self.tenant.as_deref(),
-            ash_core::TrustedExpr::Filter(filter),
-        )?;
+        let filter = ash_core::plan_filled_filter(resource, &env, filter)?;
         self.compile_filter(resource, &filter)
     }
 
@@ -1791,12 +1766,14 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
     ) -> Result<CompiledSql> {
         let mut query = query.clone();
         if cursor.is_some() {
+            let sort = std::mem::take(&mut query.sort);
+            let env = query.template_env();
             query.sort = ash_core::keyset_sort(
                 resource,
-                ash_core::plan_client_sort(
+                ash_core::plan_client_sort_with_env(
                     resource,
-                    query.actor.as_ref(),
-                    ash_core::ClientExpr::new(query.sort),
+                    &env,
+                    ash_core::ClientExpr::new(sort),
                 )?,
             );
         }
@@ -1823,6 +1800,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         self.tenant = query.tenant.clone();
         self.actor = query.actor.clone();
         self.context = query.context.clone();
+        self.now.get_or_insert_with(ash_core::UtcDateTimeUsec::now);
 
         // The aggregates over each relationship, together: those that can share a subquery.
         let mut groups: Vec<(&ash_core::RelationshipDef, Vec<&AggregateDef>)> = Vec::new();
@@ -1837,10 +1815,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             let rel = resource.relationship(agg.relationship).ok_or_else(|| {
                 Error::Invalid(format!("unknown relationship `{}`", agg.relationship))
             })?;
-            let agg_env = TemplateEnv::empty()
-                .with_actor(self.actor.as_ref())
-                .with_tenant(self.tenant.as_deref())
-                .with_context(&self.context);
+            let agg_env = self.template_env();
             if self.force_inline_aggregates
                 || matches!(agg.kind, AggregateKind::First { .. })
                 || ash_core::field_read_condition_with_env(resource, agg.name, &agg_env)?.is_some()

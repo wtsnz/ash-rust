@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use ash_core::input::{filter_input, sort_input, value_input};
-use ash_core::{Actor, AttrType, FieldMap, RelKind, RelatedQuery, ResourceDef};
+use ash_core::{AttrType, FieldMap, RelKind, RelatedQuery, ResourceDef, TemplateEnv};
 use serde_json::{Map, Value as Json};
 
 use super::error::Failure;
@@ -168,7 +168,7 @@ pub(crate) struct NestedPage {
 
 /// The RPC action's options that decide what a selection may do.
 pub(crate) struct Rules<'a> {
-    pub actor: Option<&'a Actor>,
+    pub env: TemplateEnv<'a>,
     pub enable_filter: bool,
     pub enable_sort: bool,
     pub loads: &'a LoadRestrictions,
@@ -512,7 +512,8 @@ impl Selection {
                 let text = sort_text(sort);
                 let sort = sort_input(dest, &rules.names.sort(dest, &text))
                     .map_err(|e| failure(&e).under("sort"))?;
-                ash_core::plan_client_sort(dest, rules.actor, sort).map_err(|e| failure(&e))?
+                ash_core::plan_client_sort_with_env(dest, &rules.env, sort)
+                    .map_err(|e| failure(&e))?
             }
         };
         let number = |key: &str| given(key).and_then(Json::as_u64).map(|n| n as usize);

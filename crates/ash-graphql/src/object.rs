@@ -9,7 +9,7 @@ use crate::filter::resource_filter_input_name;
 use crate::names::camel;
 use crate::preload::{preloaded_key, related_query};
 use crate::redact::report_forbidden;
-use crate::request::{request_actor, request_context};
+use crate::request::request_context;
 use crate::sort::resource_sort_input_name;
 use crate::types::{
     ash_value_to_graphql_value, ash_value_to_graphql_value_typed, attr_type_to_type_ref,
@@ -190,9 +190,11 @@ pub fn build_resource_object<D: DataLayer + Clone + 'static>(
                 let query = if to_one {
                     RelatedQuery::default()
                 } else {
+                    let ash = request_context::<D>(&ctx)?;
+                    let env = ash.template_env();
                     related_query(
                         dest_res,
-                        request_actor::<D>(&ctx),
+                        &env,
                         ctx.args
                             .iter()
                             .map(|(name, value)| (name.as_str(), value.as_value())),

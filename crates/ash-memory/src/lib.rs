@@ -9,8 +9,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use ash_core::{
     AggregateKind, AttrType, CompiledQuery, DataLayer, Error, EvalContext, EvalHost, Expr,
     FieldMap, Filter, RecordHost, ResourceDef, Result, SchemaSupport, TemplateEnv,
-    TransactionSupport, Traversal, Value, apply_named_with_env, check_literal_null_eq,
-    compare_typed, eval_expr,
+    TransactionSupport, Traversal, UtcDateTimeUsec, Value, apply_named_with_env, compare_typed,
+    eval_expr,
 };
 
 /// The store, shared by clones. Reads run side by side and writes one at a time, as an
@@ -832,12 +832,8 @@ impl EvalHost for MemoryHost<'_> {
             });
         }
         let filter = Filter::related(&path[0], Filter::from_expr(predicate.clone()));
-        let Ok(planned) = ash_core::plan_filter(
-            resource,
-            self.actor,
-            self.tenant,
-            ash_core::TrustedExpr::Filter(filter),
-        ) else {
+        let env = TemplateEnv::from_parts(self.actor, self.tenant, self.context);
+        let Ok(planned) = ash_core::plan_filled_filter(resource, &env, filter) else {
             return Ok(Some(false));
         };
         Ok(Some(matches!(
@@ -987,22 +983,36 @@ fn compute<'a>(
         .collect();
     calculations.sort_unstable();
     calculations.dedup();
-    let empty_args = FieldMap::new();
-    for row in rows.iter_mut() {
+    // Anchor `now()` once per query and prepare each calculation's resolved AST and
+    // visibility filter outside the row loop.
+    let now = UtcDateTimeUsec::now();
+    if !calculations.is_empty() {
+        let mut prepared = Vec::with_capacity(calculations.len());
         for name in &calculations {
-            let args = query.calculation_args.get(*name).unwrap_or(&empty_args);
-            let env = TemplateEnv::empty()
-                .with_actor(query.actor.as_ref())
+            let mut env = query
+                .template_env()
                 .with_tenant(tenant)
-                .with_context(&query.context)
-                .with_arguments(args);
-            ash_core::derived::apply_calculation_with_env(
+                .with_now(now.clone());
+            if let Some(args) = query.calculation_args.get(*name) {
+                env = env.with_arguments(args);
+            }
+            prepared.push(ash_core::derived::PreparedCalculation::prepare(
                 resource,
-                &env,
-                row,
+                env,
                 name,
                 query.needs_trusted_value(name),
-            )?;
+            )?);
+        }
+        let host = MemoryHost {
+            tables,
+            tenant,
+            actor: query.actor.as_ref(),
+            context: &query.context,
+        };
+        for row in rows.iter_mut() {
+            for calc in &prepared {
+                calc.apply(row, &host)?;
+            }
         }
     }
     computed.extend(&calculations);
@@ -1015,7 +1025,7 @@ fn compute<'a>(
     aggregates.sort_unstable();
     aggregates.dedup();
     if !aggregates.is_empty() {
-        apply_aggregates(tables, tenant, resource, rows, &aggregates, query)?;
+        apply_aggregates(tables, tenant, resource, rows, &aggregates, query, now)?;
     }
     computed.extend(&aggregates);
     Ok(())
@@ -1062,10 +1072,7 @@ fn actor_reads(
             let mut names = Vec::new();
             filter.collect_fields(&mut names);
             let mut row = row.clone();
-            let env = TemplateEnv::empty()
-                .with_actor(actor)
-                .with_tenant(tenant)
-                .with_context(context);
+            let env = TemplateEnv::from_parts(actor, tenant, context);
             for name in names
                 .into_iter()
                 .filter(|name| resource.calculation(name).is_some())
@@ -1104,13 +1111,11 @@ fn apply_aggregates(
     rows: &mut [FieldMap],
     needed: &[&str],
     query: &CompiledQuery,
+    now: UtcDateTimeUsec,
 ) -> Result<()> {
     let actor = query.actor.as_ref();
     let context = &query.context;
-    let base_env = TemplateEnv::empty()
-        .with_actor(actor)
-        .with_tenant(tenant)
-        .with_context(context);
+    let base_env = TemplateEnv::from_parts(actor, tenant, context).with_now(now);
     for agg_name in needed {
         let agg = resource.aggregate(agg_name).ok_or_else(|| {
             Error::Invalid(format!(
@@ -1160,14 +1165,7 @@ fn apply_aggregates(
                     .unwrap_or(Value::Null)
             }
         };
-        let agg_filter_expr = agg
-            .filter
-            .map(|src| {
-                let raw = src.get();
-                check_literal_null_eq(&raw.expr)?;
-                src.resolve(&base_env)
-            })
-            .transpose()?;
+        let agg_filter_expr = agg.filter.map(|src| src.resolve(&base_env)).transpose()?;
 
         let dest_rows: Vec<&FieldMap> = tables
             .get(&table_key(dest, tenant))

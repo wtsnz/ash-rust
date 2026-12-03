@@ -96,17 +96,18 @@ pub async fn load_related_query<D: DataLayer>(
             .cloned()
             .collect::<Vec<_>>()
     });
+    let dest = (rel.destination)();
+    let presenter = ctx.presenter(dest)?;
     rows.into_iter()
         .map(|rows| {
             rows.into_iter()
                 .map(|row| {
-                    let dest = (rel.destination)();
                     let keyset = query
                         .cursor_sort
                         .as_ref()
                         .map(|sort| ctx.seal_keyset(dest, dest.default_read().name, sort, &row))
                         .transpose()?;
-                    let mut view = ctx.present(dest, row.into(), selected.as_deref())?;
+                    let mut view = presenter.present(row.into(), selected.as_deref())?;
                     view.set_keyset(keyset);
                     Ok(view)
                 })
@@ -148,10 +149,7 @@ pub(crate) async fn load_related_raw<D: DataLayer>(
             if first_values.is_empty() {
                 return Ok(vec![Vec::new(); sources.len()]);
             }
-            let env = crate::TemplateEnv::empty()
-                .with_actor(ctx.authorization_actor())
-                .with_tenant(ctx.tenant())
-                .with_context(ctx.metadata());
+            let env = ctx.template_env();
             let read = related_read(
                 ctx,
                 dest,
@@ -212,10 +210,7 @@ pub(crate) async fn load_related_raw<D: DataLayer>(
             if source_ids.is_empty() {
                 return Ok(vec![Vec::new(); sources.len()]);
             }
-            let env = crate::TemplateEnv::empty()
-                .with_actor(ctx.authorization_actor())
-                .with_tenant(ctx.tenant())
-                .with_context(ctx.metadata());
+            let env = ctx.template_env();
             let read = related_read(
                 ctx,
                 dest,
@@ -317,18 +312,10 @@ pub async fn count_related_query<D: DataLayer>(
         ..RelatedQuery::default()
     };
     // The rows the page links: their keys readable to the actor.
-    let policy_env = crate::TemplateEnv::empty()
-        .with_actor(ctx.authorization_actor())
-        .with_tenant(ctx.tenant())
-        .with_context(ctx.metadata());
+    let policy_env = ctx.template_env();
     let linkable = |columns: &[&str]| -> Result<CompiledQuery> {
-        let mut base = unpaged(related_read(ctx, dest, None, &shape)?);
-        if let Some(readable) = crate::policy::readable_condition(dest, columns, &policy_env)? {
-            base.filter = Some(Filter::and(
-                base.filter.take().into_iter().chain([readable]),
-            ));
-        }
-        Ok(base)
+        let readable = crate::policy::readable_condition(dest, columns, &policy_env)?;
+        Ok(unpaged(related_read(ctx, dest, readable, &shape)?))
     };
     match rel.kind {
         RelKind::BelongsTo | RelKind::HasMany | RelKind::HasOne => {
@@ -520,11 +507,11 @@ impl Related {
 }
 
 /// The read of `dest` a relationship load runs: as its default read sees it in the
-/// context's tenant, shaped by `shape`, and filtered by `filter` too.
+/// context's tenant, shaped by `shape`, and filtered by pre-filled `readable_condition` too.
 fn related_read<D>(
     ctx: &Context<D>,
     dest: &ResourceDef,
-    filter: Option<Filter>,
+    readable_condition: Option<Filter>,
     shape: &RelatedQuery,
 ) -> Result<CompiledQuery> {
     let mut shape = shape.clone();
@@ -545,16 +532,13 @@ fn related_read<D>(
             shape.aggregates.push(operand.to_string());
         }
     }
-    super::read::scope_read(
+    super::read::scope_read_with_filled(
         dest,
         dest.default_read(),
         ctx.authorization_actor(),
         &FieldMap::new(),
         CompiledQuery {
-            filter: {
-                let f = Filter::and([filter, shape.filter.clone()].into_iter().flatten());
-                if f.is_true() { None } else { Some(f) }
-            },
+            filter: shape.filter.clone(),
             sort: shape.sort.clone(),
             limit: shape.limit,
             offset: shape.offset,
@@ -566,6 +550,7 @@ fn related_read<D>(
             context: ctx.metadata().clone(),
             ..CompiledQuery::default()
         },
+        readable_condition.into_iter().collect(),
     )
 }
 

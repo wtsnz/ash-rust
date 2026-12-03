@@ -45,7 +45,7 @@ pub(crate) fn preloaded_key(
 /// record's rows. Arguments not given (or null) leave the destination's read to decide.
 pub(crate) fn related_query<'v>(
     destination: &'static ResourceDef,
-    actor: Option<&ash_core::Actor>,
+    env: &ash_core::TemplateEnv<'_>,
     arguments: impl IntoIterator<Item = (&'v str, &'v GqlValue)>,
 ) -> async_graphql::Result<RelatedQuery> {
     let mut query = RelatedQuery::default();
@@ -62,9 +62,9 @@ pub(crate) fn related_query<'v>(
                 query.filter = Some(parse_resource_filter(destination, value)?.into_filter())
             }
             "sort" => {
-                query.sort = ash_core::plan_client_sort(
+                query.sort = ash_core::plan_client_sort_with_env(
                     destination,
-                    actor,
+                    env,
                     parse_resource_sort(destination, value)?,
                 )
                 .map_err(|e| async_graphql::Error::new(e.to_string()))?
@@ -287,9 +287,10 @@ pub(crate) fn preload<'a, D: DataLayer>(
                 Some(same) => same.children.extend(children),
                 None => {
                     let arguments = field.arguments()?;
+                    let env = ash.template_env();
                     let query = related_query(
                         (rel.destination)(),
-                        ash.authorization_actor(),
+                        &env,
                         arguments.iter().map(|(name, value)| (name.as_str(), value)),
                     )?;
                     wanted.push(Wanted {

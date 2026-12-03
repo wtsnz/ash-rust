@@ -4,7 +4,7 @@ use crate::data_layer::Sort;
 use crate::error::{Error, Result};
 use crate::expr::{
     BinaryOp, BuiltinFn, EvalContext, Expr, ExprSource, PlanNode, ProjectedExpr, TemplateEnv,
-    TrustLevel, UnaryOp, bind_filled_and_type, check_literal_null_eq, eval_expr,
+    TrustLevel, UnaryOp, bind_filled_and_type, eval_expr,
 };
 use crate::filter::Filter;
 use crate::resource::{AttrType, ResourceDef};
@@ -781,7 +781,12 @@ fn guard_client_value_expr(
             let inner = maybe_project_leaf(resource, &field_name, Expr::Ref(r));
             match cond {
                 None => inner,
-                Some(c) if c.is_false() => Expr::null(),
+                Some(c) if c.is_false() => {
+                    match crate::expr::typecheck::field_type(resource, &field_name) {
+                        Some(ty) => Expr::cast(Expr::null(), ty),
+                        None => Expr::null(),
+                    }
+                }
                 Some(c) => Expr::if_else(c.into_expr(), inner, Expr::null()),
             }
         }
@@ -960,10 +965,6 @@ fn expr_check_outcome(
     source: ExprSource,
     env: &TemplateEnv<'_>,
 ) -> CheckOutcome {
-    let raw = source.get();
-    if check_literal_null_eq(&raw.expr).is_err() {
-        return CheckOutcome::Unsupported;
-    }
     let (resolved, report) = match source.resolve_with_report(env) {
         Ok(res) => res,
         Err(_) => return CheckOutcome::Unsupported,

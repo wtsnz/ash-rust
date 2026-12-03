@@ -257,6 +257,12 @@ impl<D> Context<D> {
         self.scope.tenant.as_deref()
     }
 
+    /// Builds a [`TemplateEnv`](crate::TemplateEnv) carrying this context's authorization
+    /// actor, tenant, and request metadata.
+    pub fn template_env(&self) -> crate::TemplateEnv<'_> {
+        crate::TemplateEnv::from_parts(self.authorization_actor(), self.tenant(), self.metadata())
+    }
+
     pub fn notifiers(&self) -> &[Arc<dyn Notifier>] {
         &self.notifiers
     }
@@ -265,6 +271,16 @@ impl<D> Context<D> {
         Context {
             scope: Arc::clone(&self.scope),
             metadata: FieldMap::new(),
+            data: Arc::new(()),
+            notifiers: Vec::new(),
+            notification_queue: None,
+        }
+    }
+
+    pub(crate) fn reader_context(&self) -> Context<()> {
+        Context {
+            scope: Arc::clone(&self.scope),
+            metadata: self.metadata.clone(),
             data: Arc::new(()),
             notifiers: Vec::new(),
             notification_queue: None,

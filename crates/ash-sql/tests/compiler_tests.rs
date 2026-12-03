@@ -824,3 +824,92 @@ fn unsealed_cursor_comparisons_use_client_field_visibility() {
         );
     }
 }
+
+#[test]
+fn keyset_cursor_with_missing_actor_attr_and_tenant_context_field_policies() {
+    use ash_core::{Actor, Check, Expr, ExprSource, FieldMap, FieldPolicyDef, PolicyEffect};
+
+    fn row_dep_missing_actor_attr() -> Expr {
+        Expr::or([
+            Expr::field("status").eq(Expr::lit("open")),
+            Expr::actor("role").eq(Expr::lit("admin")),
+        ])
+    }
+
+    fn tenant_and_ctx_policy() -> Expr {
+        Expr::and([
+            Expr::tenant().eq(Expr::lit("acme")),
+            Expr::context("zone").eq(Expr::lit("us")),
+        ])
+    }
+
+    static MISSING_ATTR_POLICY: &[FieldPolicyDef] = &[FieldPolicyDef::new(
+        "priority",
+        &[PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::dynamic(
+            row_dep_missing_actor_attr,
+        )))],
+    )];
+    static TENANT_CTX_POLICY: &[FieldPolicyDef] = &[FieldPolicyDef::new(
+        "priority",
+        &[PolicyEffect::AuthorizeIf(Check::Expr(ExprSource::dynamic(
+            tenant_and_ctx_policy,
+        )))],
+    )];
+
+    let res_missing_attr = ResourceDef {
+        field_policies: MISSING_ATTR_POLICY,
+        ..TICKET_DEF
+    };
+    let cursor = ash_core::KeysetCursor {
+        id: Value::Uuid(Uuid::nil()),
+        values: vec![("priority".into(), Value::Int(3))],
+    };
+    let sorts = vec![Sort {
+        field: "priority".into(),
+        descending: false,
+        ..Default::default()
+    }];
+    let actor_no_role = Actor::new(Uuid::nil());
+    let query_missing = CompiledQuery {
+        actor: Some(actor_no_role),
+        sort: sorts.clone(),
+        ..Default::default()
+    };
+    // R2-B1 Path B: compile_select_with_cursor / compile_keyset_cursor must not hit
+    // literal-null false positive when ^actor(role) fills to Null.
+    let compiled = QueryCompiler::new(&PostgresDialect)
+        .compile_select_with_cursor(&res_missing_attr, &query_missing, Some(&cursor))
+        .expect("R2-B1: keyset cursor with missing ^actor(role) must compile");
+    assert!(
+        compiled.sql.contains("\"priority\""),
+        "expected priority keyset comparison, got {}",
+        compiled.sql
+    );
+
+    // R2-S4: compile_select_with_cursor must thread tenant & context into client sort guards.
+    let res_tenant_ctx = ResourceDef {
+        field_policies: TENANT_CTX_POLICY,
+        ..TICKET_DEF
+    };
+    let mut context = FieldMap::new();
+    context.insert("zone".into(), Value::String("us".into()));
+    let query_allowed = CompiledQuery {
+        actor: Some(Actor::new(Uuid::nil())),
+        tenant: Some("acme".into()),
+        context,
+        sort: sorts,
+        ..Default::default()
+    };
+    let compiled_allowed = QueryCompiler::new(&PostgresDialect)
+        .compile_select_with_cursor(&res_tenant_ctx, &query_allowed, Some(&cursor))
+        .expect("R2-S4: cursor with matching tenant & context must compile");
+    assert!(
+        compiled_allowed
+            .params
+            .iter()
+            .any(|param| param.value == Value::Int(3)),
+        "R2-S4: matching tenant/context must allow priority in keyset, got sql={} params={:?}",
+        compiled_allowed.sql,
+        compiled_allowed.params
+    );
+}

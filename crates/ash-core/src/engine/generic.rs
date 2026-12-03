@@ -23,10 +23,7 @@ where
 {
     let action_def = action_named(&R::DEF, action)?;
     expect_kind(action_def, ActionKind::Generic)?;
-    let env = crate::TemplateEnv::empty()
-        .with_actor(ctx.authorization_actor())
-        .with_tenant(ctx.tenant())
-        .with_context(ctx.metadata());
+    let env = ctx.template_env();
     authorize_write_with_env(&R::DEF, action_def, &env, None)?;
     let result = f().await?;
 

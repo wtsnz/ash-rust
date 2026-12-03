@@ -143,10 +143,7 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
                 "read belongs to a different request scope".into(),
             ));
         }
-        let env = crate::TemplateEnv::empty()
-            .with_actor(self.ctx.authorization_actor())
-            .with_tenant(self.ctx.tenant())
-            .with_context(self.ctx.metadata());
+        let env = self.ctx.template_env();
         let filter = crate::read_plan::plan_filter_with_filled(
             read.resource,
             &env,
@@ -341,10 +338,11 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
             })
             .collect::<Result<Vec<_>>>()?;
         crate::after_read(action, arguments, &mut rows)?;
+        let presenter = self.ctx.presenter(resource)?;
         rows.into_iter()
             .zip(cursors)
             .map(|(row, cursor)| {
-                let mut view = self.ctx.present(resource, row.into(), None)?;
+                let mut view = presenter.present(row.into(), None)?;
                 view.set_keyset(cursor);
                 Ok(view)
             })

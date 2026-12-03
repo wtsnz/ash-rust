@@ -666,3 +666,16 @@ fn apply_named_cycle_guard_and_sibling_arg_isolation() {
     assert_eq!(row2.get("sibling"), Some(&Value::Int(10)));
     assert_eq!(row2.get("outer"), Some(&Value::Int(15)));
 }
+
+#[test]
+fn eval_neg_rejects_numeric_string_for_string_attribute() {
+    let row = fields! { "title" => "123" };
+    let res = eval_expr(
+        &Expr::field("title").neg(),
+        &EvalContext::record(&SAMPLE_RES, &row),
+    );
+    assert!(
+        matches!(res, Err(Error::TypeMismatch { .. })),
+        "R2-N2: unary neg on String attribute must return TypeMismatch, got {res:?}"
+    );
+}

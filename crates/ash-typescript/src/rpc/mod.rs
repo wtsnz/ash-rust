@@ -784,7 +784,7 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
 
         // What it selects.
         let rules = Rules {
-            actor: ctx.authorization_actor(),
+            env: ctx.template_env(),
             enable_filter: options.enable_filter,
             enable_sort: options.enable_sort,
             loads: &options.loads,
@@ -1145,7 +1145,6 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         shown: &[Shown],
     ) -> Result<Json, Failure> {
         let (resource, action) = (rpc.resource, rpc.action);
-        let actor = ctx.authorization_actor();
         let mut filters = Vec::new();
         if let Some(filter) = request.get("filter").filter(|value| !value.is_null()) {
             let filter = filter_input(resource, &self.names.filter(resource, filter))
@@ -1162,8 +1161,10 @@ impl<D: TransactionSupport + 'static> Rpc<D> {
         {
             let given = sort_input(resource, &self.names.sort(resource, &text))
                 .map_err(|e| self.failure(e).under("sort"))?;
+            let env = ctx.template_env();
             sort.extend(
-                ash_core::plan_client_sort(resource, actor, given).map_err(|e| self.failure(e))?,
+                ash_core::plan_client_sort_with_env(resource, &env, given)
+                    .map_err(|e| self.failure(e))?,
             );
         }
         let base = CompiledQuery {

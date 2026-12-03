@@ -7,7 +7,9 @@ use crate::types::{compare_decimal, compare_typed};
 use crate::value::{FieldMap, Value};
 
 use super::ast::{BinaryOp, BuiltinFn, Expr, ExprRef, PlanNode, Traversal, UnaryOp};
-use super::typecheck::{field_type, promote_numeric_types, unify_branch_types};
+use super::typecheck::{
+    field_type, promote_numeric_types, strong_lit_type, unify_branch_types, unify_expr_types,
+};
 
 /// Backend host hooks for evaluating expressions that touch related records or
 /// unmaterialized derived fields.
@@ -436,45 +438,23 @@ fn infer_operand_type(resource: Option<&ResourceDef>, expr: &Expr) -> Option<Att
         Expr::Call {
             func: BuiltinFn::Coalesce,
             args,
-        } => {
-            let mut acc: Option<(&Expr, AttrType)> = None;
-            for arg in args {
-                let Some(t) = infer_operand_type(resource, arg) else {
-                    continue;
-                };
-                acc = match acc {
-                    None => Some((arg, t)),
-                    Some((prev_e, prev_t)) => {
-                        let unified =
-                            unify_branch_types(prev_e, Some(prev_t), arg, Some(t), "coalesce")
-                                .ok()
-                                .flatten()
-                                .unwrap_or(prev_t);
-                        let next_e = if unified == t && !matches!(arg, Expr::Lit(Value::String(_)))
-                        {
-                            arg
-                        } else {
-                            prev_e
-                        };
-                        Some((next_e, unified))
-                    }
-                };
-            }
-            acc.map(|(_, t)| t)
-        }
+        } => unify_expr_types(args, "coalesce", false, |arg| {
+            Ok(infer_operand_type(resource, arg).or_else(|| strong_lit_type(arg)))
+        })
+        .ok()
+        .flatten(),
         Expr::If {
             then_expr,
             else_expr,
             ..
-        } => {
-            let tt = infer_operand_type(resource, then_expr);
-            let et = infer_operand_type(resource, else_expr);
-            unify_branch_types(then_expr, tt, else_expr, et, "if")
-                .ok()
-                .flatten()
-                .or(tt)
-                .or(et)
-        }
+        } => unify_expr_types(
+            [then_expr.as_ref(), else_expr.as_ref()],
+            "if",
+            false,
+            |branch| Ok(infer_operand_type(resource, branch).or_else(|| strong_lit_type(branch))),
+        )
+        .ok()
+        .flatten(),
         Expr::Plan(node) => match node.as_ref() {
             PlanNode::Projected(p) => infer_operand_type(resource, p.inner()),
             PlanNode::Keyset(k) => infer_operand_type(resource, k.inner()),
@@ -697,7 +677,9 @@ fn eval_neg(val: Value, ty: Option<AttrType>) -> Result<Value> {
             {
                 return Ok(Value::String((-d).to_string()));
             }
-            if let Ok(f) = s.parse::<f64>() {
+            if matches!(ty, Some(AttrType::Float | AttrType::Decimal) | None)
+                && let Ok(f) = s.parse::<f64>()
+            {
                 let negated = -f;
                 if negated.is_finite() {
                     return Ok(Value::Float(negated));

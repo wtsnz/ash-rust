@@ -127,6 +127,60 @@ pub fn unify_branch_types(
     })
 }
 
+/// Returns the concrete [`AttrType`] of non-string scalar literals (`Int`, `Float`, `Bool`,
+/// `Uuid`). String literals stay weak (`None`) so they can adopt a sibling branch's or
+/// comparison's concrete string-backed type (`Decimal`, `Float`, `UtcDatetime`, `CiString`).
+pub fn strong_lit_type(expr: &Expr) -> Option<AttrType> {
+    match expr {
+        Expr::Lit(Value::Int(_)) => Some(AttrType::Integer),
+        Expr::Lit(Value::Float(_)) => Some(AttrType::Float),
+        Expr::Lit(Value::Bool(_)) => Some(AttrType::Boolean),
+        Expr::Lit(Value::Uuid(_)) => Some(AttrType::Uuid),
+        _ => None,
+    }
+}
+
+/// Unifies branch types across a sequence of expressions (`coalesce`, `if`) using `type_of`.
+/// When `strict` is true, incompatible branch types return [`Error::TypeMismatch`]; when false,
+/// incompatible pairs preserve the previously accumulated type.
+pub fn unify_expr_types<'a, I, F>(
+    exprs: I,
+    field: &str,
+    strict: bool,
+    mut type_of: F,
+) -> Result<Option<AttrType>>
+where
+    I: IntoIterator<Item = &'a Expr>,
+    F: FnMut(&'a Expr) -> Result<Option<AttrType>>,
+{
+    let mut acc: Option<(&'a Expr, AttrType)> = None;
+    for expr in exprs {
+        let Some(ty) = type_of(expr)? else {
+            continue;
+        };
+        acc = match acc {
+            None => Some((expr, ty)),
+            Some((prev_expr, prev_ty)) => {
+                let unified =
+                    match unify_branch_types(prev_expr, Some(prev_ty), expr, Some(ty), field) {
+                        Ok(u) => u.unwrap_or(prev_ty),
+                        Err(err) if strict => return Err(err),
+                        Err(_) => prev_ty,
+                    };
+                // Once a non-literal concrete type is chosen, mark `acc_expr` as that
+                // non-literal expression so later weak string literals cannot override it.
+                let next_expr = if unified == ty && !matches!(expr, Expr::Lit(Value::String(_))) {
+                    expr
+                } else {
+                    prev_expr
+                };
+                Some((next_expr, unified))
+            }
+        };
+    }
+    Ok(acc.map(|(_, ty)| ty))
+}
+
 fn lit_type(val: &Value) -> Option<AttrType> {
     match val {
         Value::Null => None,
@@ -393,38 +447,8 @@ pub fn synth_type(resource: &ResourceDef, expr: &Expr) -> Result<Option<AttrType
                 .collect::<Result<Vec<_>>>()?;
             match func {
                 BuiltinFn::Coalesce => {
-                    let mut acc_expr: Option<&Expr> = None;
-                    let mut acc_ty: Option<AttrType> = None;
-                    for (arg, ty) in args.iter().zip(arg_types) {
-                        let Some(ty) = ty else {
-                            continue;
-                        };
-                        match acc_expr {
-                            None => {
-                                acc_expr = Some(arg);
-                                acc_ty = Some(ty);
-                            }
-                            Some(prev_expr) => {
-                                let unified = unify_branch_types(
-                                    prev_expr,
-                                    acc_ty,
-                                    arg,
-                                    Some(ty),
-                                    "coalesce",
-                                )?;
-                                // Once a non-literal concrete type is chosen, mark `acc_expr`
-                                // as that non-literal expression so later weak string literals
-                                // cannot override it.
-                                if unified == Some(ty)
-                                    && !matches!(arg, Expr::Lit(Value::String(_)))
-                                {
-                                    acc_expr = Some(arg);
-                                }
-                                acc_ty = unified;
-                            }
-                        }
-                    }
-                    Ok(acc_ty)
+                    let mut types = arg_types.into_iter();
+                    unify_expr_types(args, "coalesce", true, |_| Ok(types.next().flatten()))
                 }
                 BuiltinFn::Lower | BuiltinFn::Upper | BuiltinFn::Trim => {
                     if let Some(Some(t)) = arg_types.first() {
@@ -516,7 +540,10 @@ pub fn synth_type(resource: &ResourceDef, expr: &Expr) -> Result<Option<AttrType
             }
             let tt = synth_type(resource, then_expr)?;
             let et = synth_type(resource, else_expr)?;
-            unify_branch_types(then_expr, tt, else_expr, et, "if")
+            let mut types = [tt, et].into_iter();
+            unify_expr_types([then_expr.as_ref(), else_expr.as_ref()], "if", true, |_| {
+                Ok(types.next().flatten())
+            })
         }
         Expr::Exists { path, predicate } => {
             if path.len() == 1
