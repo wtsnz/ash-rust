@@ -25,7 +25,18 @@ mod shelf {
 
             relationships {
                 has_many items: Item [fk: shelf_id];
+                has_many hidden_items: Item [fk: shelf_id];
                 has_many secrets: Secret [fk: shelf_id];
+            }
+
+            actor {
+                role: String;
+            }
+
+            field_policies {
+                field hidden_items {
+                    authorize_if actor_attribute_equals(role, "editor");
+                }
             }
 
             actions {
@@ -218,4 +229,44 @@ async fn a_count_leaves_out_rows_a_field_policy_unlinks() {
     let editor = library.nested("editor", secrets).await;
     assert_eq!(editor["secrets"]["results"], json!([{ "body": "hidden" }]));
     assert_eq!(editor["secrets"]["count"], 1);
+}
+
+#[tokio::test]
+async fn paged_and_unpaged_relationships_respect_relationship_field_policies() {
+    let library = Library::new().await;
+
+    // Non-paged relationship hidden by field_policy on Shelf:
+    let unpaged = json!({ "hiddenItems": ["score"] });
+    let reader_unpaged = library.nested("reader", unpaged.clone()).await;
+    assert_eq!(reader_unpaged["hiddenItems"], json!([]));
+    let editor_unpaged = library.nested("editor", unpaged).await;
+    assert_eq!(editor_unpaged["hiddenItems"].as_array().unwrap().len(), 3);
+
+    // Paged relationship hidden by field_policy on Shelf must block BOTH results AND count:
+    let paged = json!({
+        "hiddenItems": {
+            "fields": ["score"],
+            "page": { "limit": 5, "count": true }
+        }
+    });
+    let reader_paged = library.nested("reader", paged.clone()).await;
+    assert_eq!(
+        reader_paged["hiddenItems"]["results"],
+        json!([]),
+        "paged RPC must not bypass relationship field_policy"
+    );
+    assert_eq!(
+        reader_paged["hiddenItems"]["count"], 0,
+        "paged RPC count must not leak forbidden relationship rows"
+    );
+
+    let editor_paged = library.nested("editor", paged).await;
+    assert_eq!(
+        editor_paged["hiddenItems"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(editor_paged["hiddenItems"]["count"], 3);
 }

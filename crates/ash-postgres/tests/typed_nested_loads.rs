@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash_core::{
-    Actor, ClientExpr, DataLayer, Error, FieldMap, Filter, Guarded, Load, PerKey, Resource,
-    ResourceDef, ResourceExt, ResourceExtension, Result, Runtime, TransactionSupport, Value,
-    fields, load_on, resource,
+    Actor, ClientExpr, DataLayer, Error, FieldMap, Filter, Guarded, Load, PerKey, RelatedQuery,
+    Resource, ResourceDef, ResourceExt, ResourceExtension, Result, Runtime, TransactionSupport,
+    Value, ViewLoad, fields, load_on, load_related, load_views, resource,
 };
 use ash_memory::Memory;
 use ash_postgres::Postgres;
@@ -157,6 +157,7 @@ pub mod chirp {
             actions {
                 create create { primary; accept [author_id, body, created_seq, updated_seq]; }
                 read read { primary; }
+                destroy destroy { primary; }
             }
         }
     }
@@ -182,6 +183,7 @@ pub mod like {
             actions {
                 create create { primary; accept [chirp_id]; }
                 read read { primary; }
+                destroy destroy { primary; }
             }
         }
     }
@@ -195,16 +197,26 @@ use user::User;
 // Domain 2: Three-level hierarchy (Org -> Project -> Task -> Comment / Tag)
 // ============================================================================
 
-static PROJECT_AFTER_READ_SEEN: AtomicUsize = AtomicUsize::new(0);
+static PROJECT_AFTER_READ_ORGS: std::sync::LazyLock<Mutex<Vec<Uuid>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static PROJECT_AFTER_READ_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn record_project_after_read(
     arguments: &FieldMap,
     records: &mut [ash_core::RawRecord],
 ) -> Result<()> {
+    PROJECT_AFTER_READ_CALLS.fetch_add(1, Ordering::SeqCst);
     if arguments.get("fail") == Some(&Value::Bool(true)) {
         return Err(Error::Invalid("after_action refused".into()));
     }
-    PROJECT_AFTER_READ_SEEN.fetch_add(records.len(), Ordering::SeqCst);
+    {
+        let mut orgs = PROJECT_AFTER_READ_ORGS.lock().unwrap();
+        for rec in records.iter() {
+            if let Some(Value::Uuid(org_id)) = rec.get("org_id") {
+                orgs.push(*org_id);
+            }
+        }
+    }
     for rec in records.iter_mut() {
         if let Some(Value::String(title)) = rec.get("title").cloned() {
             rec.insert("title".into(), Value::String(format!("[ok] {title}")));
@@ -228,6 +240,7 @@ pub mod org {
 
             relationships {
                 has_many projects: Project [fk: org_id];
+                has_one latest_project: Project [fk: org_id];
             }
 
             actions {
@@ -267,6 +280,10 @@ pub mod project {
                     prepare filter(archived == false);
                 }
                 read with_archived {}
+                read by_title {
+                    argument title: String;
+                    prepare filter(title == arg(title));
+                }
                 read by_floor {
                     argument floor: i64 [default: 0];
                     argument fail: bool [default: false];
@@ -443,7 +460,93 @@ pub mod sec_member {
     }
 }
 
+pub mod forbidden_item {
+    use ash_core::{
+        ActionDef, ActionKind, AttrType, AttributeDef, Check, PolicyDef, PolicyEffect, PolicyWhen,
+    };
+
+    use super::*;
+
+    /// Manual `Resource` with a policy covering only `create` (no policy covers `read`),
+    /// exercising runtime `Error::Forbidden` propagation from nested relationship loads.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ForbiddenItem {
+        pub id: Uuid,
+        pub org_id: Uuid,
+        pub secret: String,
+    }
+
+    impl Resource for ForbiddenItem {
+        type Store = ash_core::DefaultStore;
+
+        const DEF: ResourceDef = ResourceDef {
+            name: "ForbiddenItem",
+            table: "tnl_forbidden_items",
+            attributes: &[
+                AttributeDef::uuid_pk("id"),
+                AttributeDef::required("org_id", AttrType::Uuid),
+                AttributeDef::required("secret", AttrType::String),
+            ],
+            relationships: &[],
+            actions: &[
+                ActionDef::create("create")
+                    .primary()
+                    .accept(&["org_id", "secret"]),
+                ActionDef::read("read").primary(),
+            ],
+            policies: &[PolicyDef::when(
+                PolicyWhen::ActionType(ActionKind::Create),
+                &[PolicyEffect::AuthorizeIf(Check::Always)],
+            )],
+            field_policies: &[],
+            calculations: &[],
+            aggregates: &[],
+            extensions: &[],
+            notifiers: &[],
+            identities: &[],
+            indexes: &[],
+            checks: &[],
+            statements: &[],
+            embedded: false,
+            data_layer: ash_core::DataLayerKind::Memory,
+            timestamps: None,
+            store_type_id: ash_core::default_store_type_id,
+            store_name: "DefaultStore",
+            multitenancy: None,
+        };
+
+        fn pk(&self) -> Value {
+            Value::Uuid(self.id)
+        }
+
+        fn to_fields(&self) -> FieldMap {
+            let mut map = FieldMap::new();
+            map.insert("id".into(), Value::Uuid(self.id));
+            map.insert("org_id".into(), Value::Uuid(self.org_id));
+            map.insert("secret".into(), Value::String(self.secret.clone()));
+            map
+        }
+
+        fn from_fields(fields: &FieldMap) -> Result<Self> {
+            let id = match fields.get("id") {
+                Some(Value::Uuid(id)) => *id,
+                _ => return Err(Error::Invalid("missing ForbiddenItem.id".into())),
+            };
+            let org_id = match fields.get("org_id") {
+                Some(Value::Uuid(id)) => *id,
+                _ => return Err(Error::Invalid("missing ForbiddenItem.org_id".into())),
+            };
+            let secret = match fields.get("secret") {
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err(Error::Invalid("missing ForbiddenItem.secret".into())),
+            };
+            Ok(Self { id, org_id, secret })
+        }
+    }
+}
+
 pub mod sec_org {
+    use super::forbidden_item::ForbiddenItem;
     use super::restricted_note::RestrictedNote;
     use super::sec_project::SecProject;
     use super::tenant_task::TenantTask;
@@ -465,7 +568,10 @@ pub mod sec_org {
 
             relationships {
                 has_many sec_projects: SecProject [fk: org_id];
+                has_many hidden_projects: SecProject [fk: org_id];
                 has_many restricted_notes: RestrictedNote [fk: org_id];
+                has_many forbidden_items: ForbiddenItem [fk: org_id];
+                has_many hidden_forbidden_items: ForbiddenItem [fk: org_id];
                 has_many tenant_tasks: TenantTask [fk: project_id];
             }
 
@@ -482,6 +588,12 @@ pub mod sec_org {
                 field internal_code {
                     authorize_if actor_attribute_equals(role, "admin");
                     authorize_if relates_to_actor(owner_id);
+                }
+                field hidden_projects {
+                    authorize_if actor_attribute_equals(role, "admin");
+                }
+                field hidden_forbidden_items {
+                    authorize_if actor_attribute_equals(role, "admin");
                 }
             }
 
@@ -535,6 +647,9 @@ pub mod sec_project {
                     authorize_if relates_to_actor(owner_id);
                     authorize_if expr(public == true);
                 }
+                policy action(admin_only) {
+                    authorize_if actor_attribute_equals(role, "admin");
+                }
                 policy action_type(create) { authorize_if always; }
             }
 
@@ -545,7 +660,7 @@ pub mod sec_project {
                 }
                 field api_token {
                     authorize_if actor_attribute_equals(role, "admin");
-                    authorize_if expr(risk_level < 5);
+                    authorize_if expr(risk_score < 50);
                 }
                 // Hide FK column from non-admins; `owner` relationship still traverses it.
                 field owner_id {
@@ -558,6 +673,47 @@ pub mod sec_project {
                     primary;
                     accept [org_id, owner_id, title, public, secret_code, api_token, risk_level, vault_key];
                 }
+                read read { primary; }
+                read admin_only {}
+            }
+        }
+    }
+}
+
+pub mod sec_null_fk {
+    use super::forbidden_item::ForbiddenItem;
+    use super::sec_member::SecMember;
+    use super::sec_project::SecProject;
+    use super::tenant_project::TenantProject;
+    use super::*;
+
+    resource! {
+        SecNullFk {
+            table "tnl_sec_null_fks";
+
+            actor { role: String; }
+
+            attributes {
+                id: Uuid [pk];
+                sponsor_id: Option<Uuid>;
+                title: String;
+            }
+
+            relationships {
+                belongs_to tenant_sponsor: TenantProject [fk: sponsor_id];
+                belongs_to forbidden_sponsor: ForbiddenItem [fk: sponsor_id];
+                belongs_to optional_sponsor: SecMember [fk: sponsor_id];
+                belongs_to parent_project: SecProject [fk: sponsor_id];
+            }
+
+            field_policies {
+                field sponsor_id {
+                    authorize_if actor_attribute_equals(role, "admin");
+                }
+            }
+
+            actions {
+                create create { primary; accept [sponsor_id, title]; }
                 read read { primary; }
             }
         }
@@ -717,13 +873,385 @@ pub mod tenant_task {
     }
 }
 
+// ============================================================================
+// Domain 4: Audited M2M (B1, N2), LimitedNote (B2), Composite Keys (SF1),
+//           Collision-free Truck (SF7), Self-referential TreeNode (N3)
+// ============================================================================
+
+static AUDITED_JOIN_SEEN_TASKS: std::sync::LazyLock<Mutex<Vec<Uuid>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static AUDITED_TAG_SEEN_COUNTS: std::sync::LazyLock<Mutex<Vec<(Uuid, usize)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static COMP_ITEM_SEEN_ORDERS: std::sync::LazyLock<Mutex<Vec<(Uuid, i64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn audited_join_after_read(
+    _arguments: &FieldMap,
+    records: &mut [ash_core::RawRecord],
+) -> Result<()> {
+    let mut seen = AUDITED_JOIN_SEEN_TASKS.lock().unwrap();
+    for rec in records.iter() {
+        if rec.get("mode") == Some(&Value::String("reject".into())) {
+            return Err(Error::Invalid("join after_action refused".into()));
+        }
+        if let Some(Value::Uuid(task_id)) = rec.get("task_id") {
+            seen.push(*task_id);
+        }
+    }
+    Ok(())
+}
+
+fn audited_tag_after_read(
+    _arguments: &FieldMap,
+    records: &mut [ash_core::RawRecord],
+) -> Result<()> {
+    let mut counts: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+    for rec in records.iter() {
+        if let Some(Value::Uuid(id)) = rec.get("id") {
+            *counts.entry(*id).or_default() += 1;
+        }
+    }
+    let mut log = AUDITED_TAG_SEEN_COUNTS.lock().unwrap();
+    for (id, count) in counts {
+        log.push((id, count));
+    }
+    Ok(())
+}
+
+fn comp_item_after_read(_arguments: &FieldMap, records: &mut [ash_core::RawRecord]) -> Result<()> {
+    let mut seen = COMP_ITEM_SEEN_ORDERS.lock().unwrap();
+    for rec in records.iter() {
+        if let (Some(Value::Uuid(org_id)), Some(Value::Int(order_no))) =
+            (rec.get("org_id"), rec.get("order_no"))
+        {
+            seen.push((*org_id, *order_no));
+        }
+    }
+    Ok(())
+}
+
+pub mod audited_task {
+    use super::audited_tag::AuditedTag;
+    use super::audited_task_tag::AuditedTaskTag;
+    use super::*;
+
+    resource! {
+        AuditedTask {
+            table "tnl_audited_tasks";
+
+            attributes {
+                id: Uuid [pk];
+                title: String;
+            }
+
+            relationships {
+                many_to_many tags: AuditedTag [through: AuditedTaskTag, source_fk: task_id, dest_fk: tag_id];
+            }
+
+            actions {
+                create create { primary; accept [title]; }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+pub mod audited_tag {
+    use super::*;
+
+    resource! {
+        AuditedTag {
+            table "tnl_audited_tags";
+
+            attributes {
+                id: Uuid [pk];
+                name: String;
+            }
+
+            actions {
+                create create { primary; accept [name]; }
+                read read {
+                    primary;
+                    prepare after_action(audited_tag_after_read);
+                }
+            }
+        }
+    }
+}
+
+pub mod audited_task_tag {
+    use super::*;
+
+    resource! {
+        AuditedTaskTag {
+            table "tnl_audited_task_tags";
+
+            actor { role: String; }
+
+            attributes {
+                id: Uuid [pk];
+                task_id: Uuid;
+                tag_id: Uuid;
+                visible: bool = true;
+                mode: String = "ok";
+            }
+
+            policies {
+                policy action_type(read) {
+                    authorize_if actor_attribute_equals(role, "admin");
+                    authorize_if expr(visible == true);
+                }
+                policy action_type(create) { authorize_if always; }
+            }
+
+            actions {
+                create create { primary; accept [task_id, tag_id, visible, mode]; }
+                read read {
+                    primary;
+                    prepare after_action(audited_join_after_read);
+                }
+            }
+        }
+    }
+}
+
+pub mod limited_note {
+    use super::limited_reaction::LimitedReaction;
+    use super::user::User;
+    use super::*;
+
+    resource! {
+        LimitedNote {
+            table "tnl_limited_notes";
+
+            attributes {
+                id: Uuid [pk];
+                author_id: Uuid;
+                body: String;
+            }
+
+            relationships {
+                belongs_to author: User [fk: author_id];
+                has_many reactions: LimitedReaction [fk: note_id];
+            }
+
+            aggregates {
+                reactions_count: Option<i64> = count(reactions);
+            }
+
+            actions {
+                create create { primary; accept [author_id, body]; }
+                read read {
+                    primary;
+                    prepare limit(2);
+                }
+                read shifted {
+                    prepare offset(1);
+                }
+            }
+        }
+    }
+}
+
+pub mod limited_reaction {
+    use super::limited_note::LimitedNote;
+    use super::*;
+
+    resource! {
+        LimitedReaction {
+            table "tnl_limited_reactions";
+
+            attributes {
+                id: Uuid [pk];
+                note_id: Uuid;
+            }
+
+            relationships {
+                belongs_to note: LimitedNote [fk: note_id];
+            }
+
+            actions {
+                create create { primary; accept [note_id]; }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+pub mod comp_order {
+    use super::comp_item::CompItem;
+    use super::*;
+
+    resource! {
+        CompOrder {
+            table "tnl_comp_orders";
+
+            attributes {
+                id: Uuid [pk];
+                org_id: Uuid;
+                order_no: i64;
+                label: String;
+            }
+
+            relationships {
+                has_many items: CompItem [fk: [org_id, order_no], references: [org_id, order_no]];
+            }
+
+            identities {
+                identity org_order: [org_id, order_no];
+            }
+
+            actions {
+                create create { primary; accept [org_id, order_no, label]; }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+pub mod comp_item {
+    use super::comp_order::CompOrder;
+    use super::comp_product::CompProduct;
+    use super::*;
+
+    resource! {
+        CompItem {
+            table "tnl_comp_items";
+
+            attributes {
+                id: Uuid [pk];
+                org_id: Uuid;
+                order_no: i64;
+                product_id: Uuid;
+                qty: i64;
+            }
+
+            relationships {
+                belongs_to order: CompOrder [fk: [org_id, order_no], references: [org_id, order_no]];
+                belongs_to product: CompProduct [fk: product_id];
+            }
+
+            actions {
+                create create { primary; accept [org_id, order_no, product_id, qty]; }
+                read read {
+                    primary;
+                    prepare after_action(comp_item_after_read);
+                }
+            }
+        }
+    }
+}
+
+pub mod comp_product {
+    use super::*;
+
+    resource! {
+        CompProduct {
+            table "tnl_comp_products";
+
+            attributes {
+                id: Uuid [pk];
+                sku: String;
+            }
+
+            actions {
+                create create { primary; accept [sku]; }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+pub mod truck {
+    use super::*;
+
+    resource! {
+        Truck {
+            table "tnl_trucks";
+
+            attributes {
+                id: Uuid [pk];
+                cargo: String;
+            }
+
+            actions {
+                create create { primary; accept [cargo]; }
+                read read { primary; }
+                // Update action named `load` generates `fn load_on(&self, ctx)` with no
+                // collision now that inherent `R::load_on` has been removed (SF7).
+                update load { accept [cargo]; }
+            }
+        }
+    }
+}
+
+pub mod dock {
+    use super::*;
+
+    resource! {
+        Dock {
+            table "tnl_docks";
+
+            attributes {
+                id: Uuid [pk];
+                // Attribute named `load_on` generates `pub const load_on` with no
+                // collision now that inherent `R::load_on` has been removed (SF7).
+                load_on: Option<String>;
+            }
+
+            actions {
+                create create { primary; accept [load_on]; }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+pub mod tree_node {
+    use super::*;
+
+    resource! {
+        TreeNode {
+            table "tnl_tree_nodes";
+
+            attributes {
+                id: Uuid [pk];
+                parent_id: Option<Uuid>;
+                name: String;
+            }
+
+            relationships {
+                belongs_to parent: TreeNode [fk: parent_id];
+            }
+
+            actions {
+                create create { primary; accept [parent_id, name]; }
+                read read { primary; }
+            }
+        }
+    }
+}
+
+use audited_tag::AuditedTag;
+use audited_task::AuditedTask;
+use audited_task_tag::AuditedTaskTag;
+use comp_item::CompItem;
+use comp_order::CompOrder;
+use comp_product::CompProduct;
+use dock::Dock;
+use forbidden_item::ForbiddenItem;
+use limited_note::LimitedNote;
+use limited_reaction::LimitedReaction;
 use restricted_note::RestrictedNote;
 use sec_member::SecMember;
+use sec_null_fk::SecNullFk;
 use sec_org::SecOrg;
 use sec_project::SecProject;
 use sec_task::SecTask;
 use tenant_project::TenantProject;
 use tenant_task::TenantTask;
+use tree_node::TreeNode;
+use truck::Truck;
 
 const ALL_RESOURCES: &[&ResourceDef] = &[
     &User::DEF,
@@ -738,10 +1266,23 @@ const ALL_RESOURCES: &[&ResourceDef] = &[
     &SecMember::DEF,
     &SecOrg::DEF,
     &SecProject::DEF,
+    &SecNullFk::DEF,
     &SecTask::DEF,
     &RestrictedNote::DEF,
+    &ForbiddenItem::DEF,
     &TenantProject::DEF,
     &TenantTask::DEF,
+    &AuditedTask::DEF,
+    &AuditedTag::DEF,
+    &AuditedTaskTag::DEF,
+    &LimitedNote::DEF,
+    &LimitedReaction::DEF,
+    &CompOrder::DEF,
+    &CompItem::DEF,
+    &CompProduct::DEF,
+    &Truck::DEF,
+    &Dock::DEF,
+    &TreeNode::DEF,
 ];
 
 // ============================================================================
@@ -755,6 +1296,7 @@ async fn run_all_scenarios<D: DataLayer + Clone>(data: D) {
     test_chirper_and_load_on(&runtime, &counting).await;
     test_three_level_nested_and_actions(&runtime, &counting).await;
     test_auth_redaction_and_tenancy(&runtime).await;
+    test_review_regressions_and_edge_cases(&runtime, &counting).await;
 }
 
 async fn test_chirper_and_load_on<D: DataLayer + Clone>(
@@ -879,13 +1421,9 @@ async fn test_chirper_and_load_on<D: DataLayer + Clone>(
     assert_eq!(plain[0].likes_count, None);
 
     counting.clear();
-    let with_authors = Chirp::load_on(
-        &ctx,
-        plain,
-        Load::new().load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count)),
-    )
-    .await
-    .unwrap();
+    let author_plan =
+        Load::<Chirp>::new().load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count));
+    let with_authors = author_plan.load_on(&ctx, plain).await.unwrap();
     assert_eq!(counting.take_reads(), vec!["User"]);
     assert_eq!(
         with_authors[0]
@@ -919,13 +1457,15 @@ async fn test_chirper_and_load_on<D: DataLayer + Clone>(
     );
     assert_eq!(hydrated, chirps);
 
-    //    (c) single-record ResourceExt::load_with
-    let single = Chirp::get(&ctx, c3.id)
-        .await
-        .unwrap()
-        .load_with(&ctx, chirp_card)
+    //    (c) single-record Load::load_one, ResourceExt::load_one, and ResourceExt::load_with
+    let fetched_c3 = Chirp::get(&ctx, c3.id).await.unwrap();
+    let single_via_plan = chirp_card.load_one(&ctx, fetched_c3.clone()).await.unwrap();
+    let single_via_ext = Chirp::load_one(&ctx, fetched_c3.clone(), chirp_card.clone())
         .await
         .unwrap();
+    let single = fetched_c3.load_with(&ctx, chirp_card).await.unwrap();
+    assert_eq!(single_via_plan, single);
+    assert_eq!(single_via_ext, single);
     assert_eq!(single.likes_count, Some(0));
     assert_eq!(single.edited, Some(false));
     assert_eq!(
@@ -935,13 +1475,17 @@ async fn test_chirper_and_load_on<D: DataLayer + Clone>(
 
     //    (d) empty Vec -> 0 queries; invalid load name -> Error::Invalid even when empty.
     counting.clear();
-    let empty = Chirp::load_on(&ctx, Vec::new(), Load::new().load_rel(Chirp::author))
+    let empty = Load::<Chirp>::new()
+        .load_rel(Chirp::author)
+        .load_on(&ctx, Vec::new())
         .await
         .unwrap();
     assert!(empty.is_empty());
     assert!(counting.take_reads().is_empty());
 
-    let err = Chirp::load_on(&ctx, Vec::new(), Load::new().load_rel("no_such_rel"))
+    let err = Load::<Chirp>::new()
+        .load_rel("no_such_rel")
+        .load_on(&ctx, Vec::new())
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err:?}");
@@ -955,7 +1499,7 @@ async fn test_three_level_nested_and_actions<D: DataLayer + Clone>(
 
     let org_a = Org::create(&ctx).name("Org A").await.unwrap();
     let org_b = Org::create(&ctx).name("Org B").await.unwrap();
-    let _org_empty = Org::create(&ctx).name("Org C (empty)").await.unwrap();
+    let org_empty = Org::create(&ctx).name("Org C (empty)").await.unwrap();
 
     // Org A has 4 projects (one archived, priorities 5, 10, 30, 50)
     let _p_a_low = Project::create(&ctx)
@@ -1180,7 +1724,12 @@ async fn test_three_level_nested_and_actions<D: DataLayer + Clone>(
     assert_eq!(arch_titles, vec!["A-archived", "A-high", "A-mid", "A-low"]);
 
     // Explicit destination read action with arguments AND after_action preparation
-    let before = PROJECT_AFTER_READ_SEEN.load(Ordering::SeqCst);
+    let seen_before_floor = PROJECT_AFTER_READ_ORGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| **id == org_a.id || **id == org_b.id)
+        .count();
     let floored = Org::query(&ctx)
         .sort(Org::name)
         .load_rel_with(Org::projects, |p| {
@@ -1191,7 +1740,13 @@ async fn test_three_level_nested_and_actions<D: DataLayer + Clone>(
         .all()
         .await
         .unwrap();
-    assert_eq!(PROJECT_AFTER_READ_SEEN.load(Ordering::SeqCst) - before, 2);
+    let seen_after_floor = PROJECT_AFTER_READ_ORGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| **id == org_a.id || **id == org_b.id)
+        .count();
+    assert_eq!(seen_after_floor - seen_before_floor, 2);
     let floored_titles: Vec<Vec<&str>> = floored
         .iter()
         .map(|o| {
@@ -1227,6 +1782,155 @@ async fn test_three_level_nested_and_actions<D: DataLayer + Clone>(
     assert!(
         matches!(unknown_act, Error::UnknownAction { .. }),
         "{unknown_act:?}"
+    );
+
+    // SF3: `after_action` runs consistently with an empty slice when 0 destination rows match,
+    // whether unpaged or paged (lateral join on Postgres vs in-memory grouping on SQLite/Memory).
+    for paged_mode in [false, true] {
+        let calls_before = PROJECT_AFTER_READ_CALLS.load(Ordering::SeqCst);
+        let empty_ok = Org::query(&ctx)
+            .filter(Org::id.eq(org_empty.id))
+            .load_rel_with(Org::projects, |p| {
+                let p = p.action("by_floor");
+                if paged_mode { p.limit(2) } else { p }
+            })
+            .all()
+            .await
+            .unwrap();
+        assert!(empty_ok[0].projects.as_slice().unwrap().is_empty());
+        assert!(
+            PROJECT_AFTER_READ_CALLS.load(Ordering::SeqCst) > calls_before,
+            "after_action must run even with 0 matched destination rows (paged={paged_mode})"
+        );
+
+        let empty_err = Org::query(&ctx)
+            .filter(Org::id.eq(org_empty.id))
+            .load_rel_with(Org::projects, |p| {
+                let p = p.action("by_floor").argument("fail", true);
+                if paged_mode { p.limit(2) } else { p }
+            })
+            .all()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(empty_err, Error::Invalid(_)),
+            "after_action error on 0 rows must propagate identically (paged={paged_mode}): {empty_err:?}"
+        );
+    }
+
+    // SF4: `Query::with_load` and `Query::action` apply argument defaults just like `load_rel_with`.
+    let via_with_load = Project::query(&ctx)
+        .with_load(Load::new().action("by_floor").sort(Project::title))
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(via_with_load.len(), 5);
+    assert_eq!(
+        Project::query(&ctx)
+            .action("by_floor")
+            .count()
+            .await
+            .unwrap(),
+        5
+    );
+
+    // SF6: Merging loads replaces arguments when switching actions, AND deduplicates sorts.
+    let plan_by_title = Load::<Org>::new()
+        .sort(Org::name)
+        .load_rel_with(Org::projects, |p| {
+            p.action("by_title")
+                .argument("title", "A-high")
+                .sort_desc(Project::priority)
+        });
+    let plan_with_archived = Load::<Org>::new()
+        .sort(Org::name)
+        .load_rel_with(Org::projects, |p| {
+            p.action("with_archived").sort_desc(Project::priority)
+        });
+    let merged_plan = plan_by_title.merge(plan_with_archived);
+    let merged_raw = merged_plan.clone().into_related_query();
+    assert_eq!(
+        merged_raw.sort.len(),
+        1,
+        "merging duplicate root sorts must deduplicate by field"
+    );
+    assert_eq!(
+        merged_raw.loads[0].1.sort.len(),
+        1,
+        "merging duplicate nested sorts must deduplicate by field"
+    );
+    let merged_orgs = Org::query(&ctx)
+        .filter(Org::id.eq(org_a.id))
+        .sort(Org::name)
+        .with_load(merged_plan)
+        .all()
+        .await
+        .unwrap();
+    let merged_titles: Vec<&str> = merged_orgs[0]
+        .projects
+        .as_slice()
+        .unwrap()
+        .iter()
+        .map(|p| p.title.as_str())
+        .collect();
+    assert_eq!(
+        merged_titles,
+        vec!["A-archived", "A-high", "A-mid", "A-low"],
+        "switching action during merge must not leak previous action's arguments"
+    );
+
+    // N1: `has_one` caps to 1 row per parent BEFORE `after_read` and nested loads even without `.limit(1)`.
+    let seen_before_latest = PROJECT_AFTER_READ_ORGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| **id == org_a.id || **id == org_b.id)
+        .count();
+    let with_latest = Org::query(&ctx)
+        .sort(Org::name)
+        .load_rel_with(Org::latest_project, |p| {
+            p.action("by_floor")
+                .sort_desc(Project::priority)
+                .load_rel_with(Project::tasks, |t| t.sort(Task::title))
+        })
+        .all()
+        .await
+        .unwrap();
+    let latest_titles: Vec<Option<&str>> = with_latest
+        .iter()
+        .map(|o| {
+            o.latest_project
+                .as_option()
+                .unwrap()
+                .map(|p| p.title.as_str())
+        })
+        .collect();
+    assert_eq!(
+        latest_titles,
+        vec![Some("[ok] A-high"), Some("[ok] B-2"), None]
+    );
+    let seen_after_latest = PROJECT_AFTER_READ_ORGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| **id == org_a.id || **id == org_b.id)
+        .count();
+    assert_eq!(
+        seen_after_latest - seen_before_latest,
+        2,
+        "has_one must cap to 1 row per parent before after_read (2 rows, not all 5 projects)"
+    );
+    assert_eq!(
+        with_latest[0]
+            .latest_project
+            .as_option()
+            .unwrap()
+            .unwrap()
+            .tasks
+            .as_slice()
+            .unwrap()
+            .len(),
+        2
     );
 }
 
@@ -1326,6 +2030,13 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
         .body("eyes only")
         .await
         .unwrap();
+    ash_core::create::<ForbiddenItem, _>(
+        &sys,
+        "create",
+        fields! { "org_id" => pub_org.id, "secret" => "no read policy" },
+    )
+    .await
+    .unwrap();
 
     let tree_plan =
         Load::<SecOrg>::new()
@@ -1433,6 +2144,86 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
             .is_empty()
     );
 
+    // 4a-ii. SF9: Relationship field_policy (`hidden_projects`) hides related rows for non-admin
+    // even when destination rows are readable, on BOTH `Query` and `load_on`.
+    let hidden_rel_other = SecOrg::query(&other_ctx)
+        .load_rel(SecOrg::hidden_projects)
+        .load_rel(SecOrg::hidden_forbidden_items)
+        .all()
+        .await
+        .unwrap();
+    assert!(
+        hidden_rel_other[0]
+            .hidden_projects
+            .as_slice()
+            .unwrap()
+            .is_empty(),
+        "relationship field_policy must hide hidden_projects from non-admin"
+    );
+    assert!(
+        hidden_rel_other[0]
+            .hidden_forbidden_items
+            .as_slice()
+            .unwrap()
+            .is_empty(),
+        "parent-hidden relationship must not leak destination Forbidden error"
+    );
+    let hidden_rel_admin = SecOrg::query(&admin_ctx)
+        .sort(SecOrg::name)
+        .load_rel(SecOrg::hidden_projects)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(
+        hidden_rel_admin[1]
+            .hidden_projects
+            .as_slice()
+            .unwrap()
+            .len(),
+        3
+    );
+    let plain_other_orgs = SecOrg::query(&other_ctx).all().await.unwrap();
+    let load_on_hidden = Load::<SecOrg>::new()
+        .load_rel(SecOrg::hidden_projects)
+        .load_rel(SecOrg::hidden_forbidden_items)
+        .load_on(&other_ctx, plain_other_orgs.clone())
+        .await
+        .unwrap();
+    assert!(
+        load_on_hidden[0]
+            .hidden_projects
+            .as_slice()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        load_on_hidden[0]
+            .hidden_forbidden_items
+            .as_slice()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4a-iii. SF9: Destination with NO read policy propagates `Error::Forbidden` on `Query` and `load_on`.
+    let forbidden_query_err = SecOrg::query(&other_ctx)
+        .load_rel(SecOrg::forbidden_items)
+        .all()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(forbidden_query_err, Error::Forbidden),
+        "expected Error::Forbidden, got {forbidden_query_err:?}"
+    );
+    let forbidden_load_on_err = Load::<SecOrg>::new()
+        .load_rel(SecOrg::forbidden_items)
+        .load_on(&other_ctx, plain_other_orgs)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(forbidden_load_on_err, Error::Forbidden),
+        "expected Error::Forbidden from load_on, got {forbidden_load_on_err:?}"
+    );
+
     // 4b. Loading a tenant-scoped nested relationship without a tenant fails closed (`TenantRequired`).
     let missing_tenant = SecOrg::query(&other_ctx)
         .load_rel(SecOrg::tenant_tasks)
@@ -1444,6 +2235,48 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
         "{missing_tenant:?}"
     );
 
+    // 4c. SF2: Null source FKs still run destination authorization, tenancy, and client-filter
+    // validation so hidden FKs cannot be probed via a nullness oracle.
+    SecNullFk::create(&sys)
+        .title("all-null-sponsor")
+        .await
+        .unwrap();
+    let null_fk_tenant_err = SecNullFk::query(&other_ctx)
+        .load_rel(SecNullFk::tenant_sponsor)
+        .all()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(null_fk_tenant_err, Error::TenantRequired { .. }),
+        "all-NULL FK to tenant destination must still fail TenantRequired: {null_fk_tenant_err:?}"
+    );
+    let null_fk_forbidden_err = SecNullFk::query(&other_ctx)
+        .load_rel(SecNullFk::forbidden_sponsor)
+        .all()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(null_fk_forbidden_err, Error::Forbidden),
+        "all-NULL FK to forbidden destination must still fail Forbidden: {null_fk_forbidden_err:?}"
+    );
+    let null_fk_client_err = SecNullFk::query(&other_ctx)
+        .load_rel_with(SecNullFk::parent_project, |p| {
+            p.filter(ClientExpr::new(Filter::eq("vault_key", "x")).into_filter())
+        })
+        .all()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(null_fk_client_err, Error::Invalid(_)),
+        "all-NULL FK must still reject sensitive client filters: {null_fk_client_err:?}"
+    );
+    let null_fk_ok = SecNullFk::query(&other_ctx)
+        .load_rel(SecNullFk::optional_sponsor)
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(null_fk_ok[0].optional_sponsor.as_option().unwrap(), None);
+
     // 5. load_on recovers a field-policy hidden FK on already-fetched SecProject records!
     let fetched_projs = SecProject::query(&other_ctx)
         .sort(SecProject::title)
@@ -1451,16 +2284,43 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
         .await
         .unwrap();
     assert_eq!(fetched_projs[0].owner_id, Guarded::Forbidden);
-    let loaded_projs = SecProject::load_on(
-        &other_ctx,
-        fetched_projs,
-        Load::new().load_rel(SecProject::owner),
-    )
-    .await
-    .unwrap();
+    let loaded_projs = Load::<SecProject>::new()
+        .load_rel(SecProject::owner)
+        .load_on(&other_ctx, fetched_projs.clone())
+        .await
+        .unwrap();
     assert_eq!(loaded_projs[0].owner_id, Guarded::Forbidden);
     assert_eq!(
         loaded_projs[0].owner.as_option().unwrap().unwrap().name,
+        "Owner Alice"
+    );
+
+    // 5b. SF5: Explicit root `action("admin_only")` on a relationship-only `load_on` forces
+    // re-select through `admin_only`, so non-admin cannot load `owner` through it (records
+    // filtered out by `admin_only` stay untouched/unloaded) while admin succeeds.
+    let denied_by_action = Load::<SecProject>::new()
+        .action("admin_only")
+        .load_rel(SecProject::owner)
+        .load_on(&other_ctx, fetched_projs.clone())
+        .await
+        .unwrap();
+    assert!(
+        !denied_by_action[0].owner.is_loaded(),
+        "non-admin re-select through admin_only must leave filtered records untouched"
+    );
+    let allowed_by_action = Load::<SecProject>::new()
+        .action("admin_only")
+        .load_rel(SecProject::owner)
+        .load_on(&admin_ctx, fetched_projs)
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed_by_action[0]
+            .owner
+            .as_option()
+            .unwrap()
+            .unwrap()
+            .name,
         "Owner Alice"
     );
 
@@ -1516,6 +2376,453 @@ async fn test_auth_redaction_and_tenancy<D: DataLayer + Clone>(runtime: &Runtime
         .map(|t| t.title.as_str())
         .collect();
     assert_eq!(a_task_titles, vec!["A-task"]);
+}
+
+async fn test_review_regressions_and_edge_cases<D: DataLayer + Clone>(
+    runtime: &Runtime<Counting<D>>,
+    counting: &Counting<D>,
+) {
+    let sys = runtime.bootstrap();
+    let member = Actor::new(Uuid::new_v4()).with_attr("role", "member");
+    let admin = Actor::new(Uuid::new_v4()).with_attr("role", "admin");
+    let member_ctx = runtime.bind(Some(member), None);
+    let admin_ctx = runtime.bind(Some(admin), None);
+
+    // ------------------------------------------------------------------------
+    // B1 + N2 + SF9: M2M join authorization, `after_action` hooks on BOTH unpaged
+    // and paged M2M (Postgres lateral fallback parity!), and destination dedup (N2).
+    // ------------------------------------------------------------------------
+    let at1 = AuditedTask::create(&sys).title("AT1").await.unwrap();
+    let at2 = AuditedTask::create(&sys).title("AT2").await.unwrap();
+    let at_reject = AuditedTask::create(&sys).title("AT-reject").await.unwrap();
+
+    let shared_tag = AuditedTag::create(&sys).name("01-shared").await.unwrap();
+    let hidden_tag = AuditedTag::create(&sys).name("02-hidden").await.unwrap();
+    let extra_tag = AuditedTag::create(&sys).name("03-extra").await.unwrap();
+
+    // Both AT1 and AT2 link to `shared_tag` (tests N2 deduplication!).
+    AuditedTaskTag::create(&sys)
+        .task_id(at1.id)
+        .tag_id(shared_tag.id)
+        .visible(true)
+        .mode("ok")
+        .await
+        .unwrap();
+    AuditedTaskTag::create(&sys)
+        .task_id(at1.id)
+        .tag_id(hidden_tag.id)
+        .visible(false) // hidden by join read policy from non-admin
+        .mode("ok")
+        .await
+        .unwrap();
+    AuditedTaskTag::create(&sys)
+        .task_id(at1.id)
+        .tag_id(extra_tag.id)
+        .visible(true)
+        .mode("ok")
+        .await
+        .unwrap();
+    AuditedTaskTag::create(&sys)
+        .task_id(at2.id)
+        .tag_id(shared_tag.id)
+        .visible(true)
+        .mode("ok")
+        .await
+        .unwrap();
+    // AT-reject has a join row that causes `audited_join_after_read` to reject!
+    AuditedTaskTag::create(&sys)
+        .task_id(at_reject.id)
+        .tag_id(shared_tag.id)
+        .visible(true)
+        .mode("reject")
+        .await
+        .unwrap();
+
+    // Unpaged & paged M2M: join read policy hides `hidden_tag` from member, shows to admin;
+    // join `after_action` hook runs on BOTH unpaged AND paged M2M; and `AuditedTag`'s
+    // `after_action` sees `shared_tag` ONCE (count == 1), not duplicated per task!
+    for paged_mode in [false, true] {
+        let member_tasks = AuditedTask::query(&member_ctx)
+            .filter(Filter::in_list("id", [at1.id, at2.id]))
+            .sort(AuditedTask::title)
+            .load_rel_with(AuditedTask::tags, |t| {
+                let t = t.sort(AuditedTag::name);
+                if paged_mode { t.limit(1) } else { t }
+            })
+            .all()
+            .await
+            .unwrap();
+        let at1_tags: Vec<&str> = member_tasks[0]
+            .tags
+            .as_slice()
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        let at2_tags: Vec<&str> = member_tasks[1]
+            .tags
+            .as_slice()
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        if paged_mode {
+            assert_eq!(at1_tags, vec!["01-shared"]);
+            assert_eq!(at2_tags, vec!["01-shared"]);
+        } else {
+            assert_eq!(at1_tags, vec!["01-shared", "03-extra"]);
+            assert_eq!(at2_tags, vec!["01-shared"]);
+        }
+        assert!(
+            AUDITED_JOIN_SEEN_TASKS.lock().unwrap().contains(&at1.id),
+            "join after_action must run (paged={paged_mode})"
+        );
+        // N2: every time `audited_tag_after_read` saw `shared_tag.id`, it saw it ONCE (not 2x).
+        let tag_counts: Vec<usize> = AUDITED_TAG_SEEN_COUNTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == shared_tag.id)
+            .map(|(_, c)| *c)
+            .collect();
+        assert!(!tag_counts.is_empty());
+        assert!(
+            tag_counts.iter().all(|&c| c == 1),
+            "M2M destination row must be deduplicated before after_read (paged={paged_mode}): {tag_counts:?}"
+        );
+
+        // B1: Join `after_action` error MUST propagate on BOTH unpaged AND paged M2M on Postgres too!
+        let reject_err = AuditedTask::query(&member_ctx)
+            .filter(AuditedTask::id.eq(at_reject.id))
+            .load_rel_with(AuditedTask::tags, |t| {
+                let t = t.sort(AuditedTag::name);
+                if paged_mode { t.limit(1) } else { t }
+            })
+            .all()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reject_err, Error::Invalid(ref msg) if msg.contains("join after_action refused")),
+            "paged={paged_mode} M2M must run join after_action and propagate errors: {reject_err:?}"
+        );
+    }
+
+    // Admin sees `02-hidden` through join read policy (including with offset(1).limit(1)).
+    let admin_paged = AuditedTask::query(&admin_ctx)
+        .filter(AuditedTask::id.eq(at1.id))
+        .load_rel_with(AuditedTask::tags, |t| {
+            t.sort(AuditedTag::name).offset(1).limit(1)
+        })
+        .one()
+        .await
+        .unwrap();
+    assert_eq!(admin_paged.tags.as_slice().unwrap()[0].name, "02-hidden");
+
+    // ------------------------------------------------------------------------
+    // B2: `load_on` clears root read action's `prepare limit` / `prepare offset`
+    // during PK re-select so no records are dropped or nulled.
+    // ------------------------------------------------------------------------
+    let note_author = User::create(&sys).handle("note-author").await.unwrap();
+    let n1 = LimitedNote::create(&sys)
+        .author_id(note_author.id)
+        .body("N1")
+        .await
+        .unwrap();
+    let n2 = LimitedNote::create(&sys)
+        .author_id(note_author.id)
+        .body("N2")
+        .await
+        .unwrap();
+    let n3 = LimitedNote::create(&sys)
+        .author_id(note_author.id)
+        .body("N3")
+        .await
+        .unwrap();
+    LimitedReaction::create(&sys).note_id(n1.id).await.unwrap();
+    LimitedReaction::create(&sys).note_id(n3.id).await.unwrap();
+    LimitedReaction::create(&sys).note_id(n3.id).await.unwrap();
+
+    // Primary read has `prepare limit(2)`, yet `load_on` with 3 records hydrates ALL 3!
+    let note_plan = Load::<LimitedNote>::new()
+        .aggregate(LimitedNote::reactions_count)
+        .load_rel(LimitedNote::author);
+    let hydrated_notes = note_plan
+        .load_on(&sys, vec![n1.clone(), n2.clone(), n3.clone()])
+        .await
+        .unwrap();
+    assert_eq!(hydrated_notes.len(), 3);
+    assert_eq!(hydrated_notes[0].reactions_count, Some(1));
+    assert_eq!(hydrated_notes[1].reactions_count, Some(0));
+    assert_eq!(hydrated_notes[2].reactions_count, Some(2));
+    for note in &hydrated_notes {
+        assert_eq!(
+            note.author.as_option().unwrap().unwrap().handle,
+            "note-author"
+        );
+    }
+
+    // Named read `shifted` has `prepare offset(1)`, yet `load_one` on 1 record still hydrates it!
+    let shifted_note = Load::<LimitedNote>::new()
+        .action("shifted")
+        .aggregate(LimitedNote::reactions_count)
+        .load_rel(LimitedNote::author)
+        .load_one(&sys, n3)
+        .await
+        .unwrap();
+    assert_eq!(shifted_note.reactions_count, Some(2));
+    assert_eq!(
+        shifted_note.author.as_option().unwrap().unwrap().handle,
+        "note-author"
+    );
+
+    // ------------------------------------------------------------------------
+    // SF1: Composite-key relationship loads filter groups to requested keys so
+    // unrelated sibling rows sharing the first key column never run `after_read`
+    // or nested loads.
+    // ------------------------------------------------------------------------
+    let comp_org = Uuid::new_v4();
+    let prod1 = CompProduct::create(&sys).sku("SKU-1").await.unwrap();
+    let prod2 = CompProduct::create(&sys).sku("SKU-2").await.unwrap();
+    CompOrder::create(&sys)
+        .org_id(comp_org)
+        .order_no(1)
+        .label("Order 1")
+        .await
+        .unwrap();
+    CompOrder::create(&sys)
+        .org_id(comp_org)
+        .order_no(2)
+        .label("Order 2")
+        .await
+        .unwrap();
+    CompItem::create(&sys)
+        .org_id(comp_org)
+        .order_no(1)
+        .product_id(prod1.id)
+        .qty(10)
+        .await
+        .unwrap();
+    CompItem::create(&sys)
+        .org_id(comp_org)
+        .order_no(2)
+        .product_id(prod2.id)
+        .qty(20)
+        .await
+        .unwrap();
+
+    let order1 = CompOrder::query(&sys)
+        .filter(CompOrder::org_id.eq(comp_org) & CompOrder::order_no.eq(1_i64))
+        .load_rel_with(CompOrder::items, |i| i.load_rel(CompItem::product))
+        .one()
+        .await
+        .unwrap();
+    let order1_items = order1.items.as_slice().unwrap();
+    assert_eq!(order1_items.len(), 1);
+    assert_eq!(
+        order1_items[0].product.as_option().unwrap().unwrap().sku,
+        "SKU-1"
+    );
+    let seen_orders: Vec<i64> = COMP_ITEM_SEEN_ORDERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(org, _)| *org == comp_org)
+        .map(|(_, no)| *no)
+        .collect();
+    assert_eq!(
+        seen_orders,
+        vec![1],
+        "composite-key load must not run after_read on unrelated sibling order_no=2"
+    );
+
+    // ------------------------------------------------------------------------
+    // SF5: `load_on` edge cases — reject root filter/sort/limit/offset,
+    // leave deleted records untouched during re-select, and handle duplicate PKs.
+    // ------------------------------------------------------------------------
+    for bad_plan in [
+        Load::<Chirp>::new().filter(Chirp::body.eq("x")),
+        Load::<Chirp>::new().sort(Chirp::body),
+        Load::<Chirp>::new().limit(1),
+        Load::<Chirp>::new().offset(1),
+    ] {
+        let err = bad_plan.load_on(&sys, Vec::new()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "load_on must reject root filter/sort/limit/offset: {err:?}"
+        );
+    }
+
+    let del_author = User::create(&sys).handle("del-author").await.unwrap();
+    let del_chirp = Chirp::create(&sys)
+        .author_id(del_author.id)
+        .body("will-delete")
+        .created_seq(1)
+        .updated_seq(1)
+        .await
+        .unwrap();
+    let keep_chirp = Chirp::create(&sys)
+        .author_id(del_author.id)
+        .body("will-keep")
+        .created_seq(1)
+        .updated_seq(2)
+        .await
+        .unwrap();
+    let del_like = Like::create(&sys).chirp_id(del_chirp.id).await.unwrap();
+    Like::create(&sys).chirp_id(keep_chirp.id).await.unwrap();
+
+    // Hydrate `del_chirp` BEFORE deleting it, then destroy it.
+    let preloaded_del = Load::<Chirp>::new()
+        .aggregate(Chirp::likes_count)
+        .load_rel(Chirp::author)
+        .load_one(&sys, del_chirp.clone())
+        .await
+        .unwrap();
+    assert_eq!(preloaded_del.likes_count, Some(1));
+    assert_eq!(
+        preloaded_del.author.as_option().unwrap().unwrap().handle,
+        "del-author"
+    );
+    del_like.destroy(&sys).await.unwrap();
+    del_chirp.destroy(&sys).await.unwrap();
+
+    // Re-select via `load_on`: deleted record stays untouched (not clobbered to None),
+    // while surviving record (including duplicate PK copies!) is freshly hydrated.
+    let after_del = Load::<Chirp>::new()
+        .aggregate(Chirp::likes_count)
+        .calc(Chirp::edited)
+        .load_rel(Chirp::author)
+        .load_on(
+            &sys,
+            vec![preloaded_del, keep_chirp.clone(), keep_chirp.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_del.len(), 3);
+    assert_eq!(
+        after_del[0].likes_count,
+        Some(1),
+        "deleted record's existing loaded aggregate must not be clobbered"
+    );
+    assert_eq!(
+        after_del[0].author.as_option().unwrap().unwrap().handle,
+        "del-author",
+        "deleted record's existing loaded relationship must not be clobbered"
+    );
+    assert_eq!(after_del[1].likes_count, Some(1));
+    assert_eq!(after_del[1].edited, Some(true));
+    assert_eq!(after_del[2], after_del[1]);
+
+    // ------------------------------------------------------------------------
+    // SF7: No inherent `R::load_on` collision (`Truck` has `update load`, `Dock`
+    // has attribute `load_on`), and `load_related` / `load_views` accept non-'static `&ResourceDef`.
+    // ------------------------------------------------------------------------
+    let truck = Truck::create(&sys).cargo("steel").await.unwrap();
+    let updated_truck = truck.load_on(&sys).cargo("timber").await.unwrap();
+    assert_eq!(updated_truck.cargo, "timber");
+    let loaded_trucks = Load::<Truck>::new()
+        .load_on(&sys, vec![updated_truck])
+        .await
+        .unwrap();
+    assert_eq!(loaded_trucks.len(), 1);
+
+    let dock = Dock::create(&sys).load_on("bay-1").await.unwrap();
+    let loaded_docks = Load::<Dock>::new().load_on(&sys, vec![dock]).await.unwrap();
+    assert_eq!(loaded_docks[0].load_on.as_deref(), Some("bay-1"));
+
+    // Non-'static `&ResourceDef` compiles and executes with `load_related` and `load_views`.
+    let local_def: ResourceDef = User::DEF;
+    let empty_rel = load_related(&sys, &local_def, "chirps", &[]).await.unwrap();
+    assert!(empty_rel.is_empty());
+    let mut empty_views = Vec::new();
+    load_views(
+        &sys,
+        &local_def,
+        &mut empty_views,
+        &[ViewLoad::new("chirps", RelatedQuery::default())],
+    )
+    .await
+    .unwrap();
+
+    // ------------------------------------------------------------------------
+    // N3: `MAX_LOAD_DEPTH` parity (64 hops ok, 65 hops err) across `Query`, `load_on`,
+    // and `load_views`.
+    // ------------------------------------------------------------------------
+    fn nested_parent_load(hops: usize) -> Load<TreeNode> {
+        if hops == 0 {
+            Load::new()
+        } else {
+            Load::new().load_rel_with(TreeNode::parent, |_| nested_parent_load(hops - 1))
+        }
+    }
+
+    let ok_64 = nested_parent_load(64);
+    let err_65 = nested_parent_load(65);
+
+    counting.clear();
+    assert!(
+        TreeNode::query(&sys)
+            .with_load(ok_64.clone())
+            .all()
+            .await
+            .is_ok(),
+        "64 relationship hops must succeed on Query"
+    );
+    assert!(
+        ok_64.load_on(&sys, Vec::new()).await.is_ok(),
+        "64 relationship hops must succeed on load_on"
+    );
+    let mut views_64 = Vec::new();
+    assert!(
+        load_views(
+            &sys,
+            &TreeNode::DEF,
+            &mut views_64,
+            &[ViewLoad::new(
+                "parent",
+                nested_parent_load(63).into_related_query()
+            )],
+        )
+        .await
+        .is_ok(),
+        "64 relationship hops must succeed on load_views"
+    );
+
+    assert!(
+        matches!(
+            TreeNode::query(&sys)
+                .with_load(err_65.clone())
+                .all()
+                .await
+                .unwrap_err(),
+            Error::Invalid(_)
+        ),
+        "65 relationship hops must fail on Query"
+    );
+    assert!(
+        matches!(
+            err_65.load_on(&sys, Vec::new()).await.unwrap_err(),
+            Error::Invalid(_)
+        ),
+        "65 relationship hops must fail on load_on"
+    );
+    let mut views_65 = Vec::new();
+    assert!(
+        matches!(
+            load_views(
+                &sys,
+                &TreeNode::DEF,
+                &mut views_65,
+                &[ViewLoad::new(
+                    "parent",
+                    nested_parent_load(64).into_related_query()
+                )],
+            )
+            .await
+            .unwrap_err(),
+            Error::Invalid(_)
+        ),
+        "65 relationship hops must fail on load_views"
+    );
 }
 
 #[tokio::test]
