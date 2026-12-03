@@ -485,8 +485,8 @@ let mut sub_publish = Article::subscribe_action(&pubsub, &ctx, "publish")?; // "
 let mut sub_record = article.subscribe(&pubsub, &ctx, Some("archive"))?; // "article:<id>:archive"
 ```
 
-### 4. Record Lifecycle Helpers
-Every `Resource` instance has access to `ResourceExt` helpers:
+### 4. Record Lifecycle & On-Demand Loading Helpers
+Every `Resource` instance has access to `ResourceExt` helpers, plus typed nested loading via `Load<R>`, `Query::load_rel_with`, `Query::with_load`, and `load_on` (`Ash.load/3` equivalent):
 
 ```rust
 // Reload the latest state from the database:
@@ -494,7 +494,23 @@ let refreshed = article.reload(&ctx).await?;
 
 // Destroy record using primary destroy action:
 article.destroy(&ctx).await?;
+
+// Typed, nested, and shaped loads (one batched query per relationship level):
+let chirps = Chirp::query(&ctx)
+    .aggregate(Chirp::likes_count)
+    .calc(Chirp::edited)
+    .load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count))
+    .all()
+    .await?;
+
+// Load onto already-fetched records (0 root queries when only loading relationships):
+let plan = Load::<Chirp>::new()
+    .load_rel_with(Chirp::author, |u| u.aggregate(User::chirps_count));
+let hydrated = Chirp::load_on(&ctx, chirps, plan.clone()).await?;
+let one = chirp.load_with(&ctx, plan).await?;
 ```
+
+> **Upgrade note:** `Resource::attach` now takes `Vec<LoadedRow>` instead of `Vec<FieldMap>` so nested relationships attach recursively via `Resource::from_loaded`. Macro-generated resources update automatically.
 
 ### 5. Fluid Multi Pipeline (`ctx.multi()`)
 Action builders directly implement `IntoChangeset`. You can pipe action builders directly into `ctx.multi()` without calling `.changeset()` or `.unwrap()`:
