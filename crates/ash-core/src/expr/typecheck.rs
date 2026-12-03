@@ -395,7 +395,7 @@ pub fn synth_type(resource: &ResourceDef, expr: &Expr) -> Result<Option<AttrType
                 BuiltinFn::Coalesce => {
                     let mut acc_expr: Option<&Expr> = None;
                     let mut acc_ty: Option<AttrType> = None;
-                    for (arg, ty) in args.iter().zip(arg_types.into_iter()) {
+                    for (arg, ty) in args.iter().zip(arg_types) {
                         let Some(ty) = ty else {
                             continue;
                         };
