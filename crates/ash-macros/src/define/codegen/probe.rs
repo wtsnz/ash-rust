@@ -2,7 +2,9 @@ use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::Ident;
 
-use crate::ast_helpers::{option_inner, pascal_case, snake_case};
+use crate::ast_helpers::{
+    is_bool, is_integer, is_string, is_uuid, option_inner, pascal_case, snake_case,
+};
 use crate::define::ast::{
     ActionKind, AggregateKindSpec, BinaryOpSpec, BuiltinFnSpec, CalculationBodySpec, ChangeSpec,
     ExprSpec, PolicyCheckExpr, PolicyEffectSpec, PolicyWhenSpec, PreparationSpec, RelType,
@@ -902,14 +904,17 @@ fn collect_policy_expr_probes(
                 && let Some((span, val_tok)) = expr_lit_tokens(right)
                 && let Some(attr) = def.attributes.iter().find(|a| a.ident == *field)
             {
-                if option_inner(&attr.ty).is_some() {
-                    probes.push(quote_spanned! { span =>
-                        __ash_assert_assignable_optional(&__ash_record.#field, &#val_tok);
-                    });
-                } else {
-                    probes.push(quote_spanned! { span =>
-                        __ash_assert_assignable(&__ash_record.#field, &#val_tok);
-                    });
+                let inner = option_inner(&attr.ty).unwrap_or(&attr.ty);
+                if is_string(inner) || is_integer(inner) || is_bool(inner) || is_uuid(inner) {
+                    if option_inner(&attr.ty).is_some() {
+                        probes.push(quote_spanned! { span =>
+                            __ash_assert_assignable_optional(&__ash_record.#field, &#val_tok);
+                        });
+                    } else {
+                        probes.push(quote_spanned! { span =>
+                            __ash_assert_assignable(&__ash_record.#field, &#val_tok);
+                        });
+                    }
                 }
             }
         }

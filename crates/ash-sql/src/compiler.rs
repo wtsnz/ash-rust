@@ -114,6 +114,8 @@ pub struct QueryCompiler<'a, D: SqlDialect> {
     tenant: Option<String>,
     /// The query's actor, whose read policies limit the related rows aggregates count.
     actor: Option<ash_core::Actor>,
+    /// The query's request context metadata (`^context(...)`).
+    context: FieldMap,
     /// The alias a calculation's fields are qualified with, inside a subquery that names
     /// its table so.
     expr_scope: Option<String>,
@@ -137,6 +139,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             calc_args: std::collections::HashMap::new(),
             tenant: None,
             actor: None,
+            context: FieldMap::new(),
             expr_scope: None,
             per_key: None,
             project_values: false,
@@ -172,6 +175,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         let mut env = TemplateEnv::empty()
             .with_actor(self.actor.as_ref())
             .with_tenant(self.tenant.as_deref())
+            .with_context(&self.context)
             .with_argument_defs(calc.arguments);
         if let Some(ref args_map) = args {
             env = env.with_arguments(args_map);
@@ -1436,7 +1440,8 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         ash_core::check_literal_null_eq(&raw.expr)?;
         let env = TemplateEnv::empty()
             .with_actor(self.actor.as_ref())
-            .with_tenant(self.tenant.as_deref());
+            .with_tenant(self.tenant.as_deref())
+            .with_context(&self.context);
         let resolved = src.resolve(&env)?;
         let compiled = self.compile_expr_scoped(
             dest,
@@ -1481,8 +1486,12 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         resource: &'static ResourceDef,
         alias: &str,
     ) -> Result<Option<String>> {
-        let filter =
-            ash_core::related_read_filter(resource, self.actor.as_ref(), self.tenant.as_deref())?;
+        let filter = ash_core::related_read_filter_with_context(
+            resource,
+            self.actor.as_ref(),
+            self.tenant.as_deref(),
+            &self.context,
+        )?;
         if filter.is_true() {
             return Ok(None);
         }
@@ -1501,9 +1510,12 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         alias: Option<&str>,
         build_value: impl FnOnce(&mut Self) -> Result<String>,
     ) -> Result<String> {
+        let env = TemplateEnv::empty()
+            .with_actor(self.actor.as_ref())
+            .with_tenant(self.tenant.as_deref())
+            .with_context(&self.context);
         if self.project_values
-            && let Some(condition) =
-                ash_core::field_read_condition(resource, field, self.actor.as_ref())?
+            && let Some(condition) = ash_core::field_read_condition_with_env(resource, field, &env)?
         {
             // Policy conditions inspect intact operands, not projected references,
             // and compile BEFORE `build_value` so positional (`?`) parameters match SQL order.
@@ -1822,6 +1834,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         self.calc_args = query.calculation_args.clone();
         self.tenant = query.tenant.clone();
         self.actor = query.actor.clone();
+        self.context = query.context.clone();
 
         // The aggregates over each relationship, together: those that can share a subquery.
         let mut groups: Vec<(&ash_core::RelationshipDef, Vec<&AggregateDef>)> = Vec::new();
@@ -1836,10 +1849,13 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
             let rel = resource.relationship(agg.relationship).ok_or_else(|| {
                 Error::Invalid(format!("unknown relationship `{}`", agg.relationship))
             })?;
+            let agg_env = TemplateEnv::empty()
+                .with_actor(self.actor.as_ref())
+                .with_tenant(self.tenant.as_deref())
+                .with_context(&self.context);
             if self.force_inline_aggregates
                 || matches!(agg.kind, AggregateKind::First { .. })
-                || ash_core::field_read_condition(resource, agg.name, self.actor.as_ref())?
-                    .is_some()
+                || ash_core::field_read_condition_with_env(resource, agg.name, &agg_env)?.is_some()
             {
                 inline.push(agg);
             } else {
@@ -2316,6 +2332,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         // The join resource's filter compiles before the read does, as the same actor.
         self.tenant = query.tenant.clone();
         self.actor = query.actor.clone();
+        self.context = query.context.clone();
         let key_ty = match by {
             ash_core::PerKey::Attribute(field) => resource.attribute(field).map(|attr| attr.ty),
             ash_core::PerKey::Through {
@@ -2396,6 +2413,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
         self.calc_args = query.calculation_args.clone();
         self.tenant = query.tenant.clone();
         self.actor = query.actor.clone();
+        self.context = query.context.clone();
         if query.distinct_on.is_some() {
             let mut counted = query.clone();
             counted.lock = None;
@@ -2454,6 +2472,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
     ) -> Result<CompiledSql> {
         self.tenant = query.tenant.clone();
         self.actor = query.actor.clone();
+        self.context = query.context.clone();
         let pk = resource
             .primary_key()
             .ok_or(Error::NoPrimaryKey(resource.name))?;
@@ -2521,6 +2540,7 @@ impl<'a, D: SqlDialect> QueryCompiler<'a, D> {
     ) -> Result<CompiledSql> {
         self.tenant = query.tenant.clone();
         self.actor = query.actor.clone();
+        self.context = query.context.clone();
         let pk = resource
             .primary_key()
             .ok_or(Error::NoPrimaryKey(resource.name))?;

@@ -17,7 +17,7 @@ use crate::pipeline::{
     pk_name, prepare_create_fields, prepare_update_fields, run_validations,
     run_validations_with_context, split_input, validate,
 };
-use crate::policy::authorize_write;
+use crate::policy::authorize_write_with_env;
 use crate::resource::ResourceDef;
 use crate::value::{FieldMap, Value, required_pk};
 use crate::{RawRecord, View};
@@ -323,13 +323,14 @@ impl DynamicChangeset {
         // back, though: a typed record read by that actor holds a redacted null there, not
         // the stored value.
         let existing = changeset.existing.as_ref();
+        let fp_env = crate::TemplateEnv::empty()
+            .with_actor(ctx.authorization_actor())
+            .with_tenant(ctx.tenant())
+            .with_context(ctx.metadata());
         for fp in resource.field_policies {
             if !accepted.contains_key(fp.field)
-                && !crate::policy::eval_policy_effects(
-                    resource,
-                    fp.checks,
-                    ctx.authorization_actor(),
-                    existing,
+                && !crate::policy::eval_policy_effects_with_env(
+                    resource, fp.checks, &fp_env, existing,
                 )?
             {
                 changeset.fields.remove(fp.field);
@@ -529,12 +530,13 @@ impl DynamicChangeset {
     /// update or destroy, as in Ash, or the new record for a create.
     pub(crate) fn authorize<D>(&self, ctx: &Context<D>) -> Result<()> {
         let record = self.existing.as_ref().unwrap_or(&self.fields);
-        authorize_write(
-            self.resource,
-            self.action,
-            ctx.authorization_actor(),
-            Some(record),
-        )
+        let env = crate::TemplateEnv::empty()
+            .with_actor(ctx.authorization_actor())
+            .with_tenant(ctx.tenant())
+            .with_context(ctx.metadata())
+            .with_arguments(&self.arguments)
+            .with_argument_defs(self.action.arguments);
+        authorize_write_with_env(self.resource, self.action, &env, Some(record))
     }
 
     /// Persists the write and finishes it.

@@ -149,12 +149,16 @@ pub fn read_row(
             .get(calc.name)
             .cloned()
             .unwrap_or_default();
-        ash_core::derived::apply_calculation(
+        let env = ash_core::TemplateEnv::empty()
+            .with_actor(query.actor.as_ref())
+            .with_tenant(query.tenant.as_deref())
+            .with_context(&query.context)
+            .with_arguments(&args);
+        ash_core::derived::apply_calculation_with_env(
             resource,
-            query.actor.as_ref(),
+            &env,
             &mut map,
             calc.name,
-            &args,
             query.needs_trusted_value(calc.name),
         )?;
     }

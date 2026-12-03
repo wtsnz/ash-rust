@@ -95,9 +95,9 @@ pub use expr::{
     BinaryOp, BuiltinFn, CalculationDef, CalculationSource, EvalContext, EvalHost, Expr, ExprRef,
     ExprSource, FillReport, KeysetExpr, PlanNode, ProjectedExpr, RecordHost, SnapshotHost,
     StaticExpr, Template, TemplateEnv, Traversal, TrustLevel, UnaryOp, apply_named,
-    apply_named_with_args, bind_and_type, bind_expr, bind_filled_and_type, bind_filled_expr,
-    check_literal_null_eq, compare_expr_values, eval_expr, fill_template, promote_numeric_types,
-    synth_type, typecheck_expr, unify_branch_types,
+    apply_named_with_args, apply_named_with_env, bind_and_type, bind_expr, bind_filled_and_type,
+    bind_filled_expr, check_literal_null_eq, compare_expr_values, eval_expr, fill_template,
+    promote_numeric_types, synth_type, typecheck_expr, unify_branch_types,
 };
 pub use extension::ResourceExtension;
 pub use filter::{Filter, all_of, any_of, in_list, like_matches, text_matches};
@@ -108,14 +108,17 @@ pub use keys::{
 pub use multi::{BoundMulti, IntoChangeset, Multi, MultiResult};
 pub use notifier::{Notification, Notifier, SyncFnNotifier};
 pub use pipeline::visible_scope;
-pub use policy::field_read_condition;
 pub use policy::{
     Check, FieldPolicyDef, PolicyDef, PolicyEffect, PolicyWhen, authorize_write, check_to_filter,
     compile_read_filter, field_policy_fields, guard_input_filter, guard_input_sort, hidden_fields,
     redact_fields,
 };
+pub use policy::{field_read_condition, field_read_condition_with_env};
 pub use presentation::{PresentedValue, RawRecord, RelationshipSource, View};
-pub use read_plan::{ClientExpr, TrustedExpr, plan_client_sort, plan_filter, related_read_filter};
+pub use read_plan::{
+    ClientExpr, TrustedExpr, plan_client_sort, plan_filter, related_read_filter,
+    related_read_filter_with_context,
+};
 pub use registry::{BoxFuture, DataLayerRegistry, DynDataLayer, DynSchemaSupport, StoreRegistry};
 pub use rel::Rel;
 pub use resource::{

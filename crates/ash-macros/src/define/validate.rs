@@ -1153,7 +1153,30 @@ fn lint_semantic(def: &ResourceDefinition) -> Vec<proc_macro2::TokenStream> {
                 | ValidationSpec::Numericality { field, .. } => field == &arg.name,
                 _ => false,
             });
-            if !used_in_change && !used_in_validate {
+            let used_in_policy = def.policies.iter().any(|pol| {
+                let applies = pol.whens.iter().any(|w| match w {
+                    PolicyWhenSpec::Always => true,
+                    PolicyWhenSpec::ActionKind(kind) => *kind == action.kind,
+                    PolicyWhenSpec::ActionName(name) => name == &action.name,
+                });
+                applies
+                    && pol.checks.iter().any(|eff| {
+                        let check = match eff {
+                            PolicyEffectSpec::AuthorizeIf(c)
+                            | PolicyEffectSpec::AuthorizeUnless(c)
+                            | PolicyEffectSpec::ForbidIf(c)
+                            | PolicyEffectSpec::ForbidUnless(c) => c,
+                        };
+                        policy_check_mentions_arg(check, &arg.name)
+                    })
+            });
+            let used_in_prep = action.preparations.iter().any(|prep| match prep {
+                crate::define::ast::PreparationSpec::Filter { expr } => {
+                    calc_mentions_arg(expr, &arg.name)
+                }
+                _ => false,
+            });
+            if !used_in_change && !used_in_validate && !used_in_policy && !used_in_prep {
                 let note =
                     format!("argument `{name}` is never used in `change`, `validate`, or `run`");
                 warnings.push(lint_warning(arg.name.span(), &note));
@@ -1161,6 +1184,16 @@ fn lint_semantic(def: &ResourceDefinition) -> Vec<proc_macro2::TokenStream> {
         }
     }
     warnings
+}
+
+fn policy_check_mentions_arg(check: &PolicyCheckExpr, arg: &Ident) -> bool {
+    match check {
+        PolicyCheckExpr::Expr(expr) => calc_mentions_arg(expr, arg),
+        PolicyCheckExpr::And(parts) | PolicyCheckExpr::Or(parts) => {
+            parts.iter().any(|c| policy_check_mentions_arg(c, arg))
+        }
+        _ => false,
+    }
 }
 
 pub fn validate(def: &mut ResourceDefinition) -> Vec<Error> {

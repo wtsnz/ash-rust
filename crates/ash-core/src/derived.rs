@@ -1,6 +1,6 @@
 //! Derived-value transport shared with data layers. Only the presenter exposes values.
 
-use crate::{Actor, FieldMap, ResourceDef, Result, Sort, Value};
+use crate::{Actor, FieldMap, ResourceDef, Result, Sort, TemplateEnv, Value};
 
 const PREFIX: &str = "__ash_projected_";
 
@@ -63,7 +63,17 @@ pub fn calculation_visible(
     row: &FieldMap,
     name: &str,
 ) -> Result<bool> {
-    if crate::field_read_condition(resource, name, actor)?
+    let env = TemplateEnv::empty().with_actor(actor);
+    calculation_visible_with_env(resource, &env, row, name)
+}
+
+pub fn calculation_visible_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    row: &FieldMap,
+    name: &str,
+) -> Result<bool> {
+    if crate::policy::field_read_condition_with_env(resource, name, env)?
         .is_some_and(|condition| !condition.matches_on(resource, row))
     {
         return Ok(false);
@@ -77,7 +87,7 @@ pub fn calculation_visible(
                 .attribute(&dependency)
                 .expect("validated dependency");
             let value = row.get(&dependency).cloned().unwrap_or(Value::Null);
-            if crate::presentation::project_value(attribute.ty, actor, value)?.has_forbidden() {
+            if crate::presentation::project_value(attribute.ty, env.actor, value)?.has_forbidden() {
                 return Ok(false);
             }
         }
@@ -95,9 +105,22 @@ pub fn apply_calculation(
     args: &FieldMap,
     trusted: bool,
 ) -> Result<()> {
-    let visible = calculation_visible(resource, actor, row, name)?;
+    let env = TemplateEnv::empty().with_actor(actor).with_arguments(args);
+    apply_calculation_with_env(resource, &env, row, name, trusted)
+}
+
+/// Evaluates `name` with full [`TemplateEnv`] (actor, tenant, context, arguments) and
+/// writes both its raw and reader-projected values onto `row`.
+pub fn apply_calculation_with_env(
+    resource: &ResourceDef,
+    env: &TemplateEnv<'_>,
+    row: &mut FieldMap,
+    name: &str,
+    trusted: bool,
+) -> Result<()> {
+    let visible = calculation_visible_with_env(resource, env, row, name)?;
     if trusted || visible {
-        crate::apply_named_with_args(resource, row, name, args)?;
+        crate::apply_named_with_env(resource, row, name, env)?;
     } else {
         row.insert(name.to_string(), Value::Null);
     }

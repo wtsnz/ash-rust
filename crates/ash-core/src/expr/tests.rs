@@ -621,3 +621,48 @@ fn literal_null_eq_rejected_in_named_calc_and_atomic_pipeline() {
     let res = crate::pipeline::apply_changes(&RES, &mut row, &ACTIONS[0], None, &FieldMap::new());
     assert!(matches!(res, Err(Error::Invalid(ref msg)) if msg.contains("is_nil")));
 }
+
+#[test]
+fn apply_named_cycle_guard_and_sibling_arg_isolation() {
+    use crate::FieldMap;
+    use crate::expr::{CalculationDef, apply_named_with_args};
+
+    fn calc_a() -> Expr {
+        Expr::field("b").add(Expr::lit(1i64))
+    }
+    fn calc_b() -> Expr {
+        Expr::field("a").add(Expr::lit(1i64))
+    }
+    fn sibling_calc() -> Expr {
+        Expr::coalesce([Expr::arg("k"), Expr::lit(10i64)])
+    }
+    fn outer_calc() -> Expr {
+        Expr::field("sibling").add(Expr::arg("k"))
+    }
+
+    static CALCS: &[CalculationDef] = &[
+        CalculationDef::from_expr("a", AttrType::Integer, calc_a),
+        CalculationDef::from_expr("b", AttrType::Integer, calc_b),
+        CalculationDef::from_expr("sibling", AttrType::Integer, sibling_calc),
+        CalculationDef::from_expr("outer", AttrType::Integer, outer_calc),
+    ];
+    static RES: ResourceDef = ResourceDef {
+        calculations: CALCS,
+        ..SAMPLE_RES
+    };
+
+    // Cyclic calculation a -> b -> a returns Invalid instead of stack-overflowing.
+    let mut row = fields! { "title" => "hi", "count" => 1i64 };
+    assert!(matches!(
+        apply_named_with_args(&RES, &mut row, "a", &FieldMap::new()),
+        Err(Error::Invalid(ref msg)) if msg.contains("cyclic")
+    ));
+
+    // Sibling calculation must not inherit outer's `args`: sibling sees ^arg(k) = null -> 10,
+    // outer sees ^arg(k) = 5 -> 10 + 5 = 15 (not 5 + 5 = 10).
+    let mut row2 = fields! { "title" => "hi", "count" => 1i64 };
+    let args = fields! { "k" => 5i64 };
+    apply_named_with_args(&RES, &mut row2, "outer", &args).unwrap();
+    assert_eq!(row2.get("sibling"), Some(&Value::Int(10)));
+    assert_eq!(row2.get("outer"), Some(&Value::Int(15)));
+}

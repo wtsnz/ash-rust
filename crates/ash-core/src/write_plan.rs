@@ -34,7 +34,11 @@ impl<'a> UpsertPlan<'a> {
         fields: FieldMap,
         update_fields: &[String],
     ) -> Result<Self> {
-        let policy = crate::policy::write_filter(resource, action, ctx.authorization_actor())?;
+        let env = crate::TemplateEnv::empty()
+            .with_actor(ctx.authorization_actor())
+            .with_tenant(ctx.tenant())
+            .with_context(ctx.metadata());
+        let policy = crate::policy::write_filter_with_env(resource, action, &env)?;
         let lock = crate::engine::lock_of(action, &fields);
         let guard = match &lock {
             Some(lock) => Filter::and([policy, lock.guard.clone()]),

@@ -143,11 +143,15 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
                 "read belongs to a different request scope".into(),
             ));
         }
-        let filter = crate::plan_filter(
+        let env = crate::TemplateEnv::empty()
+            .with_actor(self.ctx.authorization_actor())
+            .with_tenant(self.ctx.tenant())
+            .with_context(self.ctx.metadata());
+        let filter = crate::read_plan::plan_filter_with_filled(
             read.resource,
-            self.ctx.authorization_actor(),
-            self.ctx.tenant(),
+            &env,
             crate::TrustedExpr::Filter(request.filter.clone().unwrap_or_else(Filter::true_)),
+            Vec::new(),
         )?;
         Ok(CompiledQuery {
             filter: crate::pipeline::and_filters(read.query.filter.clone(), Some(filter)),
@@ -162,6 +166,7 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
             offset: request.offset,
             actor: read.query.actor.clone(),
             tenant: read.query.tenant.clone(),
+            context: read.query.context.clone(),
         })
     }
 
@@ -303,6 +308,7 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
                 limit: request.limit,
                 offset: request.offset,
                 tenant: self.ctx.tenant().map(str::to_owned),
+                context: self.ctx.metadata().clone(),
                 ..Default::default()
             },
         )
@@ -362,6 +368,7 @@ impl<D: DataLayer> ScopedAccess<'_, D> {
             CompiledQuery {
                 filter: Some(filter),
                 tenant: self.ctx.tenant().map(str::to_owned),
+                context: self.ctx.metadata().clone(),
                 ..Default::default()
             },
             hard,
